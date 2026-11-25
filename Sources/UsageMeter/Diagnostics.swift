@@ -9,8 +9,8 @@ enum Diagnostics {
         do {
             switch provider {
             case .claude:
-                let store = try ClaudeProvider.loadStore()
-                let expMs = store.entry["expiresAt"] as? Double
+                let store = try ClaudeProvider.loadStore(readOnly: true)
+                let expMs = ClaudeProvider.number(store.entry["expiresAt"])
                 let plan = ClaudeProvider.parsePlan(tokenCache: store.tokenCache) ?? "unknown plan"
                 return [ok(provider.displayName, "\(plan), access token \(expiryText(expMs.map { Date(timeIntervalSince1970: $0 / 1000) }))")]
 

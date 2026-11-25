@@ -34,9 +34,11 @@ enum CodexProvider {
         return (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
     }
 
-    /// 解 JWT 的 exp(秒)。
+    typealias TokenRequester = (_ url: String, _ headers: [String: String], _ body: [String: Any]) async throws -> (Int, Data)
+
+    /// 解 JWT 的 exp(秒)，相容整數與浮點型別。
     static func jwtExpiry(_ token: String) -> Date? {
-        guard let exp = jwtPayload(token)?["exp"] as? Double else { return nil }
+        guard let exp = number(jwtPayload(token)?["exp"]) else { return nil }
         return Date(timeIntervalSince1970: exp)
     }
 
@@ -50,31 +52,88 @@ enum CodexProvider {
         )
     }
 
-    /// 用 refresh token 續期並寫回指定 auth.json(refresh token 會輪替,故必須寫回 canonical 那份)。
-    static func refreshAndPersist(_ auth: Auth, path: String = authPath) async throws -> (String, Auth) {
-        guard let rt = auth.tokens["refresh_token"] as? String else { throw ProviderError.tokenExpired }
-        let (code, body) = try await Net.postJSON(tokenURL,
-            headers: ["User-Agent": "ai-usage-meter/0.1", "Accept": "application/json"],
-            body: ["client_id": clientID, "grant_type": "refresh_token",
-                   "refresh_token": rt, "scope": "openid profile email"])
+    /// 用 refresh token 續期並以 0o600 原子寫回指定 canonical auth.json。
+    static func refreshAndPersist(
+        _ auth: Auth,
+        path: String = authPath,
+        postToken: TokenRequester = { url, headers, body in try await Net.postJSON(url, headers: headers, body: body) }
+    ) async throws -> (String, Auth) {
+        let resolved = (try? AtomicSecureFile.resolveTargetPath(path)) ?? path
+        let gateKey = "codex:\(resolved)"
+        await KeyedAsyncMutex.shared.lock(key: gateKey)
+        defer { KeyedAsyncMutex.shared.unlock(key: gateKey) }
+
+        let origAT = auth.tokens["access_token"] as? String ?? ""
+        var working = auth
+
+        // Step 1: 續期前重讀磁碟，避免與 codex CLI / Desktop 搶輪替單次有效 refresh_token
+        if let diskAuth = try? loadAuth(path: path) {
+            let diskAT = diskAuth.tokens["access_token"] as? String ?? ""
+            if !diskAT.isEmpty,
+               diskAT != origAT,
+               let exp = jwtExpiry(diskAT),
+               exp > Date().addingTimeInterval(300) {
+                AtomicSecureFile.tightenFilePermissionsIfNeeded(atPath: path)
+                return (diskAT, diskAuth)
+            }
+            working = diskAuth
+        }
+
+        let workingAT = working.tokens["access_token"] as? String ?? ""
+        guard let rt = working.tokens["refresh_token"] as? String, !rt.isEmpty else {
+            throw ProviderError.tokenExpired
+        }
+        let (code, body) = try await postToken(
+            tokenURL,
+            ["User-Agent": "ai-usage-meter/0.1", "Accept": "application/json"],
+            [
+                "client_id": clientID,
+                "grant_type": "refresh_token",
+                "refresh_token": rt,
+                "scope": "openid profile email"
+            ]
+        )
         guard code == 200,
               let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-              let at = obj["access_token"] as? String else {
+              let at = obj["access_token"] as? String, !at.isEmpty else {
+            if code == 400 || code == 401 {
+                if let rescued = try? loadAuth(path: path) {
+                    let diskAT = rescued.tokens["access_token"] as? String ?? ""
+                    if !diskAT.isEmpty,
+                       diskAT != workingAT,
+                       let exp = jwtExpiry(diskAT),
+                       exp > Date().addingTimeInterval(60) {
+                        AtomicSecureFile.tightenFilePermissionsIfNeeded(atPath: path)
+                        return (diskAT, rescued)
+                    }
+                }
+                throw ProviderError.tokenExpired
+            }
             throw ProviderError.http(code)
         }
-        var a = auth
-        var tokens = a.tokens
-        tokens["access_token"] = at
-        if let nrt = obj["refresh_token"] as? String { tokens["refresh_token"] = nrt }
-        if let idt = obj["id_token"] as? String { tokens["id_token"] = idt }
-        a.tokens = tokens
-        a.root["tokens"] = tokens
-        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        a.root["last_refresh"] = f.string(from: Date())
-        let data = try JSONSerialization.data(withJSONObject: a.root, options: [])
+
+        // Step 3: 寫回前重讀最新根 JSON 合併，保留外部非 token 鍵與 tokens.account_id
+        var mergedRoot = working.root
+        var mergedTokens = working.tokens
+        if let latestData = FileManager.default.contents(atPath: path),
+           let latestRoot = try? JSONSerialization.jsonObject(with: latestData) as? [String: Any] {
+            mergedRoot = latestRoot
+            if let latestTokens = latestRoot["tokens"] as? [String: Any] {
+                mergedTokens = latestTokens
+            }
+        }
+        mergedTokens["access_token"] = at
+        if let nrt = obj["refresh_token"] as? String, !nrt.isEmpty { mergedTokens["refresh_token"] = nrt }
+        if let idt = obj["id_token"] as? String, !idt.isEmpty { mergedTokens["id_token"] = idt }
+        mergedRoot["tokens"] = mergedTokens
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        mergedRoot["last_refresh"] = f.string(from: Date())
+
+        let data = try JSONSerialization.data(withJSONObject: mergedRoot, options: [.prettyPrinted, .sortedKeys])
         try FileBackups.backupBeforeWrite(path: path, tag: "codex")
-        try data.write(to: URL(fileURLWithPath: path), options: .atomic)
-        return (at, a)
+        try AtomicSecureFile.writePrivateData(data, to: path)
+        return (at, Auth(root: mergedRoot, tokens: mergedTokens))
     }
 
     // MARK: - Multi-account discovery

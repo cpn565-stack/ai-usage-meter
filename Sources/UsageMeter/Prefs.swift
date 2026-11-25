@@ -175,6 +175,8 @@ final class Prefs: ObservableObject {
         }
         let defaults = Set(buckets.filter { $0.defaultOn }.map { $0.key })
         guard let saved = enabled[provider] ?? enabled[legacy] else { return defaults }
+        // 使用者親手把全部取消勾選 → 存檔是空陣列，尊重它（不要回 defaultOn）
+        if saved.isEmpty { return [] }
         let kept = Set(saved).intersection(available)
         if kept.isEmpty {
             // 存過的 key 與目前完全不重疊（schema 變更）→ 回 defaultOn 並清掉舊存檔

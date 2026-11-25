@@ -29,6 +29,7 @@ BIN="$SCRATCH/release/UsageMeter"
 FRAMEWORK=""
 for cand in \
   "$SCRATCH/arm64-apple-macosx/release/Sparkle.framework" \
+  "$SCRATCH/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework" \
   ".build/arm64-apple-macosx/release/Sparkle.framework" \
   ".build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
 do
@@ -51,8 +52,8 @@ if [ -f "Assets/AppIcon.icns" ]; then
   cp "Assets/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 fi
 
-# 嵌入 Sparkle(必須在 codesign 前)
-cp -R "$FRAMEWORK" "$APP/Contents/Frameworks/"
+# 嵌入 Sparkle(必須在 codesign 前;用 cp -a 保留 Versions/Current 等所有符號連結)
+cp -a "$FRAMEWORK" "$APP/Contents/Frameworks/"
 # 執行時從 Frameworks 載入
 install_name_tool -add_rpath @executable_path/../Frameworks "$APP/Contents/MacOS/UsageMeter" 2>/dev/null || true
 
@@ -82,28 +83,59 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# 簽章策略:
-# 1) APPLE_CODESIGN_IDENTITY (Developer ID Application: …) — 正式 / 可公證
-# 2) UsageMeter Self-Signed — 本機穩定自簽
-# 3) ad-hoc (-)
-if [ -n "${APPLE_CODESIGN_IDENTITY:-}" ]; then
-  echo "▶ Developer ID 簽章:$APPLE_CODESIGN_IDENTITY"
-  ENTITLEMENTS="${ENTITLEMENTS_FILE:-}"
-  CODESIGN_ARGS=(--force --deep --options runtime --timestamp --sign "$APPLE_CODESIGN_IDENTITY")
-  if [ -n "$ENTITLEMENTS" ] && [ -f "$ENTITLEMENTS" ]; then
-    CODESIGN_ARGS+=(--entitlements "$ENTITLEMENTS")
+# 清除雲端同步目錄(如 Google Drive / Finder)可能附著的 extended attributes,避免 codesign --strict / notarytool 報 detritus 錯誤
+xattr -cr "$APP"
+
+SPARKLE="$APP/Contents/Frameworks/Sparkle.framework"
+APP_ENTITLEMENTS_ARGS=()
+if [ -n "${ENTITLEMENTS_FILE:-}" ]; then
+  if [ ! -f "$ENTITLEMENTS_FILE" ]; then
+    echo "✗ ENTITLEMENTS_FILE 指定之檔案不存在: $ENTITLEMENTS_FILE" >&2
+    exit 1
   fi
-  # 先簽 framework 再簽 app
-  codesign "${CODESIGN_ARGS[@]}" "$APP/Contents/Frameworks/Sparkle.framework" || \
-    codesign --force --deep --sign "$APPLE_CODESIGN_IDENTITY" "$APP/Contents/Frameworks/Sparkle.framework"
-  codesign "${CODESIGN_ARGS[@]}" "$APP"
-elif security find-identity -p codesigning 2>/dev/null | grep -q "UsageMeter Self-Signed"; then
-  echo "▶ 用穩定身分簽章:UsageMeter Self-Signed"
-  codesign --force --deep --timestamp=none --sign "UsageMeter Self-Signed" "$APP"
-else
-  echo "▶ ad-hoc 簽章(執行 ./setup-signing.sh 或設 APPLE_CODESIGN_IDENTITY 可改善)…"
-  codesign --force --deep --sign - "$APP"
+  APP_ENTITLEMENTS_ARGS=(--entitlements "$ENTITLEMENTS_FILE")
 fi
+
+# Sparkle 2 標準由內而外(Inside-Out)簽章函式 — 嚴禁使用 --deep 與靜默降級 fallback
+sign_inside_out() {
+  local identity="$1"
+  shift
+  local common_flags=(${@+"$@"})
+
+  if [ -d "$SPARKLE/Versions/B/XPCServices/Installer.xpc" ]; then
+    codesign --force ${common_flags[@]+"${common_flags[@]}"} --sign "$identity" \
+      "$SPARKLE/Versions/B/XPCServices/Installer.xpc"
+  fi
+  if [ -d "$SPARKLE/Versions/B/XPCServices/Downloader.xpc" ]; then
+    codesign --force ${common_flags[@]+"${common_flags[@]}"} --preserve-metadata=entitlements --sign "$identity" \
+      "$SPARKLE/Versions/B/XPCServices/Downloader.xpc"
+  fi
+  if [ -f "$SPARKLE/Versions/B/Autoupdate" ]; then
+    codesign --force ${common_flags[@]+"${common_flags[@]}"} --sign "$identity" \
+      "$SPARKLE/Versions/B/Autoupdate"
+  fi
+  if [ -d "$SPARKLE/Versions/B/Updater.app" ]; then
+    codesign --force ${common_flags[@]+"${common_flags[@]}"} --sign "$identity" \
+      "$SPARKLE/Versions/B/Updater.app"
+  fi
+  codesign --force ${common_flags[@]+"${common_flags[@]}"} --sign "$identity" "$SPARKLE"
+  codesign --force ${common_flags[@]+"${common_flags[@]}"} ${APP_ENTITLEMENTS_ARGS[@]+"${APP_ENTITLEMENTS_ARGS[@]}"} \
+    --sign "$identity" "$APP"
+}
+
+if [ -n "${APPLE_CODESIGN_IDENTITY:-}" ]; then
+  echo "▶ Developer ID 由內而外簽章: $APPLE_CODESIGN_IDENTITY"
+  sign_inside_out "$APPLE_CODESIGN_IDENTITY" --options runtime --timestamp
+elif security find-identity -v -p codesigning 2>/dev/null | grep -q "UsageMeter Self-Signed"; then
+  echo "▶ 用穩定身分由內而外簽章: UsageMeter Self-Signed"
+  sign_inside_out "UsageMeter Self-Signed" --timestamp=none
+else
+  echo "▶ ad-hoc 由內而外簽章(執行 ./setup-signing.sh 或設 APPLE_CODESIGN_IDENTITY 可改善)…"
+  sign_inside_out "-"
+fi
+
+echo "▶ 驗證巢狀簽章完整性…"
+codesign --verify --deep --strict --verbose=2 "$APP"
 
 echo "✓ 完成:$(pwd)/$APP"
 echo "  啟動:open \"$APP\"   (或拖到 /Applications)"

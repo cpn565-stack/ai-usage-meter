@@ -1,21 +1,8 @@
-# Release: package DMG → optional notarize → appcast → GitHub Release
+# Release: self-test → package DMG → optional notarize → signed appcast → GitHub Release
 #
 # Triggers:
 #   push tag v*        — full release (publish GitHub Release + commit appcast to main)
-#   workflow_dispatch  — dry run: build DMG + signed appcast, upload artifact only
-#
-# Secrets (optional unless noted):
-#   GEMINI_CLIENT_ID / GEMINI_CLIENT_SECRET  — Gemini OAuth in binary
-#   SPARKLE_PRIVATE_KEY                      — EdDSA private key (file body; REQUIRED)
-#   APPLE_CODESIGN_IDENTITY                  — Developer ID Application: …
-#   BUILD_CERTIFICATE_BASE64 / P12_PASSWORD / KEYCHAIN_PASSWORD
-#   APPLE_API_KEY_BASE64 / APPLE_API_KEY_ID / APPLE_API_ISSUER
-#
-# Note: never use `if: secrets.X != ''` — GitHub forbids secrets in if expressions.
-#
-# BUILD_NUMBER must be `git rev-list --count HEAD` (same as local package.sh),
-# NOT github.run_number: Sparkle compares it against the installed CFBundleVersion,
-# so it has to keep increasing across CI/local builds. Requires fetch-depth: 0.
+#   workflow_dispatch  — dry run: self-test + build DMG + signed appcast, upload artifact only
 
 name: Release
 
@@ -28,10 +15,17 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-pipeline
+  cancel-in-progress: false
+
 jobs:
   release:
-    name: package + publish
+    name: test + package + publish
     runs-on: macos-latest
+    env:
+      # CI 工作區位於本機高速磁碟，統一使用 .build 讓 --self-test、package.sh 與 generate-appcast.sh 共用單次編譯產物
+      SCRATCH: .build
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,8 +36,10 @@ jobs:
           set -euo pipefail
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             VERSION="${GITHUB_REF_NAME#v}"
-          else
+          elif git describe --tags --abbrev=0 >/dev/null 2>&1; then
             VERSION="$(git describe --tags --abbrev=0 | sed 's/^v//')-dev"
+          else
+            VERSION="0.1-dev"
           fi
           BUILD_NUMBER="$(git rev-list --count HEAD)"
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
@@ -57,18 +53,52 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "${GEMINI_CLIENT_ID:-}" ] && [ -n "${GEMINI_CLIENT_SECRET:-}" ]; then
-            {
-              echo 'import Foundation'
-              echo 'enum Secrets {'
-              echo "    static let geminiClientID = \"${GEMINI_CLIENT_ID}\""
-              echo "    static let geminiClientSecret = \"${GEMINI_CLIENT_SECRET}\""
-              echo '}'
-            } > Sources/UsageMeter/Secrets.swift
+            python3 - <<'PY'
+          import os, pathlib
+
+          def swift_literal(s: str) -> str:
+              out = ['"']
+              for ch in s:
+                  code = ord(ch)
+                  if ch == "\\":
+                      out.append("\\\\")
+                  elif ch == '"':
+                      out.append('\\"')
+                  elif ch == "\n":
+                      out.append("\\n")
+                  elif ch == "\r":
+                      out.append("\\r")
+                  elif ch == "\t":
+                      out.append("\\t")
+                  elif code < 0x20 or code >= 0x7F:
+                      out.append(f"\\u{{{code:X}}}")
+                  else:
+                      out.append(ch)
+              out.append('"')
+              return "".join(out)
+
+          cid = swift_literal(os.environ["GEMINI_CLIENT_ID"])
+          csec = swift_literal(os.environ["GEMINI_CLIENT_SECRET"])
+          content = (
+              "import Foundation\n"
+              "enum Secrets {\n"
+              f"    static let geminiClientID = {cid}\n"
+              f"    static let geminiClientSecret = {csec}\n"
+              "}\n"
+          )
+          pathlib.Path("Sources/UsageMeter/Secrets.swift").write_text(content, encoding="utf-8")
+          PY
             echo "Injected Gemini OAuth client from secrets"
           else
             cp Secrets.example.swift Sources/UsageMeter/Secrets.swift
             echo "WARNING: Gemini secrets missing; using example placeholders"
           fi
+
+      - name: Build & run self-tests (release gate)
+        run: |
+          set -euo pipefail
+          swift build -c release
+          swift run -c release UsageMeter --self-test
 
       - name: Import Apple certificate (optional)
         env:
@@ -83,12 +113,16 @@ jobs:
           fi
           CERT_PATH="$RUNNER_TEMP/build_certificate.p12"
           KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
-          echo -n "$BUILD_CERTIFICATE_BASE64" | base64 --decode -o "$CERT_PATH"
-          security create-keychain -p "${KEYCHAIN_PASSWORD:-ci}" "$KEYCHAIN_PATH"
+          KC_PASS="${KEYCHAIN_PASSWORD:-ci}"
+          trap 'rm -f "$CERT_PATH"' EXIT
+          (umask 077 && printf '%s' "$BUILD_CERTIFICATE_BASE64" | base64 --decode -o "$CERT_PATH")
+          security create-keychain -p "$KC_PASS" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "${KEYCHAIN_PASSWORD:-ci}" "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KC_PASS" "$KEYCHAIN_PATH"
           security import "$CERT_PATH" -P "${P12_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          rm -f "$CERT_PATH"
           security find-identity -v -p codesigning
 
       - name: Package DMG
@@ -97,29 +131,25 @@ jobs:
         run: |
           set -euo pipefail
           ./make-dmg.sh
-          ls -la UsageMeter-*.dmg
+          ls -la "UsageMeter-${VERSION}.dmg"
 
       - name: Notarize (optional)
         env:
+          APPLE_CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
           APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: |
           set -euo pipefail
-          if [ -z "${APPLE_API_KEY_BASE64:-}" ] || [ -z "${APPLE_API_KEY_ID:-}" ] || [ -z "${APPLE_API_ISSUER:-}" ]; then
-            echo "Notarization secrets missing — skip"
+          if [ -z "${APPLE_CODESIGN_IDENTITY:-}" ] || [ -z "${APPLE_API_KEY_BASE64:-}" ] || [ -z "${APPLE_API_KEY_ID:-}" ] || [ -z "${APPLE_API_ISSUER:-}" ]; then
+            echo "Developer ID or Notarization secrets missing — skip notarization"
             exit 0
           fi
           KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
-          echo -n "$APPLE_API_KEY_BASE64" | base64 --decode -o "$KEY_PATH"
+          trap 'rm -f "$KEY_PATH"' EXIT
+          (umask 077 && printf '%s' "$APPLE_API_KEY_BASE64" | base64 --decode -o "$KEY_PATH")
           DMG="UsageMeter-${VERSION}.dmg"
-          xcrun notarytool submit "$DMG" \
-            --key "$KEY_PATH" \
-            --key-id "$APPLE_API_KEY_ID" \
-            --issuer "$APPLE_API_ISSUER" \
-            --wait
-          xcrun stapler staple "$DMG"
-          xcrun stapler validate "$DMG"
+          APPLE_API_KEY_PATH="$KEY_PATH" ./scripts/notarize.sh "$DMG"
 
       - name: Generate appcast (signed; hard-fails without key)
         env:
@@ -127,19 +157,18 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${SPARKLE_PRIVATE_KEY:-}" ]; then
-            echo "::error::SPARKLE_PRIVATE_KEY secret is not set — refusing to publish an unsigned appcast (existing installs would reject the update)"
+            echo "::error::SPARKLE_PRIVATE_KEY secret is not set — refusing to publish an unsigned appcast"
             exit 1
           fi
-          mkdir -p secrets
-          printf '%s' "$SPARKLE_PRIVATE_KEY" > secrets/sparkle_ed_private.key
-          # Sparkle CLI tools (sign_update / generate_appcast) live in the SwiftPM
-          # artifacts dir that package.sh already populated via make-dmg.sh.
+          KEY_FILE="$RUNNER_TEMP/sparkle_ed_private.key"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          (umask 077 && printf '%s\n' "${SPARKLE_PRIVATE_KEY%$'\n'}" > "$KEY_FILE")
           DMG="UsageMeter-${VERSION}.dmg"
-          REQUIRE_ED_SIGNATURE=1 ./scripts/generate-appcast.sh "$DMG"
-          # generate_appcast 輸出元素格式,手寫 fallback 是屬性格式 — 兩種都接受
-          grep -q 'sparkle:edSignature="' appcast/appcast.xml
+          SPARKLE_PRIVATE_KEY_FILE="$KEY_FILE" REQUIRE_ED_SIGNATURE=1 ./scripts/generate-appcast.sh "$DMG"
+          grep -Eq 'sparkle:edSignature="[A-Za-z0-9+/=]{40,}"' appcast/appcast.xml
           grep -Eq "sparkle:version=\"${BUILD_NUMBER}\"|<sparkle:version>${BUILD_NUMBER}</sparkle:version>" appcast/appcast.xml
-          grep -q "UsageMeter-${VERSION}.dmg" appcast/appcast.xml
+          grep -Fq "UsageMeter-${VERSION}.dmg" appcast/appcast.xml
+          grep -Fq "<sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>" appcast/appcast.xml
           echo "appcast OK: version ${VERSION}, build ${BUILD_NUMBER}, signed"
 
       - name: Upload artifact
@@ -147,7 +176,7 @@ jobs:
         with:
           name: UsageMeter-${{ github.ref_name }}
           path: |
-            UsageMeter-*.dmg
+            UsageMeter-${{ env.VERSION }}.dmg
             appcast/appcast.xml
           if-no-files-found: error
 
@@ -174,15 +203,66 @@ jobs:
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          cp appcast/appcast.xml /tmp/appcast-new.xml
+          NEW_APPCAST="$RUNNER_TEMP/appcast-new.xml"
+          cp appcast/appcast.xml "$NEW_APPCAST"
+
+          check_monotonic_remote_build() {
+            local remote_build
+            remote_build="$(python3 - <<'PY'
+          import re, subprocess
+          res = subprocess.run(
+              ["git", "show", "origin/main:appcast/appcast.xml"],
+              capture_output=True, text=True
+          )
+          text = res.stdout if res.returncode == 0 else ""
+          nums = [int(m) for m in re.findall(r'(?:<sparkle:version>|sparkle:version=")(\d+)', text)]
+          print(max(nums) if nums else 0)
+          PY
+            )"
+            if [ "${BUILD_NUMBER}" -lt "${remote_build}" ]; then
+              echo "::warning::Remote appcast build (${remote_build}) is newer than current build (${BUILD_NUMBER}); skipping main appcast overwrite."
+              exit 0
+            fi
+          }
+
           git fetch origin main
+          check_monotonic_remote_build
           git checkout -B appcast-bot origin/main
+
           mkdir -p appcast
-          cp /tmp/appcast-new.xml appcast/appcast.xml
+          cp "$NEW_APPCAST" appcast/appcast.xml
           git add appcast/appcast.xml
           if git diff --staged --quiet; then
             echo "appcast unchanged"
-          else
-            git commit -m "chore: update Sparkle appcast for ${GITHUB_REF_NAME}"
-            git push origin HEAD:main
+            exit 0
+          fi
+          git commit -m "chore: update Sparkle appcast for ${GITHUB_REF_NAME}"
+
+          PUSHED=0
+          for attempt in 1 2 3 4; do
+            if git push origin HEAD:main; then
+              PUSHED=1
+              break
+            fi
+            echo "Push rejected (attempt ${attempt}/4); rebasing onto latest origin/main…"
+            sleep $((attempt * 2))
+            git fetch origin main
+            check_monotonic_remote_build
+            if ! git rebase origin/main; then
+              git rebase --abort || true
+              git reset --hard origin/main
+              mkdir -p appcast
+              cp "$NEW_APPCAST" appcast/appcast.xml
+              git add appcast/appcast.xml
+              if git diff --staged --quiet; then
+                PUSHED=1
+                break
+              fi
+              git commit -m "chore: update Sparkle appcast for ${GITHUB_REF_NAME}"
+            fi
+          done
+
+          if [ "$PUSHED" -ne 1 ]; then
+            echo "::error::Failed to push appcast/appcast.xml to main after 4 attempts"
+            exit 1
           fi

@@ -5,6 +5,8 @@
 # Packaged artifacts (distributed via GitHub Releases, not committed)
 UsageMeter.app/
 *.dmg
+dist/
+appcast/_staging/
 
 # macOS / Python junk
 .DS_Store

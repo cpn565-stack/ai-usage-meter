@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)   // 不顯示 Dock 圖示
+        AtomicSecureFile.convergeUserCredentialPermissions()
         store = UsageStore()
         popover = NSPopover()
         AppUpdater.shared.start()               // Sparkle 自動更新(依 SUFeedURL)

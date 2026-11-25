@@ -38,8 +38,10 @@ enum GrokProvider {
 
     // MARK: - Auth
 
-    static func loadStore() throws -> Store {
-        guard let data = FileManager.default.contents(atPath: authPath),
+    typealias FormRequester = (_ url: String, _ form: [String: String]) async throws -> (Int, Data)
+
+    static func loadStore(filePath: String = authPath) throws -> Store {
+        guard let data = FileManager.default.contents(atPath: filePath),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw ProviderError.noCredentials("~/.grok/auth.json（請先執行 grok login）")
         }
@@ -86,46 +88,87 @@ enum GrokProvider {
         return nil
     }
 
-    /// 用 refresh token 續期並寫回 auth.json。
-    static func refreshAndPersist(_ store: Store) async throws -> Store {
-        guard let rt = store.refreshToken, !rt.isEmpty else { throw ProviderError.tokenExpired }
-        let (code, body) = try await Net.postForm(tokenURL, form: [
+    /// 用 refresh token 續期並以 0o600 原子寫回 auth.json。
+    static func refreshAndPersist(
+        _ store: Store,
+        filePath: String = authPath,
+        postForm: FormRequester = { url, form in try await Net.postForm(url, form: form) }
+    ) async throws -> Store {
+        let resolved = (try? AtomicSecureFile.resolveTargetPath(filePath)) ?? filePath
+        let gateKey = "grok:\(resolved)"
+        await KeyedAsyncMutex.shared.lock(key: gateKey)
+        defer { KeyedAsyncMutex.shared.unlock(key: gateKey) }
+
+        var working = store
+        if let diskStore = try? loadStore(filePath: filePath),
+           diskStore.scopeKey == store.scopeKey {
+            if !diskStore.accessToken.isEmpty,
+               diskStore.accessToken != store.accessToken,
+               let exp = diskStore.expiresAt,
+               exp > Date().addingTimeInterval(120) {
+                AtomicSecureFile.tightenFilePermissionsIfNeeded(atPath: filePath)
+                return diskStore
+            }
+            working = diskStore
+        }
+
+        guard let rt = working.refreshToken, !rt.isEmpty else { throw ProviderError.tokenExpired }
+        let (code, body) = try await postForm(tokenURL, [
             "grant_type": "refresh_token",
             "refresh_token": rt,
-            "client_id": store.clientID,
+            "client_id": working.clientID,
         ])
         guard code == 200,
               let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               let at = obj["access_token"] as? String, !at.isEmpty else {
-            if code == 400 || code == 401 { throw ProviderError.tokenExpired }
+            if code == 400 || code == 401 {
+                if let rescued = try? loadStore(filePath: filePath),
+                   rescued.scopeKey == working.scopeKey,
+                   !rescued.accessToken.isEmpty,
+                   rescued.accessToken != working.accessToken,
+                   let exp = rescued.expiresAt,
+                   exp > Date().addingTimeInterval(60) {
+                    AtomicSecureFile.tightenFilePermissionsIfNeeded(atPath: filePath)
+                    return rescued
+                }
+                throw ProviderError.tokenExpired
+            }
             throw ProviderError.http(code)
         }
 
-        var s = store
-        var entry = s.entry
-        entry["key"] = at
-        if let nrt = obj["refresh_token"] as? String, !nrt.isEmpty {
-            entry["refresh_token"] = nrt
-            s.refreshToken = nrt
+        var mergedRoot = working.root
+        var mergedEntry = working.entry
+        if let latestData = FileManager.default.contents(atPath: filePath),
+           let latestRoot = try? JSONSerialization.jsonObject(with: latestData) as? [String: Any] {
+            mergedRoot = latestRoot
+            if let latestEntry = latestRoot[working.scopeKey] as? [String: Any] {
+                mergedEntry = latestEntry
+            }
         }
-        let expiresIn = (obj["expires_in"] as? Double)
-            ?? (obj["expires_in"] as? Int).map(Double.init)
-            ?? 21600
+
+        mergedEntry["key"] = at
+        var nextRefreshToken = working.refreshToken
+        if let nrt = obj["refresh_token"] as? String, !nrt.isEmpty {
+            mergedEntry["refresh_token"] = nrt
+            nextRefreshToken = nrt
+        }
+        let expiresIn = number(obj["expires_in"]) ?? 21600
         let exp = Date().addingTimeInterval(expiresIn)
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        entry["expires_at"] = f.string(from: exp)
-        s.entry = entry
-        s.accessToken = at
-        s.expiresAt = exp
-        s.root[s.scopeKey] = entry
+        mergedEntry["expires_at"] = f.string(from: exp)
+        mergedRoot[working.scopeKey] = mergedEntry
 
-        let data = try JSONSerialization.data(withJSONObject: s.root, options: [.prettyPrinted, .sortedKeys])
-        try FileBackups.backupBeforeWrite(path: authPath, tag: "grok")
-        try data.write(to: URL(fileURLWithPath: authPath), options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600],
-                                               ofItemAtPath: authPath)
-        return s
+        let data = try JSONSerialization.data(withJSONObject: mergedRoot, options: [.prettyPrinted, .sortedKeys])
+        try FileBackups.backupBeforeWrite(path: filePath, tag: "grok")
+        try AtomicSecureFile.writePrivateData(data, to: filePath)
+
+        working.root = mergedRoot
+        working.entry = mergedEntry
+        working.accessToken = at
+        working.refreshToken = nextRefreshToken
+        working.expiresAt = exp
+        return working
     }
 
     // MARK: - Fetch

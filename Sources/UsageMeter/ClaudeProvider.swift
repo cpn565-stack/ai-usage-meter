@@ -16,8 +16,21 @@ enum ClaudeProvider {
 
     // safeStorage 金鑰不會輪替：記憶體 → Application Support 檔案 → Keychain（僅首次 / 失效時）。
     // 避免每次 refresh 或重裝後的 ad-hoc 簽章變更就彈 Keychain 密碼框。
+    typealias TokenRequester = (_ url: String, _ headers: [String: String], _ body: [String: Any]) async throws -> (Int, Data)
+
+    private static let keyLock = NSLock()
     private static var cachedKey: Data?
     private static let keyFileName = "claude-safe-storage.key"
+
+    private static func getCachedKey() -> Data? {
+        keyLock.lock(); defer { keyLock.unlock() }
+        return cachedKey
+    }
+
+    private static func setCachedKey(_ key: Data?) {
+        keyLock.lock(); defer { keyLock.unlock() }
+        cachedKey = key
+    }
 
     struct Store {
         var cfg: [String: Any]
@@ -28,28 +41,30 @@ enum ClaudeProvider {
         var cacheKey: String      // 這個 store 是從哪個 config 鍵讀出來的(寫回時用同一個)
     }
 
-    static func safeStorageKey() throws -> Data {
-        if let k = cachedKey { return k }
-        if let disk = AppSupportCache.readData(keyFileName), !disk.isEmpty {
-            cachedKey = disk
+    static func safeStorageKey(readOnly: Bool = false) throws -> Data {
+        if let k = getCachedKey() { return k }
+        if let disk = AppSupportCache.readData(keyFileName, readOnly: readOnly), !disk.isEmpty {
+            setCachedKey(disk)
             return disk
         }
         guard let k = Keychain.genericPassword(service: keychainService, account: keychainAccount) else {
             throw ProviderError.noCredentials("Keychain『\(keychainService)』(需允許存取)")
         }
-        cachedKey = k
-        AppSupportCache.writeData(k, name: keyFileName)
+        setCachedKey(k)
+        if !readOnly {
+            AppSupportCache.writeData(k, name: keyFileName)
+        }
         return k
     }
 
     /// 讀 config.json + 解密 tokenCache,取出 claude_code 那組與相關資訊。
     /// 優先讀 oauth:tokenCacheV2(Claude.app 現用),退回舊的 oauth:tokenCache。
-    static func loadStore() throws -> Store {
-        guard let cfgData = FileManager.default.contents(atPath: configPath),
+    static func loadStore(configFilePath: String = configPath, keyOverride: Data? = nil, readOnly: Bool = false) throws -> Store {
+        guard let cfgData = FileManager.default.contents(atPath: configFilePath),
               let cfg = try? JSONSerialization.jsonObject(with: cfgData) as? [String: Any] else {
             throw ProviderError.noCredentials("Claude config.json")
         }
-        let key = try safeStorageKey()
+        let key = try keyOverride ?? safeStorageKey(readOnly: readOnly)
         var lastErr: Error?
         for cacheKey in cacheKeysPreferred {
             guard let enc = cfg[cacheKey] as? String else { continue }
@@ -58,8 +73,12 @@ enum ClaudeProvider {
                 plain = try Crypto.decryptElectronV10(base64Value: enc, keychainPassword: key)
             } catch {
                 // 金鑰可能失效 → 清記憶體與檔案快取，下次才再問 Keychain
-                cachedKey = nil
-                AppSupportCache.remove(keyFileName)
+                if keyOverride == nil {
+                    setCachedKey(nil)
+                    if !readOnly {
+                        AppSupportCache.remove(keyFileName)
+                    }
+                }
                 lastErr = error
                 continue
             }
@@ -79,37 +98,105 @@ enum ClaudeProvider {
         throw lastErr ?? ProviderError.noCredentials("Claude oauth:tokenCache(V2/V1 皆無)")
     }
 
-    /// 用 refresh token 續期,更新 entry,re-encrypt 後原子寫回 config.json。回傳新 access token 與更新後的 store。
-    static func refreshAndPersist(_ store: Store) async throws -> (String, Store) {
-        guard let rt = store.entry["refreshToken"] as? String else { throw ProviderError.tokenExpired }
-        let clientId = store.ccKey.split(separator: ":").first.map(String.init) ?? ""
-        let (code, body) = try await Net.postJSON(tokenURL,
-            headers: ["User-Agent": userAgent, "Accept": "application/json"],
-            body: ["grant_type": "refresh_token", "refresh_token": rt, "client_id": clientId])
+    /// 用 refresh token 續期,更新 entry,re-encrypt 後原子寫回 config.json(0o600)。
+    static func refreshAndPersist(
+        _ store: Store,
+        configFilePath: String = configPath,
+        keyOverride: Data? = nil,
+        postToken: TokenRequester = { url, headers, body in try await Net.postJSON(url, headers: headers, body: body) }
+    ) async throws -> (String, Store) {
+        let resolved = (try? AtomicSecureFile.resolveTargetPath(configFilePath)) ?? configFilePath
+        let gateKey = "claude:\(resolved)"
+        await KeyedAsyncMutex.shared.lock(key: gateKey)
+        defer { KeyedAsyncMutex.shared.unlock(key: gateKey) }
+
+        let origToken = store.entry["token"] as? String ?? ""
+        var working = store
+
+        // Step 1: 續期前重讀磁碟，若 Claude.app 或前序任務已完成輪替且未過期則直接沿用
+        if let fresh = try? loadStore(configFilePath: configFilePath, keyOverride: keyOverride ?? store.decKey) {
+            let freshToken = fresh.entry["token"] as? String ?? ""
+            let freshExpMs = number(fresh.entry["expiresAt"]) ?? 0
+            if !freshToken.isEmpty,
+               freshToken != origToken,
+               Date(timeIntervalSince1970: freshExpMs / 1000) > Date().addingTimeInterval(120) {
+                AtomicSecureFile.tightenFilePermissionsIfNeeded(atPath: configFilePath)
+                return (freshToken, fresh)
+            }
+            working = fresh
+        }
+
+        let workingToken = working.entry["token"] as? String ?? ""
+        guard let rt = working.entry["refreshToken"] as? String, !rt.isEmpty else {
+            throw ProviderError.tokenExpired
+        }
+        let clientId = working.ccKey.split(separator: ":").first.map(String.init) ?? ""
+        let (code, body) = try await postToken(
+            tokenURL,
+            ["User-Agent": userAgent, "Accept": "application/json"],
+            ["grant_type": "refresh_token", "refresh_token": rt, "client_id": clientId]
+        )
+
         guard code == 200,
               let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-              let at = obj["access_token"] as? String else {
+              let at = obj["access_token"] as? String, !at.isEmpty else {
+            // Step 2b: 飛行期間若 Claude.app 搶先完成輪替導致本次舊 refreshToken 回 400/401，二次重讀救援
+            if code == 400 || code == 401 {
+                if let rescued = try? loadStore(configFilePath: configFilePath, keyOverride: keyOverride ?? working.decKey) {
+                    let diskToken = rescued.entry["token"] as? String ?? ""
+                    let diskExpMs = number(rescued.entry["expiresAt"]) ?? 0
+                    if !diskToken.isEmpty,
+                       diskToken != workingToken,
+                       Date(timeIntervalSince1970: diskExpMs / 1000) > Date().addingTimeInterval(60) {
+                        AtomicSecureFile.tightenFilePermissionsIfNeeded(atPath: configFilePath)
+                        return (diskToken, rescued)
+                    }
+                }
+                throw ProviderError.tokenExpired
+            }
             throw ProviderError.http(code)
         }
-        var s = store
-        var entry = s.entry
-        entry["token"] = at
-        entry["refreshToken"] = (obj["refresh_token"] as? String) ?? rt   // 輪替後的新 refresh token
-        let expiresIn = (obj["expires_in"] as? Double) ?? 28800
-        entry["expiresAt"] = (Date().timeIntervalSince1970 + expiresIn) * 1000
-        s.entry = entry
-        s.tokenCache[s.ccKey] = entry
 
-        // re-encrypt tokenCache 並寫回 config.json(原子寫入,保留其他鍵)。
-        let plain = try JSONSerialization.data(withJSONObject: s.tokenCache, options: [])
-        guard let encB64 = Crypto.encryptElectronV10(plaintext: plain, keychainPassword: s.decKey) else {
+        // Step 3: 寫回前重讀最新根 JSON 與最新 tokenCache，僅覆寫對應 entry 與 cacheKey
+        var mergedCfg = working.cfg
+        var mergedTC = working.tokenCache
+        var baseEntry = working.entry
+        if let latestData = FileManager.default.contents(atPath: configFilePath),
+           let latestCfg = try? JSONSerialization.jsonObject(with: latestData) as? [String: Any] {
+            mergedCfg = latestCfg
+            if let latestEnc = latestCfg[working.cacheKey] as? String,
+               let latestPlain = try? Crypto.decryptElectronV10(base64Value: latestEnc, keychainPassword: working.decKey),
+               let latestTC = try? JSONSerialization.jsonObject(with: latestPlain) as? [String: Any] {
+                mergedTC = latestTC
+                if let latestEntry = latestTC[working.ccKey] as? [String: Any] {
+                    baseEntry = latestEntry
+                }
+            }
+        }
+
+        baseEntry["token"] = at
+        if let nrt = obj["refresh_token"] as? String, !nrt.isEmpty {
+            baseEntry["refreshToken"] = nrt
+        } else {
+            baseEntry["refreshToken"] = rt
+        }
+        let expiresIn = number(obj["expires_in"]) ?? 28800
+        baseEntry["expiresAt"] = (Date().timeIntervalSince1970 + expiresIn) * 1000
+        mergedTC[working.ccKey] = baseEntry
+
+        let plain = try JSONSerialization.data(withJSONObject: mergedTC, options: [])
+        guard let encB64 = Crypto.encryptElectronV10(plaintext: plain, keychainPassword: working.decKey) else {
             throw ProviderError.decrypt("tokenCache 重新加密失敗")
         }
-        s.cfg[s.cacheKey] = encB64
-        let cfgData = try JSONSerialization.data(withJSONObject: s.cfg, options: [])
-        try FileBackups.backupBeforeWrite(path: configPath, tag: "claude")
-        try cfgData.write(to: URL(fileURLWithPath: configPath), options: .atomic)
-        return (at, s)
+        mergedCfg[working.cacheKey] = encB64
+        let cfgData = try JSONSerialization.data(withJSONObject: mergedCfg, options: [])
+        try FileBackups.backupBeforeWrite(path: configFilePath, tag: "claude")
+        try AtomicSecureFile.writePrivateData(cfgData, to: configFilePath)
+
+        working.cfg = mergedCfg
+        working.tokenCache = mergedTC
+        working.entry = baseEntry
+        return (at, working)
     }
 
     static func callUsage(_ token: String) async throws -> (Int, Data) {
@@ -125,7 +212,7 @@ enum ClaudeProvider {
     static func fetch() async throws -> ProviderUsage {
         var store = try loadStore()
         var token = store.entry["token"] as? String ?? ""
-        let expMs = store.entry["expiresAt"] as? Double ?? 0
+        let expMs = number(store.entry["expiresAt"]) ?? 0
         let expired = token.isEmpty || Date(timeIntervalSince1970: expMs / 1000) <= Date().addingTimeInterval(120)
         if expired {   // 過期/將過期 → 主動續期(Claude.app 沒幫忙時)
             (token, store) = try await refreshAndPersist(store)
@@ -226,7 +313,7 @@ enum ClaudeProvider {
         return ("scoped", "Scoped")
     }
 
-    private static func number(_ value: Any?) -> Double? {
+    static func number(_ value: Any?) -> Double? {
         if let n = value as? Double { return n }
         if let n = value as? Int { return Double(n) }
         if let n = value as? NSNumber { return n.doubleValue }

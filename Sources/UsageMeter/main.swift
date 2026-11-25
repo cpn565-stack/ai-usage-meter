@@ -5,6 +5,7 @@ import AppKit
 if CommandLine.arguments.contains("--refresh-claude") {
     let sem = DispatchSemaphore(value: 0)
     Task {
+        AtomicSecureFile.convergeUserCredentialPermissions()
         do {
             let store = try ClaudeProvider.loadStore()
             let (tok, _) = try await ClaudeProvider.refreshAndPersist(store)
@@ -75,6 +76,7 @@ if CommandLine.arguments.contains("--self-test")
 if CommandLine.arguments.contains("--once") {
     let sem = DispatchSemaphore(value: 0)
     Task {
+        AtomicSecureFile.convergeUserCredentialPermissions()
         func line(_ b: UsageBucket) -> String {
             let label = Loc.tr(b.label, .zhHant)
             var s = "\(label): \(Int(b.usedPercent.rounded()))%"

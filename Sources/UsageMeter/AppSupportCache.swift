@@ -4,31 +4,40 @@ import Foundation
 /// 僅存本機專用資料（UsageMeter 自己的 token 快取、Claude Safe Storage 金鑰副本）。
 enum AppSupportCache {
     static var directory: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        directory(baseDirectory: nil)
+    }
+
+    static func directory(baseDirectory: URL? = nil, fileManager: FileManager = .default, readOnly: Bool = false) -> URL {
+        let base = baseDirectory
+            ?? fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
         let dir = base.appendingPathComponent("UsageMeter", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if !readOnly {
+            try? AtomicSecureFile.ensurePrivateDirectory(at: dir, fileManager: fileManager)
+        }
         return dir
     }
 
-    static func fileURL(_ name: String) -> URL {
-        directory.appendingPathComponent(name)
+    static func fileURL(_ name: String, baseDirectory: URL? = nil, fileManager: FileManager = .default, readOnly: Bool = false) -> URL {
+        directory(baseDirectory: baseDirectory, fileManager: fileManager, readOnly: readOnly).appendingPathComponent(name)
     }
 
-    static func readData(_ name: String) -> Data? {
-        let url = fileURL(name)
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+    static func readData(_ name: String, baseDirectory: URL? = nil, fileManager: FileManager = .default, readOnly: Bool = false) -> Data? {
+        let url = fileURL(name, baseDirectory: baseDirectory, fileManager: fileManager, readOnly: readOnly)
+        guard fileManager.fileExists(atPath: url.path) else { return nil }
+        if !readOnly {
+            AtomicSecureFile.tightenFilePermissionsIfNeeded(atPath: url.path, fileManager: fileManager)
+        }
         return try? Data(contentsOf: url)
     }
 
-    static func writeData(_ data: Data, name: String) {
-        let url = fileURL(name)
-        try? data.write(to: url, options: .atomic)
-        // 僅擁有者可讀寫
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    static func writeData(_ data: Data, name: String, baseDirectory: URL? = nil, fileManager: FileManager = .default) {
+        let url = fileURL(name, baseDirectory: baseDirectory, fileManager: fileManager)
+        try? AtomicSecureFile.writePrivateData(data, to: url.path, fileManager: fileManager)
     }
 
-    static func remove(_ name: String) {
-        try? FileManager.default.removeItem(at: fileURL(name))
+    static func remove(_ name: String, baseDirectory: URL? = nil, fileManager: FileManager = .default) {
+        let url = fileURL(name, baseDirectory: baseDirectory, fileManager: fileManager)
+        try? fileManager.removeItem(at: url)
     }
 }

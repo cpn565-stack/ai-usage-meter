@@ -1,5 +1,7 @@
 import Foundation
 
+import Darwin
+
 enum ParserSelfTests {
     struct Failure: LocalizedError {
         var message: String
@@ -16,6 +18,10 @@ enum ParserSelfTests {
         try testGrokBillingParsing()
         try testGrokBotCacheParsing()
         try testUnexpectedShapeIsApiChanged()
+        try testAtomicSecureFileAndSymlinkSafety()
+        try testStartupPermissionConvergenceAndBackups()
+        try testClaudeRefreshTOCTOUAndMerge()
+        try testCodexConcurrentRefreshDedupAndRescue()
         return [
             "✓ Claude parser fixture",
             "✓ Claude limits list fixture",
@@ -26,6 +32,10 @@ enum ParserSelfTests {
             "✓ Grok billing fixture",
             "✓ Grok Bot weekly cache fixture",
             "✓ Unexpected shape reports API change",
+            "✓ AtomicSecureFile permissions & symlink safety",
+            "✓ Startup permission convergence & secure backups",
+            "✓ Claude refresh TOCTOU & root JSON merge",
+            "✓ Codex concurrent refresh dedup & 400 rescue",
         ]
     }
 
@@ -643,5 +653,508 @@ enum ParserSelfTests {
 
     private static func expect(_ condition: Bool, _ message: String) throws {
         if !condition { throw Failure(message: message) }
+    }
+
+    private final class AsyncBox<T>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Result<T, Error>?
+
+        func set(_ result: Result<T, Error>) {
+            lock.lock(); defer { lock.unlock() }
+            value = result
+        }
+
+        func get() -> Result<T, Error>? {
+            lock.lock(); defer { lock.unlock() }
+            return value
+        }
+    }
+
+    private final class LockedCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+
+        @discardableResult
+        func increment() -> Int {
+            lock.lock(); defer { lock.unlock() }
+            count += 1
+            return count
+        }
+
+        var value: Int {
+            lock.lock(); defer { lock.unlock() }
+            return count
+        }
+    }
+
+    private static func runAsync<T: Sendable>(_ operation: @escaping @Sendable () async throws -> T) throws -> T {
+        let sem = DispatchSemaphore(value: 0)
+        let box = AsyncBox<T>()
+        Task.detached {
+            do {
+                let res = try await operation()
+                box.set(.success(res))
+            } catch {
+                box.set(.failure(error))
+            }
+            sem.signal()
+        }
+        sem.wait()
+        guard let result = box.get() else {
+            throw Failure(message: "Async test completed without setting result")
+        }
+        switch result {
+        case .success(let val): return val
+        case .failure(let err): throw err
+        }
+    }
+
+    private static func posixStat(_ path: String, followSymlinks: Bool = true) throws -> stat {
+        var st = stat()
+        let rc = followSymlinks ? stat(path, &st) : lstat(path, &st)
+        guard rc == 0 else {
+            throw Failure(message: "stat failed for \(path): errno=\(errno)")
+        }
+        return st
+    }
+
+    private static func makeJWT(expOffset: TimeInterval, accountId: String = "acct_test") throws -> String {
+        func b64url(_ data: Data) -> String {
+            data.base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+        }
+        let header = try JSONSerialization.data(withJSONObject: ["alg": "RS256", "typ": "JWT"])
+        let payloadObj: [String: Any] = [
+            "exp": Int(Date().addingTimeInterval(expOffset).timeIntervalSince1970),
+            "https://api.openai.com/auth": ["chatgpt_account_id": accountId]
+        ]
+        let payload = try JSONSerialization.data(withJSONObject: payloadObj)
+        return "\(b64url(header)).\(b64url(payload)).sig"
+    }
+
+    private static func testAtomicSecureFileAndSymlinkSafety() throws {
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory
+            .appendingPathComponent("usagemeter-sec-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        // 1. ensurePrivateDirectory creates 0o700 and tightens 0o755 -> 0o700
+        let newDir = tmpRoot.appendingPathComponent("new-private", isDirectory: true)
+        try AtomicSecureFile.ensurePrivateDirectory(at: newDir, fileManager: fm)
+        try expect((try posixStat(newDir.path).st_mode & 0o777) == 0o700, "new dir should be 0o700")
+
+        let looseDir = tmpRoot.appendingPathComponent("loose-dir", isDirectory: true)
+        try fm.createDirectory(at: looseDir, withIntermediateDirectories: true)
+        try expect(Darwin.chmod(looseDir.path, mode_t(0o755)) == 0, "chmod 0o755 failed")
+        try AtomicSecureFile.ensurePrivateDirectory(at: looseDir, fileManager: fm)
+        try expect((try posixStat(looseDir.path).st_mode & 0o777) == 0o700, "loose dir should tighten to 0o700")
+
+        // 2. writePrivateData creates 0o600, tightens 0o644 -> 0o600, and leaves zero .umtmp. files
+        let newFile = newDir.appendingPathComponent("cred.json")
+        try AtomicSecureFile.writePrivateData(Data("secret1".utf8), to: newFile.path, fileManager: fm)
+        try expect((try posixStat(newFile.path).st_mode & 0o777) == 0o600, "new file should be 0o600")
+        try expect(String(data: try Data(contentsOf: newFile), encoding: .utf8) == "secret1", "new file content mismatch")
+
+        let looseFile = newDir.appendingPathComponent("loose.json")
+        try Data("old".utf8).write(to: looseFile)
+        try expect(Darwin.chmod(looseFile.path, mode_t(0o644)) == 0, "chmod 0o644 failed")
+        try AtomicSecureFile.writePrivateData(Data("new".utf8), to: looseFile.path, fileManager: fm)
+        try expect((try posixStat(looseFile.path).st_mode & 0o777) == 0o600, "overwritten file should be 0o600")
+        try expect(String(data: try Data(contentsOf: looseFile), encoding: .utf8) == "new", "overwritten file content mismatch")
+
+        let dirEntries = try fm.contentsOfDirectory(atPath: newDir.path)
+        try expect(!dirEntries.contains { $0.contains(AtomicSecureFile.tempMarker) }, "leftover .umtmp. file found")
+
+        // 3. Symlink preservation: link stays S_IFLNK while target is updated & tightened to 0o600
+        let realDir = tmpRoot.appendingPathComponent("real", isDirectory: true)
+        let linkDir = tmpRoot.appendingPathComponent("link", isDirectory: true)
+        try AtomicSecureFile.ensurePrivateDirectory(at: realDir, fileManager: fm)
+        try AtomicSecureFile.ensurePrivateDirectory(at: linkDir, fileManager: fm)
+
+        let realAuth = realDir.appendingPathComponent("auth.json")
+        try Data("v1".utf8).write(to: realAuth)
+        try expect(Darwin.chmod(realAuth.path, mode_t(0o644)) == 0, "chmod real auth failed")
+        let linkAuth = linkDir.appendingPathComponent("auth.json")
+        try fm.createSymbolicLink(atPath: linkAuth.path, withDestinationPath: "../real/auth.json")
+
+        try AtomicSecureFile.writePrivateData(Data("v2".utf8), to: linkAuth.path, fileManager: fm)
+        let linkStat = try posixStat(linkAuth.path, followSymlinks: false)
+        try expect((linkStat.st_mode & S_IFMT) == S_IFLNK, "symlink should remain S_IFLNK")
+        try expect((try posixStat(realAuth.path).st_mode & 0o777) == 0o600, "symlink target should be 0o600")
+        try expect(String(data: try Data(contentsOf: realAuth), encoding: .utf8) == "v2", "symlink target content mismatch")
+
+        // 3b. Symlinked parent directory + relative leaf symlink + symlink loop ELOOP
+        let nestedParent = tmpRoot.appendingPathComponent("nested/sub", isDirectory: true)
+        try AtomicSecureFile.ensurePrivateDirectory(at: nestedParent, fileManager: fm)
+        let nestedRealTarget = tmpRoot.appendingPathComponent("nested/real-target.json")
+        try Data("old-nested".utf8).write(to: nestedRealTarget)
+        try expect(Darwin.chmod(nestedRealTarget.path, mode_t(0o644)) == 0, "chmod nestedRealTarget failed")
+        let leafRelLink = nestedParent.appendingPathComponent("auth.json")
+        try fm.createSymbolicLink(atPath: leafRelLink.path, withDestinationPath: "../real-target.json")
+        let dirAlias = tmpRoot.appendingPathComponent("dir-alias")
+        try fm.createSymbolicLink(atPath: dirAlias.path, withDestinationPath: "nested/sub")
+        let viaAlias = dirAlias.appendingPathComponent("auth.json")
+        try AtomicSecureFile.writePrivateData(Data("via-alias".utf8), to: viaAlias.path, fileManager: fm)
+        try expect(String(data: try Data(contentsOf: nestedRealTarget), encoding: .utf8) == "via-alias", "symlinked parent + relative leaf target mismatch")
+        try expect((try posixStat(nestedRealTarget.path).st_mode & 0o777) == 0o600, "nestedRealTarget should tighten to 0o600")
+
+        let loopA = tmpRoot.appendingPathComponent("loopA")
+        let loopB = tmpRoot.appendingPathComponent("loopB")
+        try fm.createSymbolicLink(atPath: loopA.path, withDestinationPath: "loopB")
+        try fm.createSymbolicLink(atPath: loopB.path, withDestinationPath: "loopA")
+        var caughtLoop = false
+        do {
+            _ = try AtomicSecureFile.resolveTargetPath(loopA.path, fileManager: fm)
+        } catch let err as NSError where err.domain == NSPOSIXErrorDomain && err.code == Int(ELOOP) {
+            caughtLoop = true
+        }
+        try expect(caughtLoop, "resolveTargetPath must throw ELOOP on symlink cycle")
+
+        // 4. AppSupportCache baseDirectory isolation & readOnly invariance
+        let missingReadOnlyBase = tmpRoot.appendingPathComponent("MissingReadOnlyBase", isDirectory: true)
+        try expect(
+            AppSupportCache.readData("missing.json", baseDirectory: missingReadOnlyBase, fileManager: fm, readOnly: true) == nil,
+            "readOnly readData on missing dir should return nil"
+        )
+        try expect(
+            !fm.fileExists(atPath: missingReadOnlyBase.appendingPathComponent("UsageMeter").path),
+            "readOnly readData should not create missing UsageMeter directory"
+        )
+
+        let looseReadOnlyBase = tmpRoot.appendingPathComponent("LooseReadOnlyBase", isDirectory: true)
+        let looseCacheDir = looseReadOnlyBase.appendingPathComponent("UsageMeter", isDirectory: true)
+        try fm.createDirectory(at: looseCacheDir, withIntermediateDirectories: true)
+        try expect(Darwin.chmod(looseCacheDir.path, mode_t(0o755)) == 0, "chmod looseCacheDir 0o755 failed")
+        let looseCacheFile = looseCacheDir.appendingPathComponent("ro-key.dat")
+        try Data("ro-secret".utf8).write(to: looseCacheFile)
+        try expect(Darwin.chmod(looseCacheFile.path, mode_t(0o644)) == 0, "chmod looseCacheFile 0o644 failed")
+        try expect(
+            AppSupportCache.readData("ro-key.dat", baseDirectory: looseReadOnlyBase, fileManager: fm, readOnly: true) == Data("ro-secret".utf8),
+            "readOnly readData should still return existing file contents"
+        )
+        try expect((try posixStat(looseCacheDir.path).st_mode & 0o777) == 0o755, "readOnly readData must not alter 0o755 dir mode")
+        try expect((try posixStat(looseCacheFile.path).st_mode & 0o777) == 0o644, "readOnly readData must not alter 0o644 file mode")
+
+        let supportBase = tmpRoot.appendingPathComponent("SupportBase", isDirectory: true)
+        AppSupportCache.writeData(Data("cached".utf8), name: "test-cache.json", baseDirectory: supportBase, fileManager: fm)
+        let cacheDir = AppSupportCache.directory(baseDirectory: supportBase, fileManager: fm)
+        let cacheFile = AppSupportCache.fileURL("test-cache.json", baseDirectory: supportBase, fileManager: fm)
+        try expect((try posixStat(cacheDir.path).st_mode & 0o777) == 0o700, "AppSupportCache dir should be 0o700")
+        try expect((try posixStat(cacheFile.path).st_mode & 0o777) == 0o600, "AppSupportCache file should be 0o600")
+        try expect(AppSupportCache.readData("test-cache.json", baseDirectory: supportBase, fileManager: fm) == Data("cached".utf8), "AppSupportCache read mismatch")
+    }
+
+    private static func testStartupPermissionConvergenceAndBackups() throws {
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory
+            .appendingPathComponent("usagemeter-conv-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        let fakeHome = tmpRoot.appendingPathComponent("home", isDirectory: true)
+        let fakeSupport = fakeHome.appendingPathComponent("Library/Application Support", isDirectory: true)
+        let usageMeterDir = fakeSupport.appendingPathComponent("UsageMeter", isDirectory: true)
+        let codexDir = fakeHome.appendingPathComponent(".codex", isDirectory: true)
+        let codexWorkDir = fakeHome.appendingPathComponent(".codex-work", isDirectory: true)
+        let claudeDir = fakeSupport.appendingPathComponent("Claude", isDirectory: true)
+        let claudeBackups = claudeDir.appendingPathComponent(".UsageMeterBackups", isDirectory: true)
+
+        for d in [usageMeterDir, codexDir, codexWorkDir, claudeDir, claudeBackups] {
+            try fm.createDirectory(at: d, withIntermediateDirectories: true)
+            _ = Darwin.chmod(d.path, mode_t(0o755))
+        }
+
+        let geminiCreds = usageMeterDir.appendingPathComponent("gemini-creds.json")
+        let staleTmp = usageMeterDir.appendingPathComponent(".gemini-creds.json.umtmp.999.dead")
+        let liveTmp = usageMeterDir.appendingPathComponent(".gemini-creds.json.umtmp.\(getpid()).\(UUID().uuidString)")
+        let codexAuth = codexDir.appendingPathComponent("auth.json")
+        let codexWorkAuth = codexWorkDir.appendingPathComponent("auth.json")
+        let claudeConfig = claudeDir.appendingPathComponent("config.json")
+
+        for f in [geminiCreds, staleTmp, liveTmp, codexAuth, codexWorkAuth, claudeConfig] {
+            try Data("{}".utf8).write(to: f)
+            try expect(Darwin.chmod(f.path, mode_t(0o644)) == 0, "chmod seed file failed")
+        }
+
+        AtomicSecureFile.convergeUserCredentialPermissions(
+            homeDirectory: fakeHome.path,
+            appSupportDirectory: fakeSupport,
+            fileManager: fm
+        )
+        try FileBackups.backupBeforeWrite(path: claudeConfig.path, tag: "claude")
+
+        try expect((try posixStat(usageMeterDir.path).st_mode & 0o777) == 0o700, "UsageMeter dir should converge to 0o700")
+        try expect((try posixStat(claudeBackups.path).st_mode & 0o777) == 0o700, "backup dir should converge to 0o700")
+        try expect(!fm.fileExists(atPath: staleTmp.path), "stale .umtmp. file should be removed")
+        try expect(fm.fileExists(atPath: liveTmp.path), "active in-flight .umtmp. for live PID must not be unlinked")
+        _ = Darwin.unlink(liveTmp.path)
+
+        for f in [geminiCreds, codexAuth, codexWorkAuth, claudeConfig] {
+            try expect((try posixStat(f.path).st_mode & 0o777) == 0o600, "cred file \(f.lastPathComponent) should converge to 0o600")
+        }
+
+        let backupItems = try fm.contentsOfDirectory(at: claudeBackups, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasSuffix(".bak") }
+        try expect(backupItems.count == 1, "expected 1 backup file, got \(backupItems.count)")
+        try expect((try posixStat(backupItems[0].path).st_mode & 0o777) == 0o600, "backup file should be 0o600")
+    }
+
+    private static func testClaudeRefreshTOCTOUAndMerge() throws {
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory
+            .appendingPathComponent("usagemeter-claude-toctou-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        let configURL = tmpRoot.appendingPathComponent("config.json")
+        let testKey = Data((0..<16).map { UInt8($0 + 1) })
+
+        func writeClaudeConfig(
+            token: String,
+            refreshToken: String,
+            expiresAtMs: Double,
+            extraCfg: [String: Any] = ["darkMode": "dark"],
+            mode: mode_t = 0o644
+        ) throws {
+            let tc: [String: Any] = [
+                "client1:claude_code": [
+                    "token": token,
+                    "refreshToken": refreshToken,
+                    "expiresAt": expiresAtMs,
+                    "subscriptionType": "max"
+                ]
+            ]
+            let plain = try JSONSerialization.data(withJSONObject: tc, options: [])
+            guard let enc = Crypto.encryptElectronV10(plaintext: plain, keychainPassword: testKey) else {
+                throw Failure(message: "Failed to encrypt test Claude tokenCache")
+            }
+            var cfg = extraCfg
+            cfg["oauth:tokenCacheV2"] = enc
+            let data = try JSONSerialization.data(withJSONObject: cfg, options: [])
+            try data.write(to: configURL)
+            try expect(Darwin.chmod(configURL.path, mode) == 0, "chmod test config failed")
+        }
+
+        let now = Date().timeIntervalSince1970
+        // Subtest 1: external process already rotated token on disk -> skip network call
+        try writeClaudeConfig(token: "tok_old", refreshToken: "rt_old", expiresAtMs: (now - 60) * 1000)
+        let store1 = try ClaudeProvider.loadStore(configFilePath: configURL.path, keyOverride: testKey)
+        try writeClaudeConfig(token: "tok_external", refreshToken: "rt_external", expiresAtMs: (now + 3600) * 1000)
+
+        let calls1 = LockedCounter()
+        let configPath1 = configURL.path
+        let tok1 = try runAsync {
+            let (tok, _) = try await ClaudeProvider.refreshAndPersist(
+                store1,
+                configFilePath: configPath1,
+                keyOverride: testKey,
+                postToken: { _, _, _ in
+                    calls1.increment()
+                    return (200, Data())
+                }
+            )
+            return tok
+        }
+        try expect(calls1.value == 0, "Claude pre-refresh disk check should skip network, got \(calls1.value) calls")
+        try expect(tok1 == "tok_external", "Expected external token, got \(tok1)")
+
+        // Subtest 2: in-flight external non-token config mutation preserved via root JSON merge & 0o600
+        try writeClaudeConfig(token: "tok_exp", refreshToken: "rt_exp", expiresAtMs: (now - 60) * 1000, mode: 0o644)
+        let store2 = try ClaudeProvider.loadStore(configFilePath: configURL.path, keyOverride: testKey)
+        let calls2 = LockedCounter()
+        let tok2 = try runAsync {
+            let (tok, _) = try await ClaudeProvider.refreshAndPersist(
+                store2,
+                configFilePath: configPath1,
+                keyOverride: testKey,
+                postToken: { _, _, _ in
+                    calls2.increment()
+                    if let curData = FileManager.default.contents(atPath: configPath1),
+                       var curCfg = try? JSONSerialization.jsonObject(with: curData) as? [String: Any] {
+                        curCfg["mcpServers"] = ["fs"]
+                        let updated = try JSONSerialization.data(withJSONObject: curCfg, options: [])
+                        try updated.write(to: URL(fileURLWithPath: configPath1))
+                    }
+                    let resp: [String: Any] = [
+                        "access_token": "tok_new",
+                        "refresh_token": "rt_new",
+                        "expires_in": 3600
+                    ]
+                    return (200, try JSONSerialization.data(withJSONObject: resp))
+                }
+            )
+            return tok
+        }
+        try expect(calls2.value == 1, "Expected 1 Claude network call, got \(calls2.value)")
+        try expect(tok2 == "tok_new", "Expected tok_new, got \(tok2)")
+        try expect((try posixStat(configURL.path).st_mode & 0o777) == 0o600, "Claude config.json must be 0o600 after refresh")
+
+        let mergedData = try Data(contentsOf: configURL)
+        let mergedCfg = try JSONSerialization.jsonObject(with: mergedData) as? [String: Any]
+        try expect(mergedCfg?["darkMode"] as? String == "dark", "darkMode should be preserved")
+        try expect(mergedCfg?["mcpServers"] as? [String] == ["fs"], "in-flight mcpServers edit should be preserved")
+
+        let reloaded = try ClaudeProvider.loadStore(configFilePath: configURL.path, keyOverride: testKey)
+        try expect(reloaded.entry["token"] as? String == "tok_new", "reloaded token mismatch")
+        try expect(reloaded.entry["refreshToken"] as? String == "rt_new", "reloaded refreshToken mismatch")
+    }
+
+    private static func testCodexConcurrentRefreshDedupAndRescue() throws {
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory
+            .appendingPathComponent("usagemeter-codex-dedup-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        let authURL = tmpRoot.appendingPathComponent("auth.json")
+        let authPath = authURL.path
+        let expiredJWT = try makeJWT(expOffset: -120)
+        let freshJWT = try makeJWT(expOffset: 7200)
+
+        func writeCodexAuth(accessToken: String, refreshToken: String, extraFlag: Bool = true, mode: mode_t = 0o644) throws {
+            let root: [String: Any] = [
+                "custom_flag": extraFlag,
+                "tokens": [
+                    "access_token": accessToken,
+                    "refresh_token": refreshToken,
+                    "account_id": "acct_test"
+                ]
+            ]
+            let data = try JSONSerialization.data(withJSONObject: root, options: [])
+            try data.write(to: authURL)
+            try expect(Darwin.chmod(authPath, mode) == 0, "chmod test codex auth failed")
+        }
+
+        // Subtest 1: 10 concurrent refresh tasks -> single network call & 0o600 & custom_flag preserved
+        try writeCodexAuth(accessToken: expiredJWT, refreshToken: "rt_0")
+        let calls = LockedCounter()
+        let results = try runAsync {
+            try await withThrowingTaskGroup(of: String.self) { group in
+                for _ in 0..<10 {
+                    group.addTask {
+                        let taskAuth = try CodexProvider.loadAuth(path: authPath)
+                        let (tok, _) = try await CodexProvider.refreshAndPersist(
+                            taskAuth,
+                            path: authPath,
+                            postToken: { _, _, _ in
+                                calls.increment()
+                                try await Task.sleep(nanoseconds: 30_000_000)
+                                let resp: [String: Any] = [
+                                    "access_token": freshJWT,
+                                    "refresh_token": "rt_new",
+                                    "expires_in": 7200
+                                ]
+                                return (200, try JSONSerialization.data(withJSONObject: resp))
+                            }
+                        )
+                        return tok
+                    }
+                }
+                var collected: [String] = []
+                for try await tok in group {
+                    collected.append(tok)
+                }
+                return collected
+            }
+        }
+        try expect(calls.value == 1, "10 concurrent Codex refreshes should make 1 network call, got \(calls.value)")
+        try expect(results.count == 10, "expected 10 Codex task results, got \(results.count)")
+        try expect(results.allSatisfy { $0 == freshJWT }, "all 10 Codex tasks should receive freshJWT")
+        try expect((try posixStat(authPath).st_mode & 0o777) == 0o600, "Codex auth.json must be 0o600")
+
+        let diskData = try Data(contentsOf: authURL)
+        let diskJSON = try JSONSerialization.jsonObject(with: diskData) as? [String: Any]
+        try expect(diskJSON?["custom_flag"] as? Bool == true, "Codex custom_flag should be preserved")
+        let diskTokens = diskJSON?["tokens"] as? [String: Any]
+        try expect(diskTokens?["account_id"] as? String == "acct_test", "Codex account_id should be preserved")
+
+        // Subtest 2: in-flight 400 cross-process rescue
+        try writeCodexAuth(accessToken: expiredJWT, refreshToken: "rt_0")
+        let winnerJWT = try makeJWT(expOffset: 7200)
+        let auth2 = try CodexProvider.loadAuth(path: authPath)
+        let rescuedToken = try runAsync {
+            let (tok, _) = try await CodexProvider.refreshAndPersist(
+                auth2,
+                path: authPath,
+                postToken: { _, _, _ in
+                    let winnerRoot: [String: Any] = [
+                        "custom_flag": true,
+                        "tokens": [
+                            "access_token": winnerJWT,
+                            "refresh_token": "rt_winner",
+                            "account_id": "acct_test"
+                        ]
+                    ]
+                    let data = try JSONSerialization.data(withJSONObject: winnerRoot, options: [])
+                    try data.write(to: URL(fileURLWithPath: authPath))
+                    return (400, Data(#"{"error":"invalid_grant"}"#.utf8))
+                }
+            )
+            return tok
+        }
+        try expect(rescuedToken == winnerJWT, "Expected 400 rescue to return winnerJWT")
+
+        // Subtest 3: HTTP 401 when auth.json was removed mid-flight still throws tokenExpired (not http(401))
+        let auth3 = try CodexProvider.loadAuth(path: authPath)
+        var gotTokenExpired = false
+        do {
+            _ = try runAsync {
+                try await CodexProvider.refreshAndPersist(
+                    auth3,
+                    path: authPath,
+                    postToken: { _, _, _ in
+                        _ = Darwin.unlink(authPath)
+                        return (401, Data(#"{"error":"invalid_grant"}"#.utf8))
+                    }
+                )
+            }
+        } catch ProviderError.tokenExpired {
+            gotTokenExpired = true
+        }
+        try expect(gotTokenExpired, "Expected ProviderError.tokenExpired on unrescued 401")
+
+        // Subtest 4: Grok refreshAndPersist root JSON merge & 0o600 enforcement
+        let grokURL = tmpRoot.appendingPathComponent("grok-auth.json")
+        let grokPath = grokURL.path
+        let grokSeed: [String: Any] = [
+            "https://auth.x.ai::cli_client": [
+                "key": expiredJWT,
+                "refresh_token": "grok_rt_old",
+                "oidc_client_id": "cli_client",
+                "email": "user@example.com"
+            ],
+            "theme": "midnight"
+        ]
+        try JSONSerialization.data(withJSONObject: grokSeed).write(to: grokURL)
+        try expect(Darwin.chmod(grokPath, mode_t(0o644)) == 0, "chmod grok seed failed")
+        let grokStore = try GrokProvider.loadStore(filePath: grokPath)
+        let grokRefreshedAT = try runAsync {
+            let updated = try await GrokProvider.refreshAndPersist(
+                grokStore,
+                filePath: grokPath,
+                postForm: { _, _ in
+                    if let cur = FileManager.default.contents(atPath: grokPath),
+                       var obj = try? JSONSerialization.jsonObject(with: cur) as? [String: Any] {
+                        obj["cli_extra"] = "kept"
+                        try JSONSerialization.data(withJSONObject: obj).write(to: grokURL)
+                    }
+                    let resp: [String: Any] = [
+                        "access_token": freshJWT,
+                        "refresh_token": "grok_rt_new",
+                        "expires_in": 3600
+                    ]
+                    return (200, try JSONSerialization.data(withJSONObject: resp))
+                }
+            )
+            return updated.accessToken
+        }
+        try expect(grokRefreshedAT == freshJWT, "Grok refreshed token mismatch")
+        try expect((try posixStat(grokPath).st_mode & 0o777) == 0o600, "Grok auth.json must be 0o600")
+        let grokMerged = try JSONSerialization.jsonObject(with: try Data(contentsOf: grokURL)) as? [String: Any]
+        try expect(grokMerged?["theme"] as? String == "midnight", "Grok theme should be preserved")
+        try expect(grokMerged?["cli_extra"] as? String == "kept", "Grok in-flight cli_extra should be preserved")
     }
 }

@@ -3,17 +3,21 @@ import Foundation
 enum FileBackups {
     static func backupBeforeWrite(path: String, tag: String, keep: Int = 3) throws {
         let fm = FileManager.default
-        let source = URL(fileURLWithPath: path)
+        let resolvedPath = (try? AtomicSecureFile.resolveTargetPath(path, fileManager: fm)) ?? path
+        let source = URL(fileURLWithPath: resolvedPath)
         guard fm.fileExists(atPath: source.path) else { return }
+        let sourceData = try Data(contentsOf: source)
 
         let dir = source.deletingLastPathComponent().appendingPathComponent(".UsageMeterBackups", isDirectory: true)
-        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try AtomicSecureFile.ensurePrivateDirectory(at: dir, fileManager: fm)
 
         let stamp = backupStamp()
         let prefix = "\(source.lastPathComponent).\(tag)."
-        let backup = dir.appendingPathComponent("\(prefix)\(stamp).bak")
-        try fm.copyItem(at: source, to: backup)
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backup.path)
+        var backup = dir.appendingPathComponent("\(prefix)\(stamp).bak")
+        if fm.fileExists(atPath: backup.path) {
+            backup = dir.appendingPathComponent("\(prefix)\(stamp)-\(UUID().uuidString.prefix(6)).bak")
+        }
+        try AtomicSecureFile.writePrivateData(sourceData, to: backup.path, fileManager: fm)
         pruneBackups(in: dir, prefix: prefix, keep: keep)
     }
 

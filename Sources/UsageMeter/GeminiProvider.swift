@@ -91,7 +91,7 @@ enum GeminiProvider {
     }
 
     private static func invalidateCredsCache() {
-        cachedCreds = nil
+        setLiveMemoryCreds(nil)
         AppSupportCache.remove(credsFileName)
         Keychain.deleteGenericPassword(service: cacheKeychainService, account: cacheKeychainAccount)
     }
@@ -248,6 +248,16 @@ enum GeminiProvider {
         return "gemini-acct-\(slug).json"
     }
 
+    private static func liveMemoryCreds() -> Creds? {
+        memLock.lock(); defer { memLock.unlock() }
+        return cachedCreds
+    }
+
+    private static func setLiveMemoryCreds(_ creds: Creds?) {
+        memLock.lock(); defer { memLock.unlock() }
+        cachedCreds = creds
+    }
+
     private static func memoryCreds(_ key: String) -> Creds? {
         memLock.lock(); defer { memLock.unlock() }
         return accountCreds[key]
@@ -312,8 +322,14 @@ enum GeminiProvider {
     /// 用 aisw 那份 refresh token 換 access。失敗時若這是作用中帳號，再試共用 Keychain（email 須相符）。
     /// 新 access 只進 UsageMeter 快取。
     static func ensureAccountCreds(_ account: GeminiAccount, forceRefresh: Bool = false) async throws -> Creds {
-        if !forceRefresh, let cached = memoryCreds(account.accountKey),
-           let exp = cached.expiry, exp > Date().addingTimeInterval(60) {
+        let preLockToken = memoryCreds(account.accountKey)?.accessToken
+        let gateKey = "gemini:acct:\(account.accountKey)"
+        await KeyedAsyncMutex.shared.lock(key: gateKey)
+        defer { KeyedAsyncMutex.shared.unlock(key: gateKey) }
+
+        if let cached = memoryCreds(account.accountKey),
+           let exp = cached.expiry, exp > Date().addingTimeInterval(60),
+           (!forceRefresh || (preLockToken != nil && cached.accessToken != preLockToken)) {
             return cached
         }
         var creds = try loadAccountCreds(account)
@@ -390,7 +406,7 @@ enum GeminiProvider {
               let at = obj["access_token"] as? String else {
             throw ProviderError.http(code)
         }
-        let expiresIn = (obj["expires_in"] as? Double) ?? 3000
+        let expiresIn = number(obj["expires_in"]) ?? 3000
         return (at, Date().addingTimeInterval(expiresIn - 60))
     }
 
@@ -401,14 +417,30 @@ enum GeminiProvider {
     /// 若 refresh 失敗但 Antigravity keychain 內 access token 仍未過期,直接沿用,
     /// 避免 Secrets 暫錯或 Google 短暫拒絕時整段 Gemini 失敗。
     static func ensureCreds(forceRefresh: Bool = false) async throws -> Creds {
-        if cachedCreds == nil { cachedCreds = try loadCreds() }   // 僅首次
-        var creds = cachedCreds!
+        let preLockToken = liveMemoryCreds()?.accessToken
+        let gateKey = "gemini:__live__"
+        await KeyedAsyncMutex.shared.lock(key: gateKey)
+        defer { KeyedAsyncMutex.shared.unlock(key: gateKey) }
+
+        var creds: Creds
+        if let existing = liveMemoryCreds() {
+            if let exp = existing.expiry, exp > Date().addingTimeInterval(60),
+               (!forceRefresh || (preLockToken != nil && existing.accessToken != preLockToken)) {
+                return existing
+            }
+            creds = existing
+        } else {
+            let loaded = try loadCreds()
+            setLiveMemoryCreds(loaded)
+            creds = loaded
+        }
         let needRefresh = forceRefresh || (creds.expiry.map { $0 <= Date().addingTimeInterval(60) } ?? true)
         guard needRefresh, let rt = creds.refreshToken else { return creds }
         do {
             let (at, exp) = try await refresh(rt)
-            creds.accessToken = at; creds.expiry = exp
-            cachedCreds = creds
+            creds.accessToken = at
+            creds.expiry = exp
+            setLiveMemoryCreds(creds)
             saveCredsToCache(creds)
             return creds
         } catch ProviderError.http(let code) where code == 400 || code == 401 {
@@ -417,7 +449,7 @@ enum GeminiProvider {
             let fresh = try loadCredsFromKeychain()
             // Antigravity 剛登入時 access 可能仍有效,先用它
             if !forceRefresh, let exp = fresh.expiry, exp > Date().addingTimeInterval(60) {
-                cachedCreds = fresh
+                setLiveMemoryCreds(fresh)
                 saveCredsToCache(fresh)
                 return fresh
             }
@@ -427,19 +459,20 @@ enum GeminiProvider {
                     var updated = fresh
                     updated.accessToken = at
                     updated.expiry = exp
-                    cachedCreds = updated
+                    setLiveMemoryCreds(updated)
                     saveCredsToCache(updated)
                     return updated
                 } catch {
                     // refresh 仍失敗:若 access 尚未過期就硬用,否則丟錯
                     if let exp = fresh.expiry, exp > Date() {
-                        cachedCreds = fresh
+                        setLiveMemoryCreds(fresh)
                         saveCredsToCache(fresh)
                         return fresh
                     }
                     throw error
                 }
             }
+            setLiveMemoryCreds(fresh)
             return fresh
         }
         // 其他(網路/逾時/5xx)往外丟 → 本輪視為暫時失敗,下輪重試,不碰 keychain
