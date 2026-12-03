@@ -10,12 +10,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Grok Bot**：選單多一列，只讀 Grok Bot 寫在本機的週用量快取（`~/Library/Application Support/Grok Bot/sand-client-persistence` 裡的 `weekly-usage.cache`）。不打 API、不解密 Keychain。數字跟 Grok CLI 的額度分開；快取要等 Grok Bot 自己更新，過期仍顯示最後一次百分比。沒開過 Grok Bot 時提示先開啟。
 - **Codex 多帳號**：自動發現 `~/.codex` 與 `~/.codex-*`（`CODEX_HOME`，例如 `codex-work`），依 ChatGPT `account_id` 去重後並排顯示（`Codex · 預設` / `Codex · work`）。同一帳號的複本只認一份 canonical home（`~/.codex` 優先），refresh token 只寫回那份 `auth.json`。偏好設定可單獨開關帳號；選單列可鎖定其中一個或取 Codex 最高。
-- **Gemini / aisw 多帳號**：每次更新掃描 `~/.aisw/profiles/antigravity/<name>`。在 aisw 新增的 profile 下一輪就會自己多一列（`Gemini · account4`），預設開啟，不必在 UsageMeter 裡再加一次。同一 email 只留一筆（aisw 目前作用中的那份優先）。續期只寫 UsageMeter 自己的快取，不寫回 aisw 檔、也不改 agy 的共用 Keychain。沒有 aisw 時仍只讀 Keychain 那一個帳號。打開選單時若帳號清單變了，會立刻補抓。
+- **Gemini / aisw 深度整合（Antigravity）**：
+  - 支援 `$AISW_HOME` 與 `config.json`（自訂 `label`、跳過 `auth_method == "api_key"`）、`go-keyring-encoded:`（hex）與原始 JSON（`~/.gemini/jetski-standalone-oauth-token`）；啟用 Keychain 讀取選項時另與共用 Keychain `gemini/antigravity` 做帳號並集去重與 live 不一致偵測；續期只寫入 UsageMeter 自家 `0600` 快取，絕不回寫 `aisw`、jetski 或共用 Keychain。
+  - 新增 `AiswWatcher` 即時監聽 `$AISW_HOME` 與 `~/.gemini` 目錄變動（去抖動），增量同步帳號狀態（僅改 metadata 不觸發網路請求）。
+  - 選單內標示 `aisw` 使用中／live 狀態與不一致提示，並提供一鍵 `aisw use antigravity <profile>` 切換（附輸入驗證與逾時保護）。
+  - 偏好設定新增 Gemini 帳號排序（依名稱／依最低用量優先）與 macOS Keychain 讀取開關（同時控制共用即時登入 `gemini/antigravity` 並集／救援與 `aisw` `system_keyring` 設定檔，預設關閉以確保檔案型設定檔零鑰匙圈彈窗，啟用時附 session 拒絕存取守衛）；暫時性錯誤時保留既有額度條。
 
 ### Changed
 - **面板拋光**：header 上緣改為明確 16pt（之前貼邊太擠；注意 NSStackView 橫向排列時上下 edgeInsets 會被取成 `min(top, bottom)` 兩邊通用，所以上下留白改用外層 constraint 常數）、標題/狀態列間距、provider 段落與列間距放寬、進度條 7→8pt 藥丸形、底部動作列留白增加。
 
 ### Fixed
+- **Gemini 喚醒／續期重複跳出 macOS 鑰匙圈密碼詢問**：`discoverForApp` 與 400/401 救援原本在關閉 Keychain 讀取時仍會讀取 `gemini/antigravity`，導致系統喚醒或 `agy`／`aisw` 更新 Keychain ACL 後反覆彈窗。現在預設關閉 Keychain 讀取時，只要存在檔案型 `aisw`／`jetski` 帳號就完全不呼叫 macOS Keychain；同時為 `NSWorkspace.didWakeNotification` 加入 3 秒可取消去抖（且跳過測試模式註冊），避免喚醒瞬間搶跑重整。
 - **Gemini 用量讀不到**：2026-10-17 起 `daily-cloudcode-pa` 的 `retrieveUserQuotaSummary` 依 User-Agent 過濾群組。舊的 `antigravity/windows/amd64` 只回 Claude/GPT，Gemini Models 整組消失（回應仍是 200，所以不會退回 models）。改送 `antigravity/cli/…`（與 `agy` 1.4.0 相同的 cli subclient）後，Gemini 週 / 5 小時與獨立的 Gemini 4 Argon 週額度都會回來。Argon 顯示名含 “Gemini”，解析時先認成自己的池，避免被併進 Gemini 週額度。
 - **Gemini 數字與官方不符**：改打 `daily-cloudcode-pa.googleapis.com`（官方 UI 與 `agy` CLI 用的 channel）。舊的 stable host 回的 Gemini 池與官方不一致（週 62% vs 86%、5h 100% vs 78%，reset 也不同窗），3p 池兩邊則一致。用 proxy 追 `agy` 的連線目標確認。
 - **Gemini 週額度消失**：API 其實正常回傳 4 個桶，是 `enabledBuckets` 存著 fallback 時代的舊子集（只有兩個 5h），0.2.8 新增週額度後因部分重疊仍沿用舊子集，週額度被過濾掉。Prefs 現在記住各家「看過的桶」，沒看過的新桶走 `defaultOn` 自動顯示，親手關掉的維持關閉；fallback（桶不全）時開關也不再丟掉沒看到的桶的選擇。升級後下次刷新自動恢復顯示，無需手動重勾。

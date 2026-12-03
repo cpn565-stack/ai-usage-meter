@@ -20,6 +20,17 @@ enum PollInterval: String, CaseIterable, Identifiable {
     }
 }
 
+enum GeminiSortOrder: String, CaseIterable, Identifiable {
+    case activeThenName, activeThenLowestUsage
+    var id: String { rawValue }
+    var locKey: String {
+        switch self {
+        case .activeThenName:        return "gemini.sort.name"
+        case .activeThenLowestUsage: return "gemini.sort.lowestUsage"
+        }
+    }
+}
+
 /// 使用者偏好(語言、更新頻率、選單列顯示來源、各家要顯示哪些細項)。
 @MainActor
 final class Prefs: ObservableObject {
@@ -74,6 +85,14 @@ final class Prefs: ObservableObject {
     @Published private var disabledGeminiAccounts: [String] {
         didSet { d.set(disabledGeminiAccounts, forKey: "disabledGeminiAccounts") }
     }
+    /// 多帳號 Gemini（Antigravity）排序方式。
+    @Published var geminiSortOrder: GeminiSortOrder {
+        didSet { d.set(geminiSortOrder.rawValue, forKey: "geminiSortOrder") }
+    }
+    /// 是否允許讀取 aisw 存在 macOS Keychain (`system_keyring`) 的 Antigravity profile。預設關閉，避免無故彈授權視窗。
+    @Published var readAiswKeyringProfiles: Bool {
+        didSet { d.set(readAiswKeyringProfiles, forKey: "readAiswKeyringProfiles") }
+    }
 
     private init() {
         language = AppLanguage(rawValue: d.string(forKey: "language") ?? "") ?? .system
@@ -101,6 +120,8 @@ final class Prefs: ObservableObject {
         }
         disabledCodexAccounts = d.stringArray(forKey: "disabledCodexAccounts") ?? []
         disabledGeminiAccounts = d.stringArray(forKey: "disabledGeminiAccounts") ?? []
+        geminiSortOrder = GeminiSortOrder(rawValue: d.string(forKey: "geminiSortOrder") ?? "") ?? .activeThenName
+        readAiswKeyringProfiles = d.bool(forKey: "readAiswKeyringProfiles")
     }
 
     func isProviderEnabled(_ provider: ProviderID) -> Bool {
@@ -216,6 +237,8 @@ final class Prefs: ObservableObject {
         var showCodexResetCredits: Bool
         var disabledCodexAccounts: [String]
         var disabledGeminiAccounts: [String]
+        var geminiSortOrder: GeminiSortOrder
+        var readAiswKeyringProfiles: Bool
     }
 
     func snapshotForTest() -> Snapshot {
@@ -225,7 +248,9 @@ final class Prefs: ObservableObject {
                  seenBuckets: seenBuckets,
                  showCodexResetCredits: showCodexResetCredits,
                  disabledCodexAccounts: disabledCodexAccounts,
-                 disabledGeminiAccounts: disabledGeminiAccounts)
+                 disabledGeminiAccounts: disabledGeminiAccounts,
+                 geminiSortOrder: geminiSortOrder,
+                 readAiswKeyringProfiles: readAiswKeyringProfiles)
     }
 
     func restoreForTest(_ s: Snapshot) {
@@ -239,14 +264,20 @@ final class Prefs: ObservableObject {
         showCodexResetCredits = s.showCodexResetCredits
         disabledCodexAccounts = s.disabledCodexAccounts
         disabledGeminiAccounts = s.disabledGeminiAccounts
+        geminiSortOrder = s.geminiSortOrder
+        readAiswKeyringProfiles = s.readAiswKeyringProfiles
     }
 
     /// 測試用:啟用全部 provider,並覆寫各家顯示的 bucket keys。
     /// seen 預設等於顯示的 keys（「只看過這些」）；要模擬「看過全部再關掉幾個」時請傳完整集合。
     func applyTestDisplay(enabledProviders: [ProviderID], buckets: [ProviderID: [String]],
-                          seen: [ProviderID: [String]]? = nil) {
+                          seen: [ProviderID: [String]]? = nil,
+                          geminiSortOrder: GeminiSortOrder = .activeThenName,
+                          readAiswKeyringProfiles: Bool = false) {
         disabledCodexAccounts = []
         disabledGeminiAccounts = []
+        self.geminiSortOrder = geminiSortOrder
+        self.readAiswKeyringProfiles = readAiswKeyringProfiles
         disabledProviders = ProviderID.allCases
             .filter { !enabledProviders.contains($0) }
             .map(\.rawValue)

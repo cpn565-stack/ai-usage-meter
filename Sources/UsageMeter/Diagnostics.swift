@@ -39,30 +39,71 @@ enum Diagnostics {
     }
 
     private static func diagnoseGemini() -> [String] {
-        let discovery = GeminiProvider.discover()
-        if discovery.accounts.isEmpty {
-            do {
-                let creds = try GeminiProvider.loadCredsFromKeychain()
-                let hasRefresh = creds.refreshToken?.isEmpty == false ? "refresh token present" : "no refresh token"
-                return [ok("Gemini", "\(hasRefresh), access token \(expiryText(creds.expiry))")]
-            } catch {
-                return [fail("Gemini", error.localizedDescription)]
-            }
-        }
+        let discovery = GeminiProvider.discover(
+            aiswHomeOverride: ProcessInfo.processInfo.environment["AISW_HOME"],
+            includeLiveKeychain: false,
+            includeSystemKeyring: false
+        )
         var lines: [String] = []
-        for account in discovery.accounts {
-            let label = "Gemini · \(account.profileName)"
-            if let summary = GeminiProvider.credentialSummary(account) {
-                let email = summary.email.map { "\($0), " } ?? ""
-                let refresh = summary.hasRefresh ? "refresh token present" : "no refresh token"
-                let active = account.isActive ? ", active in aisw" : ""
-                lines.append(ok(label, "\(email)\(refresh), access token \(expiryText(summary.expiry))\(active)"))
-            } else {
-                lines.append(fail(label, "unreadable aisw profile"))
+        if discovery.accounts.isEmpty {
+            if let cached = GeminiProvider.cachedLiveSummary() {
+                let email = cached.email.map { "\($0), " } ?? ""
+                let refresh = cached.hasRefresh ? "refresh token present" : "no refresh token"
+                lines.append(ok("Gemini", "\(email)\(refresh), access token \(expiryText(cached.expiry)), cached live session"))
+            } else if discovery.skipped.isEmpty {
+                do {
+                    let creds = try GeminiProvider.loadCredsFromKeychain()
+                    let email = creds.email.map { "\($0), " } ?? ""
+                    let hasRefresh = creds.refreshToken?.isEmpty == false ? "refresh token present" : "no refresh token"
+                    lines.append(ok("Gemini", "\(email)\(hasRefresh), access token \(expiryText(creds.expiry))"))
+                } catch {
+                    lines.append(fail("Gemini", error.localizedDescription))
+                }
+            }
+        } else {
+            for account in discovery.accounts {
+                let label = "Gemini · \(account.displayLabel)"
+                if let summary = GeminiProvider.credentialSummary(account) {
+                    var parts: [String] = []
+                    if let email = summary.email { parts.append(email) }
+                    parts.append(summary.hasRefresh ? "refresh token present" : "no refresh token")
+                    parts.append("access token \(expiryText(summary.expiry))")
+                    switch account.source {
+                    case .aiswFile:
+                        if account.isActive { parts.append("active in aisw") }
+                    case .aiswKeyring:
+                        parts.append("aisw system_keyring")
+                        if account.isActive { parts.append("active in aisw") }
+                    case .jetskiStandalone:
+                        parts.append("jetski-standalone")
+                    case .liveKeychain:
+                        parts.append("live keychain")
+                    }
+                    lines.append(ok(label, parts.joined(separator: ", ")))
+                } else {
+                    lines.append(fail(label, "unreadable Antigravity profile"))
+                }
+            }
+            if let active = discovery.aiswActiveProfile,
+               let cached = GeminiProvider.cachedLiveSummary(),
+               let cachedEmail = cached.email?.lowercased(),
+               let activeEmail = discovery.accounts.first(where: \.isActive)?.email?.lowercased(),
+               cachedEmail != activeEmail {
+                lines.append("· Gemini: cached live session (\(cached.email ?? cachedEmail)) differs from aisw active profile (\(active))")
             }
         }
         for skipped in discovery.skipped {
-            lines.append("· Gemini: skipped duplicate profile \(skipped.profileName) (same account as \(skipped.duplicateOf))")
+            switch skipped.reason {
+            case .duplicate(let other):
+                lines.append("· Gemini: skipped duplicate profile \(skipped.profileName) (same account as \(other))")
+            case .apiKey:
+                lines.append("· Gemini: skipped profile \(skipped.profileName) (auth_method=api_key, no quota API)")
+            case .systemKeyringDisabled:
+                lines.append("· Gemini: skipped profile \(skipped.profileName) (credential_backend=system_keyring; enable Keychain reading in Preferences to include)")
+            }
+        }
+        if lines.isEmpty {
+            lines.append(fail("Gemini", "no readable Antigravity credentials"))
         }
         return lines
     }

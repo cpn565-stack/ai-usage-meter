@@ -14,6 +14,9 @@ enum ParserSelfTests {
         try testCodexUsageParsing()
         try testCodexAccountDiscovery()
         try testGeminiAccountDiscovery()
+        try testGeminiAiswAdvancedDiscoveryAndFormats()
+        try testAiswSwitchValidationAndRunner()
+        try testAiswWatcherDebounceAndCleanup()
         try testGeminiModelsParsing()
         try testGrokBillingParsing()
         try testGrokBotCacheParsing()
@@ -28,6 +31,9 @@ enum ParserSelfTests {
             "✓ Codex parser fixture",
             "✓ Codex multi-account discovery",
             "✓ Gemini aisw profile discovery",
+            "✓ Gemini aisw config/hex/jetski/live union & dedupe",
+            "✓ Gemini aisw switch validation & process runner",
+            "✓ AiswWatcher debounce, re-arm & FD cleanup",
             "✓ Gemini parser fixture",
             "✓ Grok billing fixture",
             "✓ Grok Bot weekly cache fixture",
@@ -309,6 +315,406 @@ enum ParserSelfTests {
 
         let empty = GeminiProvider.discover(homeDirectory: root.appendingPathComponent("missing").path, fileManager: fm)
         try expect(empty.accounts.isEmpty, "no aisw dir means no extra accounts")
+    }
+
+    private static func hexEncode(_ data: Data) -> String {
+        data.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func testGeminiAiswAdvancedDiscoveryAndFormats() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("um-agy-adv-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let customAisw = root.appendingPathComponent("custom-aisw", isDirectory: true)
+        let agyProfiles = customAisw.appendingPathComponent("profiles/antigravity", isDirectory: true)
+        try fm.createDirectory(at: agyProfiles, withIntermediateDirectories: true)
+
+        func makePayloadJSON(name: String, email: String?) throws -> Data {
+            var obj: [String: Any] = [
+                "token": [
+                    "access_token": "at-\(name)",
+                    "token_type": "Bearer",
+                    "refresh_token": "rt-\(name)",
+                    "expiry": "2030-01-01T00:00:00Z",
+                ],
+                "auth_method": "consumer",
+            ]
+            if let email { obj["id_token_email"] = email }
+            return try JSONSerialization.data(withJSONObject: obj)
+        }
+
+        func writeProfileSecret(name: String, content: String, modified: Date) throws {
+            let dir = agyProfiles.appendingPathComponent(name, isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let secret = dir.appendingPathComponent("keyring-secret.json")
+            try content.write(to: secret, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.modificationDate: modified, .posixPermissions: 0o600], ofItemAtPath: secret.path)
+        }
+
+        // 1) go-keyring-base64 with custom label
+        let b64JSON = try makePayloadJSON(name: "acct-b64", email: "Primary@Example.com")
+        try writeProfileSecret(
+            name: "acct-b64",
+            content: "go-keyring-base64:" + b64JSON.base64EncodedString(),
+            modified: Date(timeIntervalSince1970: 1_700_000_100)
+        )
+
+        // 2) go-keyring-encoded:<hex> direct JSON
+        let hexJSON = try makePayloadJSON(name: "acct-hex", email: "hex@example.com")
+        try writeProfileSecret(
+            name: "acct-hex",
+            content: "go-keyring-encoded:" + hexEncode(hexJSON),
+            modified: Date(timeIntervalSince1970: 1_700_000_200)
+        )
+
+        // 3) go-keyring-encoded:<hex of go-keyring-base64:...>
+        let nestedJSON = try makePayloadJSON(name: "acct-nested", email: "nested@example.com")
+        let nestedInner = Data(("go-keyring-base64:" + nestedJSON.base64EncodedString()).utf8)
+        try writeProfileSecret(
+            name: "acct-nested",
+            content: "go-keyring-encoded:" + hexEncode(nestedInner),
+            modified: Date(timeIntervalSince1970: 1_700_000_300)
+        )
+
+        // 4) api_key profile (even with a file on disk, config auth_method == "api_key" must skip it)
+        let apiJSON = try makePayloadJSON(name: "acct-apikey", email: "apikey@example.com")
+        try writeProfileSecret(
+            name: "acct-apikey",
+            content: "go-keyring-base64:" + apiJSON.base64EncodedString(),
+            modified: Date(timeIntervalSince1970: 1_700_000_400)
+        )
+
+        // config.json in custom AISW_HOME
+        let configObj: [String: Any] = [
+            "version": 2,
+            "active": ["antigravity": "acct-b64"],
+            "profiles": [
+                "antigravity": [
+                    "acct-b64": [
+                        "auth_method": "o_auth",
+                        "credential_backend": "file",
+                        "label": "  Primary Work  ",
+                    ],
+                    "acct-hex": [
+                        "auth_method": "o_auth",
+                        "credential_backend": "file",
+                        "label": "   ",
+                    ],
+                    "acct-nested": [
+                        "auth_method": "o_auth",
+                        "credential_backend": "file",
+                        "label": NSNull(),
+                    ],
+                    "acct-apikey": [
+                        "auth_method": "api_key",
+                        "credential_backend": "file",
+                    ],
+                    "acct-keyring": [
+                        "auth_method": "o_auth",
+                        "credential_backend": "system_keyring",
+                        "label": "Keyring Acct",
+                    ],
+                    "acct-macos-kc": [
+                        "auth_method": "o_auth",
+                        "credential_backend": "macos_keychain",
+                    ],
+                ],
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject: configObj)
+            .write(to: customAisw.appendingPathComponent("config.json"))
+
+        // 5) ~/.gemini/jetski-standalone-oauth-token (raw JSON, unique email)
+        let geminiDir = root.appendingPathComponent(".gemini", isDirectory: true)
+        try fm.createDirectory(at: geminiDir, withIntermediateDirectories: true)
+        let jetskiFile = geminiDir.appendingPathComponent("jetski-standalone-oauth-token")
+        let standaloneJSON = try makePayloadJSON(name: "standalone", email: "standalone@example.com")
+        try standaloneJSON.write(to: jetskiFile)
+
+        // Discovery 0: default file-only mode (includeLiveKeychain: false, includeSystemKeyring: false, no live override)
+        // Discovers aisw file profiles + jetski standalone cleanly with zero Keychain calls.
+        let d0 = GeminiProvider.discover(
+            homeDirectory: root.path,
+            aiswHomeOverride: customAisw.path,
+            includeLiveKeychain: false,
+            includeSystemKeyring: false,
+            fileManager: fm
+        )
+        try expect(d0.accounts.map(\.profileName) == ["acct-b64", "acct-hex", "acct-nested", "standalone"],
+                   "file-only discovery should include aisw file + jetski profiles only: \(d0.accounts.map(\.profileName))")
+        try expect(d0.accounts.allSatisfy { $0.source == .aiswFile || $0.source == .jetskiStandalone },
+                   "file-only discovery must never include Keychain sources")
+        try expect(d0.liveEmail == nil && !d0.liveMismatch,
+                   "file-only discovery without live Keychain must have nil liveEmail and liveMismatch == false")
+        try expect(d0.hasKeyringProfiles, "hasKeyringProfiles should still be detected from config.json")
+        try expect(d0.skipped.contains { $0.profileName == "acct-keyring" && $0.reason == .systemKeyringDisabled },
+                   "system_keyring profile must be skipped in file-only mode")
+
+        // Discovery A: AISW_HOME override + config labels + api_key/system_keyring skipped + jetski union + live-only account
+        let d1 = GeminiProvider.discover(
+            homeDirectory: root.path,
+            aiswHomeOverride: customAisw.path,
+            includeLiveKeychain: false,
+            includeSystemKeyring: false,
+            livePayloadOverride: (email: "LiveOnly@Example.com", expiry: Date(timeIntervalSince1970: 2_000_000_000), hasRefresh: true),
+            fileManager: fm
+        )
+        try expect(d1.aiswActiveProfile == "acct-b64", "aiswActiveProfile mismatch")
+        try expect(d1.hasKeyringProfiles, "hasKeyringProfiles should be true")
+        try expect(d1.liveEmail == "LiveOnly@Example.com", "liveEmail mismatch")
+        try expect(d1.liveMismatch, "liveMismatch should be true when live email differs from active aisw profile")
+        try expect(d1.skipped.contains { $0.profileName == "acct-apikey" && $0.reason == .apiKey },
+                   "api_key profile must be skipped with .apiKey")
+        try expect(d1.skipped.contains { $0.profileName == "acct-keyring" && $0.reason == .systemKeyringDisabled },
+                   "system_keyring profile must be skipped when includeSystemKeyring == false")
+        try expect(d1.skipped.contains { $0.profileName == "acct-macos-kc" && $0.reason == .systemKeyringDisabled },
+                   "macos_keychain profile must be skipped when includeSystemKeyring == false")
+        try expect(d1.skipped.first { $0.profileName == "acct-apikey" }?.duplicateOf == nil,
+                   "non-duplicate skipped reason must have duplicateOf == nil")
+
+        // Order: active first (acct-b64), then liveActive (live), then displayLabel ascending
+        try expect(d1.accounts.map(\.profileName) == ["acct-b64", "live", "acct-hex", "acct-nested", "standalone"],
+                   "unexpected order/union: \(d1.accounts.map(\.profileName))")
+        let primary = d1.accounts[0]
+        try expect(primary.displayLabel == "Primary Work", "trimmed config label should become displayLabel")
+        try expect(primary.aiswProfileName == "acct-b64", "aiswProfileName should be set for aisw profile")
+        try expect(primary.source == .aiswFile, "primary source should be .aiswFile")
+        try expect(primary.isActive && !primary.isLiveActive, "primary active/live flags mismatch")
+
+        let liveOnly = d1.accounts[1]
+        try expect(liveOnly.source == .liveKeychain && liveOnly.isLiveActive && !liveOnly.isActive, "liveOnly flags mismatch")
+        try expect(liveOnly.aiswProfileName == nil, "liveOnly must not have aiswProfileName")
+        try expect(liveOnly.accountKey == "liveonly@example.com", "liveOnly accountKey mismatch")
+        let liveUsage = GeminiProvider.placeholder(liveOnly)
+        try expect(liveUsage.geminiSource == .liveKeychain && liveUsage.isLiveAccount, "live placeholder metadata mismatch")
+        try expect(liveUsage.localizedAccountLabel(.en) == Loc.tr("gemini.profile.live", .en), "live label localization mismatch")
+
+        let hexAcct = d1.accounts[2]
+        try expect(hexAcct.displayLabel == "acct-hex", "whitespace label should fall back to profileName")
+        try expect(hexAcct.accountKey == "hex@example.com", "hex envelope email mismatch")
+
+        let nestedAcct = d1.accounts[3]
+        try expect(nestedAcct.accountKey == "nested@example.com", "nested hex->b64 email mismatch")
+
+        let standaloneAcct = d1.accounts[4]
+        try expect(standaloneAcct.source == .jetskiStandalone && standaloneAcct.aiswProfileName == nil, "standalone metadata mismatch")
+        let standaloneUsage = GeminiProvider.placeholder(standaloneAcct)
+        try expect(standaloneUsage.localizedAccountLabel(.en) == Loc.tr("gemini.profile.standalone", .en), "standalone label localization mismatch")
+
+        // syncFingerprint reflects metadata changes
+        var mutatedPrimary = primary
+        mutatedPrimary.displayLabel = "Renamed"
+        try expect(mutatedPrimary.syncFingerprint != primary.syncFingerprint, "syncFingerprint must change when displayLabel changes")
+
+        // Discovery B: livePayloadOverride matches existing non-active aisw profile -> marks isLiveActive + liveMismatch
+        let d2 = GeminiProvider.discover(
+            homeDirectory: root.path,
+            aiswHomeOverride: customAisw.path,
+            includeLiveKeychain: false,
+            includeSystemKeyring: false,
+            livePayloadOverride: (email: "HEX@example.com", expiry: nil, hasRefresh: false),
+            fileManager: fm
+        )
+        try expect(d2.liveMismatch, "live email matching non-active aisw profile should set liveMismatch")
+        try expect(d2.accounts.map(\.profileName) == ["acct-b64", "acct-hex", "acct-nested", "standalone"],
+                   "matching live email should dedupe into acct-hex and sort right after active: \(d2.accounts.map(\.profileName))")
+        try expect(d2.accounts[1].isLiveActive && d2.accounts[1].source == .aiswFile,
+                   "aisw profile must win canonical over liveKeychain and gain isLiveActive")
+
+        // Discovery C: livePayloadOverride matches active aisw profile -> liveMismatch == false
+        let d3 = GeminiProvider.discover(
+            homeDirectory: root.path,
+            aiswHomeOverride: customAisw.path,
+            includeLiveKeychain: false,
+            includeSystemKeyring: false,
+            livePayloadOverride: (email: "primary@example.com", expiry: nil, hasRefresh: true),
+            fileManager: fm
+        )
+        try expect(!d3.liveMismatch, "matching active & live emails must have liveMismatch == false")
+        try expect(d3.accounts[0].isActive && d3.accounts[0].isLiveActive, "active profile should also be isLiveActive")
+
+        // Discovery D: liveKeychain beats jetskiStandalone when they share the same non-aisw email
+        let d4 = GeminiProvider.discover(
+            homeDirectory: root.path,
+            aiswHomeOverride: customAisw.path,
+            includeLiveKeychain: false,
+            includeSystemKeyring: false,
+            livePayloadOverride: (email: "standalone@example.com", expiry: nil, hasRefresh: true),
+            fileManager: fm
+        )
+        let shared = d4.accounts.first { $0.accountKey == "standalone@example.com" }
+        try expect(shared?.source == .liveKeychain, "liveKeychain should outrank jetskiStandalone on email tie")
+
+        // Discovery E: jetskiStandalone sharing email with aisw profile dedupes under aisw profile
+        try hexJSON.write(to: jetskiFile)
+        let d5 = GeminiProvider.discover(
+            homeDirectory: root.path,
+            aiswHomeOverride: customAisw.path,
+            includeLiveKeychain: false,
+            includeSystemKeyring: false,
+            fileManager: fm
+        )
+        try expect(d5.accounts.filter { $0.accountKey == "hex@example.com" }.count == 1, "jetski duplicate email must dedupe")
+        try expect(d5.accounts.first { $0.accountKey == "hex@example.com" }?.source == .aiswFile,
+                   "aiswFile must win canonical over jetskiStandalone")
+    }
+
+    private static func testAiswSwitchValidationAndRunner() throws {
+        try expect(GeminiProvider.isValidAiswProfileName("profile12345"), "alphanumeric profile name valid")
+        try expect(GeminiProvider.isValidAiswProfileName("work_1-test"), "underscore/hyphen profile name valid")
+        try expect(!GeminiProvider.isValidAiswProfileName(""), "empty profile name invalid")
+        try expect(!GeminiProvider.isValidAiswProfileName("-flag"), "leading dash profile name invalid")
+        try expect(!GeminiProvider.isValidAiswProfileName("../etc"), "path traversal invalid")
+        try expect(!GeminiProvider.isValidAiswProfileName("a b"), "space in profile name invalid")
+        try expect(!GeminiProvider.isValidAiswProfileName(String(repeating: "a", count: 65)), ">64 char profile name invalid")
+        try expect(GeminiProvider.isValidAiswProfileName(String(repeating: "a", count: 64)), "64 char profile name valid")
+
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("um-aisw-bin-\(UUID().uuidString)", isDirectory: true)
+        let localBin = root.appendingPathComponent(".local/bin", isDirectory: true)
+        try fm.createDirectory(at: localBin, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let mockAisw = localBin.appendingPathComponent("aisw")
+        let logFile = root.appendingPathComponent("switch.log")
+        let script = """
+        #!/bin/sh
+        if [ "$3" = "fail_profile" ]; then
+            echo '{"error":"profile not found"}'
+            exit 2
+        fi
+        if [ "$3" = "slow_profile" ]; then
+            exec sleep 5
+        fi
+        printf '%s|%s' "$AISW_HOME" "$*" > "\(logFile.path)"
+        echo '{"ok":true}'
+        exit 0
+        """
+        try script.write(to: mockAisw, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockAisw.path)
+
+        let foundBin = GeminiProvider.aiswBinaryPath(homeDirectory: root.path, environment: ["PATH": ""], fileManager: fm)
+        try expect(foundBin == mockAisw.path, "aiswBinaryPath should locate ~/.local/bin/aisw, got \(foundBin ?? "nil")")
+
+        // Validation error
+        var sawInvalid = false
+        do {
+            try runAsync {
+                try await GeminiProvider.runAiswSwitch(profileName: "../bad", binaryPath: mockAisw.path, timeoutSeconds: 2)
+            }
+        } catch GeminiProvider.AiswSwitchError.invalidProfileName {
+            sawInvalid = true
+        }
+        try expect(sawInvalid, "invalid profile name must throw invalidProfileName")
+
+        // Non-zero exit extracts JSON error message
+        var sawFailDetail = false
+        do {
+            try runAsync {
+                try await GeminiProvider.runAiswSwitch(profileName: "fail_profile", binaryPath: mockAisw.path, timeoutSeconds: 2)
+            }
+        } catch let err as GeminiProvider.AiswSwitchError {
+            if case .commandFailed(_, let status, let detail) = err, status == 2, detail.contains("profile not found") {
+                sawFailDetail = true
+            }
+        }
+        try expect(sawFailDetail, "non-zero exit should throw commandFailed with JSON detail")
+
+        // Timeout kills hung child promptly
+        let timeoutStart = Date()
+        var sawTimeout = false
+        do {
+            try runAsync {
+                try await GeminiProvider.runAiswSwitch(profileName: "slow_profile", binaryPath: mockAisw.path, timeoutSeconds: 0.25)
+            }
+        } catch GeminiProvider.AiswSwitchError.timeout {
+            sawTimeout = true
+        }
+        let timeoutElapsed = Date().timeIntervalSince(timeoutStart)
+        try expect(sawTimeout, "hung aisw process should time out cleanly")
+        try expect(timeoutElapsed < 2.0, "timeout should return promptly (<2s), took \(String(format: "%.2f", timeoutElapsed))s")
+
+        // Success forwards args and AISW_HOME
+        let fakeAiswHome = root.appendingPathComponent("env-aisw").path
+        try runAsync {
+            try await GeminiProvider.runAiswSwitch(
+                profileName: "good_acct",
+                aiswHomeOverride: fakeAiswHome,
+                binaryPath: mockAisw.path,
+                timeoutSeconds: 2
+            )
+        }
+        let logged = try String(contentsOf: logFile, encoding: .utf8)
+        try expect(logged == "\(fakeAiswHome)|use antigravity good_acct --non-interactive --json",
+                   "unexpected aisw invocation log: \(logged)")
+    }
+
+    private static func openFDCount() -> Int {
+        (try? FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count) ?? -1
+    }
+
+    private static func testAiswWatcherDebounceAndCleanup() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("um-watcher-\(UUID().uuidString)", isDirectory: true)
+        let aiswHome = root.appendingPathComponent(".aisw", isDirectory: true)
+        let agyRoot = aiswHome.appendingPathComponent("profiles/antigravity", isDirectory: true)
+        let acct1 = agyRoot.appendingPathComponent("acct1", isDirectory: true)
+        let geminiHome = root.appendingPathComponent(".gemini", isDirectory: true)
+        try fm.createDirectory(at: acct1, withIntermediateDirectories: true)
+        try fm.createDirectory(at: geminiHome, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let baselineFDs = openFDCount()
+        let hits = LockedCounter()
+        let eventSem = DispatchSemaphore(value: 0)
+
+        let watcher = AiswWatcher(
+            aiswHome: aiswHome.path,
+            geminiHome: geminiHome.path,
+            debounceSeconds: 0.15,
+            onChange: {
+                hits.increment()
+                eventSem.signal()
+            }
+        )
+        watcher.start()
+        defer { watcher.stop() }
+
+        let initialWatched = watcher.watchedPathCountForTest
+        try expect(initialWatched >= 5, "expected >=5 watched dirs (aisw, profiles, antigravity, acct1, gemini), got \(initialWatched)")
+
+        // Burst: atomic rename onto config.json + write inside acct1 -> debounced to a single callback
+        let tmpCfg = aiswHome.appendingPathComponent("config.json.tmp")
+        let cfg = aiswHome.appendingPathComponent("config.json")
+        try Data(#"{"version":2,"active":{"antigravity":"acct1"}}"#.utf8).write(to: tmpCfg)
+        try expect(Darwin.rename(tmpCfg.path, cfg.path) == 0, "atomic rename config.json failed")
+        try Data("v1".utf8).write(to: acct1.appendingPathComponent("keyring-secret.json"))
+        try Data("v2".utf8).write(to: acct1.appendingPathComponent("keyring-secret.json"))
+
+        try expect(eventSem.wait(timeout: .now() + 2.0) == .success, "AiswWatcher did not fire after config.json atomic rename")
+        // Brief settle window to confirm burst was coalesced into 1 callback
+        Thread.sleep(forTimeInterval: 0.25)
+        try expect(hits.value == 1, "burst should debounce into 1 callback, got \(hits.value)")
+
+        // Add new profile subdir -> watcher must re-arm and fire
+        let acct2 = agyRoot.appendingPathComponent("acct2", isDirectory: true)
+        try fm.createDirectory(at: acct2, withIntermediateDirectories: true)
+        try expect(eventSem.wait(timeout: .now() + 2.0) == .success, "AiswWatcher did not fire for new profile subdir")
+        try expect(watcher.watchedPathCountForTest == initialWatched + 1,
+                   "AiswWatcher should re-arm new profile subdir: expected \(initialWatched + 1), got \(watcher.watchedPathCountForTest)")
+
+        // Writing inside newly armed acct2 should also trigger callback
+        try Data("new-secret".utf8).write(to: acct2.appendingPathComponent("keyring-secret.json"))
+        try expect(eventSem.wait(timeout: .now() + 2.0) == .success, "AiswWatcher did not fire for write inside newly armed subdir")
+
+        watcher.stop()
+        try expect(watcher.watchedPathCountForTest == 0, "watcher.stop() must clear all watched paths")
+        let afterFDs = openFDCount()
+        if baselineFDs > 0 && afterFDs > 0 {
+            try expect(afterFDs <= baselineFDs + 1, "FD leak after AiswWatcher.stop(): baseline=\(baselineFDs), after=\(afterFDs)")
+        }
     }
 
     private static func writeAiswActive(home: URL, name: String) throws {

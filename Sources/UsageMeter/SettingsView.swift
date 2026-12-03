@@ -25,6 +25,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
         let refresh: () -> Void = { [weak self] in Task { @MainActor in self?.rebuild() } }
         store.$results.sink { _ in refresh() }.store(in: &cancellables)
+        store.$geminiDiscovery.sink { _ in refresh() }.store(in: &cancellables)
         Prefs.shared.objectWillChange.sink { _ in refresh() }.store(in: &cancellables)
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -91,17 +92,43 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 }
             }
             if p == .gemini, Prefs.shared.isProviderEnabled(.gemini) {
-                let accounts = GeminiProvider.discover().accounts
+                let accounts: [GeminiAccount]
+                if !store.geminiDiscovery.accounts.isEmpty {
+                    accounts = store.geminiDiscovery.accounts
+                } else if store.lastRefresh == nil {
+                    // 主執行緒 fallback 僅做純磁碟掃描，避免在開啟偏好設定時同步碰 Keychain 卡住 UI。
+                    accounts = GeminiProvider.discover(
+                        aiswHomeOverride: ProcessInfo.processInfo.environment["AISW_HOME"],
+                        includeLiveKeychain: false,
+                        includeSystemKeyring: false
+                    ).accounts
+                } else {
+                    accounts = []
+                }
                 if accounts.count > 1 {
                     for account in accounts {
                         let title = geminiAccountTitle(account)
                         let accountCb = NSButton(checkboxWithTitle: title, target: self, action: #selector(geminiAccountToggled))
                         accountCb.state = Prefs.shared.isGeminiAccountEnabled(account.accountKey) ? .on : .off
                         accountCb.identifier = NSUserInterfaceItemIdentifier("geminiAccount|\(account.accountKey)")
-                        accountCb.toolTip = account.email
+                        accountCb.toolTip = geminiAccountTooltip(account)
                         providerRows.append(indented(accountCb))
                     }
                 }
+                let sortPopup = popup(
+                    GeminiSortOrder.allCases.map { Loc.tr($0.locKey, lang) },
+                    selected: GeminiSortOrder.allCases.firstIndex(of: Prefs.shared.geminiSortOrder) ?? 0,
+                    action: #selector(geminiSortOrderChanged)
+                )
+                providerRows.append(indented(labeledRow(Loc.tr("gemini.sort.label", lang), sortPopup)))
+                let keyringCb = NSButton(
+                    checkboxWithTitle: Loc.tr("gemini.keyring.read", lang),
+                    target: self,
+                    action: #selector(geminiKeyringToggled)
+                )
+                keyringCb.state = Prefs.shared.readAiswKeyringProfiles ? .on : .off
+                keyringCb.toolTip = Loc.tr("gemini.keyring.tooltip", lang)
+                providerRows.append(indented(keyringCb))
             }
         }
         let checkUpdate = NSButton(title: Loc.tr("btn.checkUpdate", lang),
@@ -196,6 +223,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         h.orientation = .horizontal
         h.spacing = 0
         h.alignment = .centerY
+        if view is NSStackView {
+            h.distribution = .fill
+        }
         return h
     }
 
@@ -208,10 +238,40 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func geminiAccountTitle(_ account: GeminiAccount) -> String {
-        if account.isActive {
-            return "\(account.profileName) · \(Loc.tr("gemini.profile.active", lang))"
+        let base: String
+        if account.source == .liveKeychain && (account.displayLabel == "live" || account.displayLabel.isEmpty) {
+            base = Loc.tr("gemini.profile.live", lang)
+        } else if account.source == .jetskiStandalone && account.displayLabel == "standalone" {
+            base = Loc.tr("gemini.profile.standalone", lang)
+        } else {
+            base = account.displayLabel
         }
-        return account.profileName
+        var tags: [String] = []
+        if account.isActive {
+            tags.append(Loc.tr("gemini.profile.active", lang))
+        }
+        if (account.isLiveActive && !account.isActive) || account.source == .liveKeychain {
+            tags.append(Loc.tr("gemini.profile.liveBadge", lang))
+        }
+        if tags.isEmpty { return base }
+        return "\(base) · \(tags.joined(separator: " · "))"
+    }
+
+    private func geminiAccountTooltip(_ account: GeminiAccount) -> String {
+        let sourceLabel: String
+        switch account.source {
+        case .aiswFile:         sourceLabel = "aisw (file)"
+        case .aiswKeyring:      sourceLabel = "aisw (system_keyring)"
+        case .jetskiStandalone: sourceLabel = "jetski-standalone"
+        case .liveKeychain:     sourceLabel = "Keychain"
+        }
+        var parts: [String] = []
+        if let email = account.email, !email.isEmpty { parts.append(email) }
+        if account.displayLabel != account.profileName, !account.profileName.isEmpty {
+            parts.append("profile: \(account.profileName)")
+        }
+        parts.append(sourceLabel)
+        return parts.joined(separator: " · ")
     }
 
     /// 選單列「窗口」只在鎖定單一來源（含單一帳號）時出現。
@@ -316,6 +376,15 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         let parts = raw.split(separator: "|", maxSplits: 1).map(String.init)
         guard parts.count == 2, parts[0] == "geminiAccount" else { return }
         Prefs.shared.setGeminiAccount(parts[1], enabled: sender.state == .on)
+        Task { await store.refresh(.gemini) }
+    }
+    @objc private func geminiSortOrderChanged(_ sender: NSPopUpButton) {
+        guard sender.indexOfSelectedItem >= 0,
+              sender.indexOfSelectedItem < GeminiSortOrder.allCases.count else { return }
+        Prefs.shared.geminiSortOrder = GeminiSortOrder.allCases[sender.indexOfSelectedItem]
+    }
+    @objc private func geminiKeyringToggled(_ sender: NSButton) {
+        Prefs.shared.readAiswKeyringProfiles = (sender.state == .on)
         Task { await store.refresh(.gemini) }
     }
     @objc private func codexResetShowToggled(_ sender: NSButton) {

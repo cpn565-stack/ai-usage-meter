@@ -22,11 +22,17 @@ final class UsageStore: ObservableObject {
     @Published var lastSuccessfulRefresh: Date?
     @Published var codexDiscovery = CodexDiscovery(accounts: [], skipped: [])
     @Published var geminiDiscovery = GeminiDiscovery(accounts: [], skipped: [])
+    @Published var switchingGeminiProfile: String? = nil
+    @Published var geminiSwitchError: String? = nil
 
     private var timer: Timer?
+    private var aiswWatcher: AiswWatcher?
+    private var wakeObserver: NSObjectProtocol?
+    private var wakeTask: Task<Void, Never>?
     private var backoffUntil: [String: Date] = [:]
     private var backoffStep: [String: TimeInterval] = [:]
     private var inFlightProviders = Set<ProviderID>()
+    private var pendingGeminiDiskSync = false
     private var cancellables = Set<AnyCancellable>()
 
     /// - Parameter skipInitialRefresh: self-test / 布局探測用,不連網。
@@ -35,19 +41,48 @@ final class UsageStore: ObservableObject {
         if !skipInitialRefresh {
             seedCodexPlaceholders()
             seedGeminiPlaceholders()
+            let watcher = AiswWatcher { [weak self] in
+                Task { @MainActor in await self?.syncGeminiFromDisk() }
+            }
+            watcher.start()
+            aiswWatcher = watcher
             Task { await refreshAll() }
+
+            // 電腦喚醒時去抖 3 秒再重抓（等網路與 agy/aisw 就緒；睡眠期間 token 可能過期）。
+            wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.scheduleWakeRefresh()
+                }
+            }
         }
         // 更新頻率改變時重設計時器。
         Prefs.shared.$pollInterval
             .sink { [weak self] iv in self?.reschedule(iv) }
             .store(in: &cancellables)
         reschedule(Prefs.shared.pollInterval)
+    }
 
-        // 電腦喚醒時重抓(睡眠期間 token 可能過期)。
-        NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in await self?.refreshAll() }
+    deinit {
+        timer?.invalidate()
+        wakeTask?.cancel()
+        aiswWatcher?.stop()
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
+    }
+
+    private func scheduleWakeRefresh() {
+        wakeTask?.cancel()
+        wakeTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 3_000_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            await self?.refreshAll()
         }
     }
 
@@ -73,18 +108,21 @@ final class UsageStore: ObservableObject {
     /// 資料過舊才重抓(用於打開選單時)。
     func refreshIfStale(_ minInterval: TimeInterval) async {
         if isRefreshing { return }
-        let geminiIDs = Set(GeminiProvider.discover().accounts.map(\.accountKey))
-        let codexIDs = Set(CodexProvider.discover().accounts.map(\.accountId))
-        let geminiChanged = geminiIDs != Set(geminiDiscovery.accounts.map(\.accountKey))
-        let codexChanged = codexIDs != Set(codexDiscovery.accounts.map(\.accountId))
         let stale = lastRefresh.map { Date().timeIntervalSince($0) >= minInterval } ?? true
         if stale {
             await refreshAll()
             return
         }
-        // 資料還新，但 aisw / CODEX_HOME 剛多（或少）了一個帳號：只補抓那一家。
-        if geminiChanged { await refresh(.gemini) }
-        if codexChanged { await refresh(.codex) }
+        // 資料還新，但磁碟上的 aisw / Antigravity / CODEX_HOME 可能剛有異動：做增量同步。
+        if Prefs.shared.isProviderEnabled(.gemini) {
+            await syncGeminiFromDisk()
+        }
+        if Prefs.shared.isProviderEnabled(.codex) {
+            let codexIDs = Set(CodexProvider.discover().accounts.map(\.accountId))
+            if codexIDs != Set(codexDiscovery.accounts.map(\.accountId)) {
+                await refresh(.codex)
+            }
+        }
     }
 
     private func reschedule(_ iv: PollInterval) {
@@ -99,6 +137,7 @@ final class UsageStore: ObservableObject {
     func refreshAll() async {
         if isRefreshing { return }
         isRefreshing = true
+        geminiSwitchError = nil
         for p in ProviderID.allCases {
             if Prefs.shared.isProviderEnabled(p) {
                 await refresh(p)
@@ -122,9 +161,44 @@ final class UsageStore: ObservableObject {
         }
         if p == .gemini {
             await refreshGemini()
+            while pendingGeminiDiskSync && Prefs.shared.isProviderEnabled(.gemini) {
+                pendingGeminiDiskSync = false
+                await performSyncGeminiFromDisk()
+            }
             return
         }
         await refreshSingleSlot(p)
+    }
+
+    /// 透過 `aisw use antigravity <profile>` 一鍵切換 Antigravity 帳號，成功後立即做磁碟增量同步。
+    func switchGeminiProfile(_ profileName: String) async {
+        guard switchingGeminiProfile == nil else { return }
+        switchingGeminiProfile = profileName
+        geminiSwitchError = nil
+        defer { switchingGeminiProfile = nil }
+        do {
+            try await GeminiProvider.switchAiswProfile(profileName)
+            await syncGeminiFromDisk()
+        } catch {
+            geminiSwitchError = error.localizedDescription
+        }
+    }
+
+    /// 磁碟增量同步（由 `AiswWatcher`、`refreshIfStale` 或切換帳號觸發）：
+    /// 僅 metadata 變動（isActive / isLiveActive / displayLabel / aiswProfileName）時就地更新、零網路呼叫；
+    /// 新增帳號或憑證有異動時才清除其 backoff 並單獨抓取。
+    func syncGeminiFromDisk() async {
+        guard Prefs.shared.isProviderEnabled(.gemini) else { return }
+        if inFlightProviders.contains(.gemini) {
+            pendingGeminiDiskSync = true
+            return
+        }
+        inFlightProviders.insert(.gemini)
+        defer { inFlightProviders.remove(.gemini) }
+        repeat {
+            pendingGeminiDiskSync = false
+            await performSyncGeminiFromDisk()
+        } while pendingGeminiDiskSync && Prefs.shared.isProviderEnabled(.gemini)
     }
 
     private func refreshSingleSlot(_ p: ProviderID) async {
@@ -203,8 +277,17 @@ final class UsageStore: ObservableObject {
         }
     }
 
+    private enum GeminiFetchOutcome {
+        case success(ProviderUsage)
+        case providerError(ProviderError)
+        case otherError(String)
+    }
+
     private func refreshGemini() async {
-        let discovery = GeminiProvider.discover()
+        let includeKeyring = Prefs.shared.readAiswKeyringProfiles
+        let discovery = await Task.detached(priority: .utility) {
+            GeminiProvider.discoverForApp(includeSystemKeyring: includeKeyring)
+        }.value
         geminiDiscovery = discovery
         let wanted = discovery.accounts.filter { Prefs.shared.isGeminiAccountEnabled($0.accountKey) }
         let wantedIDs = Set(wanted.map(\.accountKey))
@@ -220,6 +303,8 @@ final class UsageStore: ObservableObject {
         }
 
         results[ProviderID.gemini.rawValue] = nil
+        backoffUntil[ProviderID.gemini.rawValue] = nil
+        backoffStep[ProviderID.gemini.rawValue] = nil
         for key in Array(results.keys) {
             guard results[key]?.provider == .gemini else { continue }
             let accountKey = results[key]?.accountKey ?? ""
@@ -233,37 +318,179 @@ final class UsageStore: ObservableObject {
         if wanted.isEmpty { return }
 
         for account in wanted {
-            let usage = GeminiProvider.placeholder(account)
-            if results[usage.slotID] == nil {
-                results[usage.slotID] = usage
+            let placeholder = GeminiProvider.placeholder(account)
+            if var existing = results[placeholder.slotID] {
+                applyAccountMetadata(account, to: &existing)
+                results[placeholder.slotID] = existing
+            } else {
+                results[placeholder.slotID] = placeholder
             }
         }
 
-        await withTaskGroup(of: (String, ProviderUsage, ProviderError?).self) { group in
-            for account in wanted {
-                let slot = GeminiProvider.placeholder(account).slotID
-                if let until = backoffUntil[slot], Date() < until { continue }
+        await fetchGeminiAccounts(wanted, respectBackoff: true)
+    }
+
+    private func performSyncGeminiFromDisk() async {
+        let includeKeyring = Prefs.shared.readAiswKeyringProfiles
+        let discovery = await Task.detached(priority: .utility) {
+            GeminiProvider.discoverForApp(includeSystemKeyring: includeKeyring)
+        }.value
+
+        let previous = geminiDiscovery
+        let prevByKey = Dictionary(uniqueKeysWithValues: previous.accounts.map { ($0.accountKey, $0) })
+
+        if discovery.accounts.isEmpty {
+            let hadAccounts = !previous.accounts.isEmpty || results.keys.contains(where: { $0.hasPrefix("gemini:") })
+            for key in Array(results.keys) where key.hasPrefix("gemini:") {
+                results[key] = nil
+                backoffUntil[key] = nil
+                backoffStep[key] = nil
+            }
+            geminiDiscovery = discovery
+            if hadAccounts {
+                await refreshSingleSlot(.gemini)
+            }
+            return
+        }
+
+        let wanted = discovery.accounts.filter { Prefs.shared.isGeminiAccountEnabled($0.accountKey) }
+        let wantedIDs = Set(wanted.map(\.accountKey))
+
+        results[ProviderID.gemini.rawValue] = nil
+        backoffUntil[ProviderID.gemini.rawValue] = nil
+        backoffStep[ProviderID.gemini.rawValue] = nil
+        for key in Array(results.keys) {
+            guard results[key]?.provider == .gemini else { continue }
+            let accountKey = results[key]?.accountKey ?? ""
+            if accountKey.isEmpty || !wantedIDs.contains(accountKey) {
+                results[key] = nil
+                backoffUntil[key] = nil
+                backoffStep[key] = nil
+            }
+        }
+        for key in Array(backoffUntil.keys) where key.hasPrefix("gemini:") {
+            let acctKey = String(key.dropFirst("gemini:".count))
+            if !wantedIDs.contains(acctKey) {
+                backoffUntil[key] = nil
+                backoffStep[key] = nil
+            }
+        }
+
+        var toFetch: [GeminiAccount] = []
+        for account in wanted {
+            let placeholder = GeminiProvider.placeholder(account)
+            let slot = placeholder.slotID
+            let prev = prevByKey[account.accountKey]
+            let credsChanged: Bool
+            if let prev {
+                credsChanged = prev.secretModified != account.secretModified
+                    || prev.source != account.source
+                    || prev.secretPath != account.secretPath
+            } else {
+                credsChanged = true
+            }
+            let missingResult = (results[slot] == nil)
+
+            if credsChanged || missingResult {
+                backoffUntil[slot] = nil
+                backoffStep[slot] = nil
+                if var existing = results[slot] {
+                    applyAccountMetadata(account, to: &existing)
+                    results[slot] = existing
+                } else {
+                    results[slot] = placeholder
+                }
+                toFetch.append(account)
+            } else if var existing = results[slot] {
+                let before = existing
+                applyAccountMetadata(account, to: &existing)
+                if existing != before {
+                    results[slot] = existing
+                }
+            }
+        }
+
+        geminiDiscovery = discovery
+        if !toFetch.isEmpty {
+            await fetchGeminiAccounts(toFetch, respectBackoff: false)
+        }
+    }
+
+    private func fetchGeminiAccounts(_ accounts: [GeminiAccount], respectBackoff: Bool = true) async {
+        guard !accounts.isEmpty else { return }
+        let includeKeyring = Prefs.shared.readAiswKeyringProfiles
+        let now = Date()
+        let eligible: [(GeminiAccount, String)] = accounts.compactMap { account in
+            let slot = GeminiProvider.placeholder(account).slotID
+            if respectBackoff, let until = backoffUntil[slot], now < until { return nil }
+            return (account, slot)
+        }
+        guard !eligible.isEmpty else { return }
+
+        await withTaskGroup(of: (GeminiAccount, String, GeminiFetchOutcome).self) { group in
+            for (account, slot) in eligible {
                 group.addTask {
                     do {
-                        return (slot, try await GeminiProvider.fetch(account: account), nil)
+                        return (account, slot, .success(try await GeminiProvider.fetch(
+                            account: account,
+                            allowLiveKeychainRescue: includeKeyring
+                        )))
                     } catch let error as ProviderError {
-                        return (slot, GeminiProvider.failed(account: account, message: error.errorDescription ?? "\(error)"), error)
+                        return (account, slot, .providerError(error))
                     } catch {
-                        return (slot, GeminiProvider.failed(account: account, message: error.localizedDescription), nil)
+                        return (account, slot, .otherError(error.localizedDescription))
                     }
                 }
             }
-            for await (slot, usage, error) in group {
-                if let error {
-                    applyFailure(slot: slot, provider: .gemini, existing: usage, error: error)
-                } else {
+            for await (account, slot, outcome) in group {
+                switch outcome {
+                case .success(var usage):
+                    applyAccountMetadata(account, to: &usage)
                     results[slot] = usage
                     lastSuccessfulRefresh = Date()
                     backoffStep[slot] = nil
                     backoffUntil[slot] = nil
+                case .providerError(let error):
+                    applyGeminiFailure(account: account, slot: slot, providerError: error)
+                case .otherError(let message):
+                    applyGeminiOtherFailure(account: account, slot: slot, message: message)
                 }
             }
         }
+    }
+
+    /// 套用 Gemini 單帳號失敗（保留既有 buckets 與 plan，只更新 metadata、error 與 updatedAt）。
+    func applyGeminiFailureForAccount(_ account: GeminiAccount, error: Error) {
+        let slot = GeminiProvider.placeholder(account).slotID
+        if let pe = error as? ProviderError {
+            applyGeminiFailure(account: account, slot: slot, providerError: pe)
+        } else {
+            applyGeminiOtherFailure(account: account, slot: slot, message: error.localizedDescription)
+        }
+    }
+
+    private func applyGeminiFailure(account: GeminiAccount, slot: String, providerError: ProviderError) {
+        var existing = results[slot] ?? GeminiProvider.placeholder(account)
+        applyAccountMetadata(account, to: &existing)
+        applyFailure(slot: slot, provider: .gemini, existing: existing, error: providerError)
+    }
+
+    private func applyGeminiOtherFailure(account: GeminiAccount, slot: String, message: String) {
+        var existing = results[slot] ?? GeminiProvider.placeholder(account)
+        applyAccountMetadata(account, to: &existing)
+        existing.error = message
+        existing.updatedAt = Date()
+        results[slot] = existing
+    }
+
+    private func applyAccountMetadata(_ account: GeminiAccount, to usage: inout ProviderUsage) {
+        usage.accountKey = account.accountKey
+        usage.accountLabel = account.displayLabel
+        usage.accountEmail = account.email
+        usage.aiswProfileName = account.aiswProfileName
+        usage.isActiveAccount = account.isActive
+        usage.isLiveAccount = account.isLiveActive
+        usage.geminiSource = account.source
     }
 
     private func seedCodexPlaceholders() {
@@ -281,7 +508,13 @@ final class UsageStore: ObservableObject {
 
     private func seedGeminiPlaceholders() {
         guard Prefs.shared.isProviderEnabled(.gemini) else { return }
-        let discovery = GeminiProvider.discover()
+        // 純讀檔建立初始佔位列（不碰 Keychain，避免在 @MainActor 啟動時被系統授權對話框卡死）；
+        // 隨後的 refreshAll() 會在 Task.detached 透過 discoverForApp 依設定決定是否讀取 Keychain。
+        let discovery = GeminiProvider.discover(
+            aiswHomeOverride: ProcessInfo.processInfo.environment["AISW_HOME"],
+            includeLiveKeychain: false,
+            includeSystemKeyring: false
+        )
         geminiDiscovery = discovery
         let wanted = discovery.accounts.filter { Prefs.shared.isGeminiAccountEnabled($0.accountKey) }
         guard !wanted.isEmpty else { return }
@@ -339,12 +572,36 @@ final class UsageStore: ObservableObject {
 
     private func geminiDisplayOrder(_ a: ProviderUsage, _ b: ProviderUsage) -> Bool {
         let active = geminiDiscovery.accounts.first(where: \.isActive)?.accountKey
-        let aActive = !a.accountKey.isEmpty && a.accountKey == active
-        let bActive = !b.accountKey.isEmpty && b.accountKey == active
+        let aActive = a.isActiveAccount || (!a.accountKey.isEmpty && a.accountKey == active)
+        let bActive = b.isActiveAccount || (!b.accountKey.isEmpty && b.accountKey == active)
         if aActive != bActive { return aActive }
+
+        if geminiDiscovery.liveMismatch {
+            if a.isLiveAccount != b.isLiveAccount { return a.isLiveAccount }
+        }
+
+        if Prefs.shared.geminiSortOrder == .activeThenLowestUsage {
+            let sa = geminiUsageScore(a)
+            let sb = geminiUsageScore(b)
+            switch (sa, sb) {
+            case let (x?, y?) where x != y:
+                return x < y
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            default:
+                break
+            }
+        }
+
         let la = a.accountLabel ?? ""
         let lb = b.accountLabel ?? ""
         return la.localizedStandardCompare(lb) == .orderedAscending
+    }
+
+    private func geminiUsageScore(_ usage: ProviderUsage) -> Double? {
+        enabledBuckets(for: usage).map(\.usedPercent).max() ?? usage.worstPercent
     }
 
     var visibleCodexCount: Int {

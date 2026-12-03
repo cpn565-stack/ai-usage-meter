@@ -31,8 +31,11 @@ final class PanelViewController: NSViewController {
     private var scrollHeight: NSLayoutConstraint!
     private let footerStack = NSStackView()
     var contentSizeDidChange: ((NSSize) -> Void)?
+    /// 測試用：強制模擬本機是否有裝 `aisw`，確保切換按鈕布局在無 `aisw` 環境也能回歸測試。
+    var aiswInstalledOverrideForTest: Bool? = nil
 
     private var lang: AppLanguage { Prefs.shared.language }
+    private var isAiswAvailable: Bool { aiswInstalledOverrideForTest ?? GeminiProvider.isAiswInstalled() }
 
     init(store: UsageStore, openSettings: @escaping () -> Void) {
         self.store = store
@@ -148,6 +151,9 @@ final class PanelViewController: NSViewController {
         store.$isRefreshing.sink { _ in refresh() }.store(in: &cancellables)
         store.$lastRefresh.sink { _ in refresh() }.store(in: &cancellables)
         store.$lastSuccessfulRefresh.sink { _ in refresh() }.store(in: &cancellables)
+        store.$switchingGeminiProfile.sink { _ in refresh() }.store(in: &cancellables)
+        store.$geminiSwitchError.sink { _ in refresh() }.store(in: &cancellables)
+        store.$geminiDiscovery.sink { _ in refresh() }.store(in: &cancellables)
         Prefs.shared.objectWillChange.sink { _ in refresh() }.store(in: &cancellables)
     }
 
@@ -157,6 +163,11 @@ final class PanelViewController: NSViewController {
     }
 
     @objc private func refreshTapped() { Task { await store.refreshAll() } }
+
+    @objc private func switchGeminiTapped(_ sender: NSButton) {
+        guard let profile = sender.identifier?.rawValue, !profile.isEmpty else { return }
+        Task { await store.switchGeminiProfile(profile) }
+    }
 
     /// Self-test probe。不改布局,只量測。
     func probeLayoutForTest() -> PanelLayoutProbe {
@@ -217,6 +228,7 @@ final class PanelViewController: NSViewController {
         // 重建各家用量列
         for v in providerStack.arrangedSubviews { providerStack.removeArrangedSubview(v); v.removeFromSuperview() }
         var rowCount = 0
+        var showedGeminiSwitchError = false
         let multiCodex = store.visibleCodexCount > 1
         let multiGemini = store.visibleGeminiCount > 1
         for usage in store.orderedUsages() where Prefs.shared.isProviderEnabled(usage.provider) {
@@ -231,6 +243,13 @@ final class PanelViewController: NSViewController {
             let shown = usage.buckets.filter { Prefs.shared.isOn(usage.slotID, $0.key, buckets: usage.buckets) }
             // 全取消勾選且無錯誤就整家隱藏
             if shown.isEmpty && usage.error == nil && !usage.buckets.isEmpty { continue }
+            if usage.provider == .gemini, !showedGeminiSwitchError,
+               let switchErr = store.geminiSwitchError, !switchErr.isEmpty {
+                let banner = makeSwitchErrorBanner(switchErr)
+                providerStack.addArrangedSubview(banner)
+                banner.widthAnchor.constraint(equalTo: providerStack.widthAnchor).isActive = true
+                showedGeminiSwitchError = true
+            }
             let row = makeProviderRow(usage, shown: shown, multiCodex: multiCodex, multiGemini: multiGemini)
             providerStack.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: providerStack.widthAnchor).isActive = true
@@ -290,19 +309,85 @@ final class PanelViewController: NSViewController {
     // MARK: - Row builders
 
     private func makeProviderRow(_ usage: ProviderUsage, shown: [UsageBucket], multiCodex: Bool, multiGemini: Bool) -> NSView {
-        let name = makeLabel(usage.rowTitle(multiCodex: multiCodex, multiGemini: multiGemini, lang: lang), size: 13, weight: .semibold)
-        if let email = usage.accountEmail, !email.isEmpty { name.toolTip = email }
+        let title = usage.rowTitle(multiCodex: multiCodex, multiGemini: multiGemini, lang: lang)
+        let name = makeLabel(title, size: 13, weight: .semibold)
+        name.maximumNumberOfLines = 1
+        name.cell?.truncatesLastVisibleLine = true
+        name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        name.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        if let email = usage.accountEmail, !email.isEmpty {
+            name.toolTip = email
+        } else {
+            name.toolTip = title
+        }
+
         let head = NSStackView(views: [name])
         head.orientation = .horizontal
-        head.spacing = 6
+        head.spacing = 5
         head.alignment = .centerY
-        if let plan = usage.plan { head.addArrangedSubview(makeBadge(plan)) }
-        if shouldShowPlanAccessory(usage), let extra = usage.planAccessory, !extra.isEmpty {
-            head.addArrangedSubview(makeBadge(extra))
+
+        if usage.provider == .gemini {
+            if !multiGemini, let plan = usage.plan {
+                head.addArrangedSubview(makeBadge(plan))
+            }
+            if multiGemini && usage.isActiveAccount {
+                head.addArrangedSubview(makeBadge(
+                    Loc.tr("gemini.profile.active", lang),
+                    textColor: .systemGreen,
+                    backgroundColor: NSColor.systemGreen.withAlphaComponent(0.16)
+                ))
+            }
+            if (usage.isLiveAccount && !usage.isActiveAccount) || usage.geminiSource == .liveKeychain {
+                let liveBadge = makeBadge(
+                    Loc.tr("gemini.profile.liveBadge", lang),
+                    textColor: .systemOrange,
+                    backgroundColor: NSColor.systemOrange.withAlphaComponent(0.16)
+                )
+                if store.geminiDiscovery.liveMismatch {
+                    liveBadge.toolTip = Loc.tr("gemini.mismatch.tooltip", lang)
+                }
+                head.addArrangedSubview(liveBadge)
+            }
+        } else {
+            if let plan = usage.plan { head.addArrangedSubview(makeBadge(plan)) }
+            if shouldShowPlanAccessory(usage), let extra = usage.planAccessory, !extra.isEmpty {
+                head.addArrangedSubview(makeBadge(extra))
+            }
         }
+
         let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
         head.addArrangedSubview(spacer)
+
+        if usage.provider == .gemini,
+           isAiswAvailable,
+           let profile = usage.aiswProfileName, !profile.isEmpty {
+            let showSync = usage.isActiveAccount && store.geminiDiscovery.liveMismatch
+            let showSwitch = !usage.isActiveAccount
+            if showSwitch || showSync {
+                let isThisSwitching = (store.switchingGeminiProfile == profile)
+                let btnTitle: String
+                let tint: NSColor
+                if isThisSwitching {
+                    btnTitle = Loc.tr("gemini.action.switching", lang)
+                    tint = .secondaryLabelColor
+                } else if showSync {
+                    btnTitle = Loc.tr("gemini.action.sync", lang)
+                    tint = .systemOrange
+                } else {
+                    btnTitle = Loc.tr("gemini.action.switch", lang)
+                    tint = .controlAccentColor
+                }
+                let btn = PillButton(title: btnTitle, tint: tint, target: self, action: #selector(switchGeminiTapped))
+                btn.identifier = NSUserInterfaceItemIdentifier(profile)
+                btn.isEnabled = (store.switchingGeminiProfile == nil)
+                if showSync {
+                    btn.toolTip = Loc.tr("gemini.mismatch.tooltip", lang)
+                }
+                head.addArrangedSubview(btn)
+            }
+        }
 
         let col = NSStackView(views: [head])
         col.orientation = .vertical
@@ -401,12 +486,11 @@ final class PanelViewController: NSViewController {
         return f.string(from: date)
     }
 
-    private func makeBadge(_ s: String) -> NSView {
-        let box = NSView()
-        box.wantsLayer = true
-        box.layer?.backgroundColor = NSColor.gray.withAlphaComponent(0.15).cgColor
-        box.layer?.cornerRadius = 4
-        let tf = makeLabel(s, size: 10, color: .secondaryLabelColor)
+    private func makeBadge(_ s: String,
+                           textColor: NSColor = .secondaryLabelColor,
+                           backgroundColor: NSColor = NSColor.gray.withAlphaComponent(0.15)) -> NSView {
+        let box = TintBoxView(backgroundColor: backgroundColor, cornerRadius: 4)
+        let tf = makeLabel(s, size: 10, weight: textColor == .secondaryLabelColor ? .regular : .medium, color: textColor)
         tf.translatesAutoresizingMaskIntoConstraints = false
         box.addSubview(tf)
         NSLayoutConstraint.activate([
@@ -420,10 +504,115 @@ final class PanelViewController: NSViewController {
         return box
     }
 
+    private func makeSwitchErrorBanner(_ message: String) -> NSView {
+        let box = TintBoxView(backgroundColor: NSColor.systemOrange.withAlphaComponent(0.14), cornerRadius: 5)
+        let tf = makeLabel(message, size: 10, color: .systemOrange)
+        tf.toolTip = message
+        tf.maximumNumberOfLines = 2
+        tf.lineBreakMode = .byWordWrapping
+        tf.preferredMaxLayoutWidth = panelWidth - 24 - 14
+        tf.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        tf.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(tf)
+        NSLayoutConstraint.activate([
+            tf.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 7),
+            tf.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -7),
+            tf.topAnchor.constraint(equalTo: box.topAnchor, constant: 4),
+            tf.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -4),
+        ])
+        return box
+    }
+
     static func barColor(_ p: Double) -> NSColor {
         if p >= 90 { return .systemRed }
         if p >= 70 { return .systemOrange }
         return .systemGreen
+    }
+}
+
+/// 支援明暗外觀切換的圓角色塊背景。
+private final class TintBoxView: NSView {
+    private let bgColor: NSColor
+
+    init(backgroundColor: NSColor, cornerRadius: CGFloat) {
+        self.bgColor = backgroundColor
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = cornerRadius
+        layer?.backgroundColor = backgroundColor.cgColor
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        layer?.backgroundColor = bgColor.cgColor
+    }
+}
+
+/// 緊湊的膠囊動作按鈕（用於 Antigravity 一鍵切換 / 同步）。
+private final class PillButton: NSButton {
+    private let normalBg: NSColor
+    private let hoverBg: NSColor
+    private var hovering = false
+
+    init(title: String, tint: NSColor, target: AnyObject?, action: Selector?) {
+        self.normalBg = tint.withAlphaComponent(0.14)
+        self.hoverBg = tint.withAlphaComponent(0.24)
+        super.init(frame: .zero)
+        self.title = title
+        self.target = target
+        self.action = action
+        self.isBordered = false
+        self.alignment = .center
+        self.wantsLayer = true
+        self.font = .systemFont(ofSize: 10, weight: .medium)
+        self.attributedTitle = NSAttributedString(
+            string: title,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 10, weight: .medium),
+                .foregroundColor: tint,
+            ]
+        )
+        self.layer?.cornerRadius = 4
+        self.layer?.backgroundColor = normalBg.cgColor
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var intrinsicContentSize: NSSize {
+        let base = super.intrinsicContentSize
+        return NSSize(width: ceil(base.width) + 12, height: max(ceil(base.height) + 4, 18))
+    }
+
+    override var isEnabled: Bool {
+        didSet { alphaValue = isEnabled ? 1.0 : 0.55 }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        layer?.backgroundColor = (hovering ? hoverBg : normalBg).cgColor
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for ta in trackingAreas { removeTrackingArea(ta) }
+        addTrackingArea(NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self
+        ))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard isEnabled else { return }
+        hovering = true
+        layer?.backgroundColor = hoverBg.cgColor
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hovering = false
+        layer?.backgroundColor = normalBg.cgColor
     }
 }
 

@@ -25,7 +25,7 @@ Built with native AppKit (`NSStatusItem` + `NSPopover`). No Dock icon, no backgr
 
 ## Features
 
-- **Five providers** — Claude, Codex, Gemini, Grok, and Grok Bot side by side. Codex shows each unique ChatGPT account from `~/.codex` and `~/.codex-*` (`CODEX_HOME`). Gemini shows each Antigravity account stored by aisw under `~/.aisw/profiles/antigravity/` (new profiles appear on the next refresh). Grok Bot is one weekly bar from its on-disk cache, separate from the Grok CLI row.
+- **Five providers** — Claude, Codex, Gemini, Grok, and Grok Bot side by side. Codex shows each unique ChatGPT account from `~/.codex` and `~/.codex-*` (`CODEX_HOME`). Gemini tracks Antigravity accounts from file-backed `aisw` profiles (`$AISW_HOME` or `~/.aisw`) and `~/.gemini/jetski-standalone-oauth-token` with zero Keychain prompts by default, plus optional opt-in macOS Keychain reading (live `gemini/antigravity` union/rescue and `aisw` `system_keyring` profiles), live file watching, one-click `aisw` switching, active/live mismatch indicators, and sort options. Grok Bot is one weekly bar from its on-disk cache, separate from the Grok CLI row.
 - **Official numbers** — polls each vendor's real usage API (not a local token estimate). Grok Bot does not poll: it shows the weekly snapshot Grok Bot last wrote locally.
 - **Per-bucket detail** — 5h / weekly windows, Claude scoped limits, Gemini family pools (Gemini + Claude/GPT × week/5h), Grok weekly split (Chat / Build / Imagine / Other).
 - **Menu-bar percentage** — show all (max) or a specific provider/bucket.
@@ -38,7 +38,7 @@ Built with native AppKit (`NSStatusItem` + `NSPopover`). No Dock icon, no backgr
 |----------|--------------|-------------------------|
 | **Claude** | Claude desktop app | `~/Library/Application Support/Claude/config.json` + Keychain `Claude Safe Storage` |
 | **Codex** | Codex CLI (`CODEX_HOME` aliases OK) | `~/.codex/auth.json` and `~/.codex-*/auth.json` |
-| **Gemini** | [Antigravity](https://antigravity.google) / `agy`, or aisw profiles | Keychain `gemini` / `antigravity`, plus each `~/.aisw/profiles/antigravity/<name>/keyring-secret.json` |
+| **Gemini** | [Antigravity](https://antigravity.google) / `agy`, or `aisw` profiles | File-backed `aisw` profiles under `$AISW_HOME` / `~/.aisw` and `~/.gemini/jetski-standalone-oauth-token` (zero Keychain prompts by default); optional opt-in Keychain `gemini`/`antigravity` & `aisw` `system_keyring` |
 | **Grok** | [Grok Build CLI](https://x.ai) (`grok login`) | `~/.grok/auth.json` |
 | **Grok Bot** | [Grok Bot](https://x.ai) desktop app, opened at least once | `~/Library/Application Support/Grok Bot/sand-client-persistence` weekly cache (no network, no Keychain) |
 
@@ -80,7 +80,7 @@ Without those secrets, CI still builds, but **prebuilt Gemini token refresh will
 
 - **Claude** — decrypts Electron `safeStorage` token cache (`oauth:tokenCacheV2` / legacy), calls `GET /api/oauth/usage`, refreshes via `platform.claude.com`.
 - **Codex** — discovers unique ChatGPT accounts in `~/.codex` and sibling `~/.codex-*` homes (deduped by `account_id`; nested copies inside `~/.codex/` are ignored), calls the ChatGPT backend usage API per account, refreshes via `auth.openai.com`, and writes rotated tokens only to that account's canonical `auth.json`.
-- **Gemini** — If aisw profiles exist, each `~/.aisw/profiles/antigravity/<name>/keyring-secret.json` is a separate account (deduped by email; the profile named in `active.antigravity` wins ties). Otherwise Antigravity Keychain OAuth. Both call Cloud Code `retrieveUserQuotaSummary` (official **Gemini Models** / **Claude and GPT models** × weekly + 5h); falls back to `fetchAvailableModels` if needed. Refresh uses the public Antigravity desktop OAuth client in `Secrets.example.swift` and writes the new access token only to UsageMeter's own cache.
+- **Gemini** — By default reads only file-backed `aisw` Antigravity profiles (`$AISW_HOME` / `~/.aisw`, reading `config.json` labels, skipping `api_key` profiles) and `~/.gemini/jetski-standalone-oauth-token`, making zero macOS Keychain calls when file-backed profiles exist. Opting in via Preferences also unions/rescues the live `gemini/antigravity` Keychain session (enabling live-mismatch detection) and `aisw` `system_keyring` profiles (deduped by email; active `aisw` profile wins ties). Watches `aisw` / `~/.gemini` directories for instant incremental sync and supports one-click `aisw use antigravity <profile>` switching plus sorting by name or lowest usage. Calls Cloud Code `retrieveUserQuotaSummary` (official **Gemini Models** / **Claude and GPT models** × weekly + 5h); falls back to `fetchAvailableModels` if needed. Refresh uses the public Antigravity desktop OAuth client in `Secrets.example.swift` and writes new access tokens only to UsageMeter's own `0600` cache (never writes back to `aisw` files, `jetski`, or shared Keychain).
 - **Grok** — `~/.grok/auth.json` → `cli-chat-proxy.grok.com/v1/billing?format=credits` (weekly total + product split).
 - **Grok Bot** — reads the plaintext `weekly-usage.cache` blob Grok Bot stores under `sand-client-persistence` (base32 filename). One weekly percent, plan label, and reset time. Picks the cache for the active account slot when that file exists. Does not call the sand API and does not decrypt "Grok Bot Safe Storage". A stale cache is still shown; it updates only after Grok Bot itself refreshes.
 
@@ -96,7 +96,7 @@ Without those secrets, CI still builds, but **prebuilt Gemini token refresh will
 | Symptom | What to try |
 |---------|-------------|
 | Gatekeeper blocks open | Privacy & Security → Open Anyway, or `xattr -dr com.apple.quarantine …` |
-| Keychain prompt loops | Choose **Always Allow** for UsageMeter |
+| Keychain prompt loops | Choose **Always Allow** for UsageMeter; for Gemini with file-backed `aisw` profiles, keep **Read macOS Keychain** off in Preferences (default) for zero prompts |
 | Gemini 401 / empty | Open Antigravity and sign in; wait for token refresh; `swift run UsageMeter --diagnose` |
 | Grok missing | Run `grok login` so `~/.grok/auth.json` exists |
 | Grok Bot missing | Open Grok Bot and let it load once so the local weekly cache exists. This row is not the Grok CLI quota. |

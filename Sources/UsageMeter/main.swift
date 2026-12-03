@@ -108,7 +108,8 @@ if CommandLine.arguments.contains("--once") {
                 let multi = usages.filter { !$0.accountKey.isEmpty }.count > 1
                 for u in usages { await printUsage(u, multiCodex: multi) }
             } else if p == .gemini {
-                let usages = await GeminiProvider.fetchAll()
+                let readKeyring = await MainActor.run { Prefs.shared.readAiswKeyringProfiles }
+                let usages = await GeminiProvider.fetchAll(includeSystemKeyring: readKeyring)
                 let multi = usages.filter { !$0.accountKey.isEmpty }.count > 1
                 for u in usages { await printUsage(u, multiCodex: false, multiGemini: multi) }
             } else {

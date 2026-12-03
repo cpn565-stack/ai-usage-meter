@@ -50,35 +50,80 @@ struct CodexDiscovery: Equatable {
     var skipped: [CodexSkippedHome]
 }
 
-/// aisw 存下來的一個 Antigravity 帳號（`~/.aisw/profiles/antigravity/<name>`）。
+enum GeminiAccountSource: String, Equatable {
+    case aiswFile
+    case aiswKeyring
+    case jetskiStandalone
+    case liveKeychain
+}
+
+enum GeminiSkippedReason: Equatable {
+    case duplicate(of: String)
+    case apiKey
+    case systemKeyringDisabled
+}
+
+/// 本機一個 Antigravity / Gemini 帳號（aisw file、aisw system_keyring、jetski standalone 或共用 Keychain）。
 struct GeminiAccount: Equatable {
-    /// 穩定鍵：email（小寫）；沒有 email 時用 profile 名稱。
+    /// 穩定鍵：email（小寫）；沒有 email 時用 profile 名稱或 `"__live__"`。
     var accountKey: String
     var email: String?
-    /// aisw profile 目錄名，例如 `account4`。
+    /// aisw profile 目錄名（或 `"standalone"` / `"live"`）。
     var profileName: String
+    /// 顯示名稱（aisw config.json 的 `label`，否則回退 `profileName`）。
+    var displayLabel: String
+    /// 對應的 aisw profile 名（非 aisw 來源為 `nil`）。
+    var aiswProfileName: String?
+    var source: GeminiAccountSource
     var secretPath: String
     /// `~/.aisw/config.json` 的 `active.antigravity`。
     var isActive: Bool
+    /// 是否與目前 live Keychain (`gemini/antigravity`) 登入帳號一致。
+    var isLiveActive: Bool
     var secretModified: Date
+
+    var syncFingerprint: String {
+        let mtimeMs = Int64((secretModified.timeIntervalSince1970 * 1000).rounded())
+        return [
+            accountKey,
+            email ?? "",
+            profileName,
+            displayLabel,
+            aiswProfileName ?? "",
+            source.rawValue,
+            secretPath,
+            isActive ? "1" : "0",
+            isLiveActive ? "1" : "0",
+            "\(mtimeMs)",
+        ].joined(separator: "\u{1F}")
+    }
 }
 
 struct GeminiSkippedProfile: Equatable {
     var profileName: String
-    var duplicateOf: String
+    var reason: GeminiSkippedReason
+
+    var duplicateOf: String? {
+        if case .duplicate(let other) = reason { return other }
+        return nil
+    }
 }
 
 struct GeminiDiscovery: Equatable {
     var accounts: [GeminiAccount]
     var skipped: [GeminiSkippedProfile]
+    var aiswActiveProfile: String? = nil
+    var liveEmail: String? = nil
+    var liveMismatch: Bool = false
+    var hasKeyringProfiles: Bool = false
 }
 
 /// 單一 provider 的最新用量結果(成功或失敗)。
 struct ProviderUsage: Equatable {
     var provider: ProviderID
-    /// Codex 多帳號：ChatGPT account id。其他家為空。
+    /// Codex / Gemini 多帳號穩定鍵。其他家為空。
     var accountKey: String = ""
-    /// CODEX_HOME 短名：`default` / `work` / `personal`。
+    /// CODEX_HOME 短名或 Gemini 顯示名稱。
     var accountLabel: String? = nil
     var accountEmail: String? = nil
     var buckets: [UsageBucket]
@@ -87,6 +132,10 @@ struct ProviderUsage: Equatable {
     var planAccessory: String? = nil
     var error: String?
     var updatedAt: Date?
+    var aiswProfileName: String? = nil
+    var isActiveAccount: Bool = false
+    var isLiveAccount: Bool = false
+    var geminiSource: GeminiAccountSource? = nil
 
     static func empty(_ p: ProviderID) -> ProviderUsage {
         ProviderUsage(provider: p, buckets: [], plan: nil, planAccessory: nil, error: nil, updatedAt: nil)
@@ -116,6 +165,14 @@ struct ProviderUsage: Equatable {
     }
 
     func localizedAccountLabel(_ lang: AppLanguage) -> String {
+        if provider == .gemini {
+            if geminiSource == .liveKeychain && (accountLabel == "live" || accountLabel == nil) {
+                return Loc.tr("gemini.profile.live", lang)
+            }
+            if geminiSource == .jetskiStandalone && accountLabel == "standalone" {
+                return Loc.tr("gemini.profile.standalone", lang)
+            }
+        }
         guard let accountLabel, !accountLabel.isEmpty else { return "" }
         if provider == .codex, accountLabel == "default" { return Loc.tr("codex.home.default", lang) }
         return accountLabel
