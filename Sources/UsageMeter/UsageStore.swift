@@ -28,6 +28,7 @@ final class UsageStore: ObservableObject {
     private var credentialPreparation: Task<Void, Never>?
     private var codexDiscoveryTask: Task<CodexDiscovery, Never>?
     private var lastCodexDiscovery: Date?
+    private var cachedCodexDiscovery: CodexDiscovery?
     private var lastAiswCheck: Date?
     private var lastOpenSync: Date?
 
@@ -38,6 +39,22 @@ final class UsageStore: ObservableObject {
     private var backoffUntil: [String: Date] = [:]
     private var backoffStep: [String: TimeInterval] = [:]
     private var inFlightProviders = Set<ProviderID>()
+    private var providerEpoch: [ProviderID: Int] = [:]
+    private var pendingProviderRefresh = Set<ProviderID>()
+    private var syncingOnly = Set<ProviderID>()
+    private var providerWaiters: [ProviderID: [CheckedContinuation<Void, Never>]] = [:]
+    private var roundWaiters: [CheckedContinuation<Void, Never>] = []
+    private var roundNumber = 0
+    private struct AttemptTally {
+        var total = 0
+        var transportFailures = 0
+    }
+    private var roundAttempts: [ProviderID: AttemptTally] = [:]
+    private var lastRoundAllTransportFailures = false
+    private let globalFetchGate = FetchGate(limit: 6)
+    private let codexFetchGate = FetchGate(limit: 3)
+    private let geminiFetchGate = FetchGate(limit: 3)
+    private var emptyDiscoveryCounts: [ProviderID: Int] = [:]
     private var pendingGeminiDiskSync = false
     private var cancellables = Set<AnyCancellable>()
 
@@ -95,8 +112,14 @@ final class UsageStore: ObservableObject {
             } catch {
                 return
             }
-            guard !Task.isCancelled else { return }
-            await self?.refreshAll()
+            guard !Task.isCancelled, let self else { return }
+            let initiated = !self.isRefreshing
+            await self.refreshAll()
+            guard initiated, self.lastRoundAllTransportFailures, !Task.isCancelled else { return }
+            let round = self.roundNumber
+            do { try await Task.sleep(nanoseconds: 10_000_000_000) } catch { return }
+            guard !Task.isCancelled, self.roundNumber == round, !self.isRefreshing else { return }
+            await self.refreshAll()
         }
     }
 
@@ -144,7 +167,7 @@ final class UsageStore: ObservableObject {
         await credentialPreparation?.value
         if let task = codexDiscoveryTask { return await task.value }
         if !force, let last = lastCodexDiscovery, Date().timeIntervalSince(last) < 30 {
-            return codexDiscovery
+            return cachedCodexDiscovery ?? codexDiscovery
         }
         let task = Task.detached(priority: .utility) {
             let id = PerfMetrics.begin("Discovery")
@@ -156,7 +179,7 @@ final class UsageStore: ObservableObject {
         let discovery = await task.value
         codexDiscoveryTask = nil
         lastCodexDiscovery = Date()
-        if Prefs.shared.isProviderEnabled(.codex), codexDiscovery != discovery { codexDiscovery = discovery }
+        cachedCodexDiscovery = discovery
         return discovery
     }
 
@@ -177,47 +200,107 @@ final class UsageStore: ObservableObject {
     }
 
     func refreshAll() async {
-        if isRefreshing { return }
+        if isRefreshing {
+            await withCheckedContinuation { roundWaiters.append($0) }
+            return
+        }
         let perfID = PerfMetrics.begin("RefreshRound")
-        defer { PerfMetrics.end("RefreshRound", perfID) }
+        roundNumber += 1
+        roundAttempts = [:]
         isRefreshing = true
         geminiSwitchError = nil
+        defer {
+            lastRoundAllTransportFailures = !roundAttempts.isEmpty &&
+                roundAttempts.values.allSatisfy { $0.total > 0 && $0.total == $0.transportFailures }
+            lastRefresh = Date()
+            isRefreshing = false
+            let waiters = roundWaiters
+            roundWaiters.removeAll()
+            for waiter in waiters { waiter.resume() }
+            PerfMetrics.end("RefreshRound", perfID)
+        }
         await credentialPreparation?.value
-        await updateAiswAvailability(force: true)
-        for p in ProviderID.allCases {
-            if Prefs.shared.isProviderEnabled(p) {
-                await refresh(p)
-            } else {
-                disableProvider(p)
+        guard !Task.isCancelled else { return }
+        let enabled = ProviderID.allCases.filter { Prefs.shared.isProviderEnabled($0) }
+        for p in ProviderID.allCases where !enabled.contains(p) { disableProvider(p) }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await self.updateAiswAvailability(force: true) }
+            for p in enabled {
+                group.addTask { await self.refresh(p, followUpIfBusy: false) }
             }
         }
-        isRefreshing = false
-        lastRefresh = Date()
     }
 
-    func refresh(_ p: ProviderID) async {
-        guard Prefs.shared.isProviderEnabled(p) else { return }
-        if inFlightProviders.contains(p) { return }
+    /// Called by settings immediately after a source/account/keychain policy change.
+    func providerSettingsChanged(_ p: ProviderID) {
+        providerEpoch[p, default: 0] += 1
+        if !Prefs.shared.isProviderEnabled(p) {
+            pendingProviderRefresh.remove(p)
+            disableProvider(p)
+        } else {
+            Task { await refresh(p) }
+        }
+    }
+
+    private func epoch(for p: ProviderID) -> Int { providerEpoch[p, default: 0] }
+
+    private func accepts(_ p: ProviderID, epoch: Int) -> Bool {
+        !Task.isCancelled && Prefs.shared.isProviderEnabled(p) && self.epoch(for: p) == epoch
+    }
+
+    private func finishProvider(_ p: ProviderID) {
+        inFlightProviders.remove(p)
+        syncingOnly.remove(p)
+        pendingProviderRefresh.remove(p)
+        for waiter in providerWaiters.removeValue(forKey: p) ?? [] { waiter.resume() }
+    }
+
+    func refresh(_ p: ProviderID, followUpIfBusy: Bool = true) async {
+        guard Prefs.shared.isProviderEnabled(p), !Task.isCancelled else { return }
+        if inFlightProviders.contains(p) {
+            if followUpIfBusy || syncingOnly.contains(p) { pendingProviderRefresh.insert(p) }
+            await withCheckedContinuation { providerWaiters[p, default: []].append($0) }
+            return
+        }
         inFlightProviders.insert(p)
-        defer { inFlightProviders.remove(p) }
+        defer { finishProvider(p) }
         let perfID = PerfMetrics.begin("ProviderRefresh")
         defer { PerfMetrics.end("ProviderRefresh", perfID) }
-        await credentialPreparation?.value
-        guard Prefs.shared.isProviderEnabled(p), !Task.isCancelled else { return }
+        repeat {
+            pendingProviderRefresh.remove(p)
+            let current = epoch(for: p)
+            await credentialPreparation?.value
+            guard accepts(p, epoch: current) else { continue }
+            await performRefresh(p, epoch: current)
+        } while pendingProviderRefresh.contains(p) && Prefs.shared.isProviderEnabled(p) && !Task.isCancelled
+    }
 
+    private func performRefresh(_ p: ProviderID, epoch: Int) async {
         if p == .codex {
-            await refreshCodex()
-            return
-        }
-        if p == .gemini {
-            await refreshGemini()
-            while pendingGeminiDiskSync && Prefs.shared.isProviderEnabled(.gemini) {
+            await refreshCodex(epoch: epoch)
+        } else if p == .gemini {
+            await refreshGemini(epoch: epoch)
+            while pendingGeminiDiskSync && accepts(.gemini, epoch: epoch) {
                 pendingGeminiDiskSync = false
-                await performSyncGeminiFromDisk()
+                await performSyncGeminiFromDisk(epoch: epoch)
             }
-            return
+        } else {
+            await refreshSingleSlot(p, epoch: epoch)
         }
-        await refreshSingleSlot(p)
+    }
+
+    private func recordAttempt(_ p: ProviderID, error: Error?) {
+        guard isRefreshing, p != .grokBot else { return }
+        if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
+        var tally = roundAttempts[p, default: AttemptTally()]
+        tally.total += 1
+        if let code = (error as? URLError)?.code,
+           [.timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost,
+            .dnsLookupFailed, .notConnectedToInternet, .internationalRoamingOff,
+            .dataNotAllowed].contains(code) {
+            tally.transportFailures += 1
+        }
+        roundAttempts[p] = tally
     }
 
     /// 透過 `aisw use antigravity <profile>` 一鍵切換 Antigravity 帳號，成功後立即做磁碟增量同步。
@@ -248,34 +331,70 @@ final class UsageStore: ObservableObject {
             return
         }
         inFlightProviders.insert(.gemini)
-        defer { inFlightProviders.remove(.gemini) }
+        syncingOnly.insert(.gemini)
+        defer { finishProvider(.gemini) }
         repeat {
             pendingGeminiDiskSync = false
-            await performSyncGeminiFromDisk()
-        } while pendingGeminiDiskSync && Prefs.shared.isProviderEnabled(.gemini)
-    }
-
-    private func refreshSingleSlot(_ p: ProviderID) async {
-        let slot = p.rawValue
-        if let until = backoffUntil[slot], Date() < until { return }
-        do {
-            commitResult(try await fetchProvider(p), slot: slot)
-            lastSuccessfulRefresh = Date()
-            backoffStep[slot] = nil
-            backoffUntil[slot] = nil
-        } catch let e as ProviderError {
-            applyFailure(slot: slot, provider: p, existing: results[slot] ?? .empty(p), error: e)
-        } catch {
-            var cur = results[slot] ?? .empty(p)
-            cur.error = error.localizedDescription
-            cur.updatedAt = Date()
-            commitResult(cur, slot: slot)
+            let current = epoch(for: .gemini)
+            await performSyncGeminiFromDisk(epoch: current)
+        } while pendingGeminiDiskSync && Prefs.shared.isProviderEnabled(.gemini) && !Task.isCancelled
+        syncingOnly.remove(.gemini)
+        while pendingProviderRefresh.contains(.gemini) && Prefs.shared.isProviderEnabled(.gemini) && !Task.isCancelled {
+            pendingProviderRefresh.remove(.gemini)
+            await performRefresh(.gemini, epoch: epoch(for: .gemini))
         }
     }
 
-    private func refreshCodex() async {
+    private func refreshSingleSlot(_ p: ProviderID, epoch: Int) async {
+        let slot = p.rawValue
+        if let until = backoffUntil[slot], Date() < until { return }
+        do {
+            let usage = try await globalFetchGate.run { try await fetchProvider(p) }
+            guard accepts(p, epoch: epoch) else { return }
+            recordAttempt(p, error: nil)
+            commitResult(usage, slot: slot)
+            lastSuccessfulRefresh = Date()
+            backoffStep[slot] = nil
+            backoffUntil[slot] = nil
+        } catch {
+            guard accepts(p, epoch: epoch), !(error is CancellationError),
+                  (error as? URLError)?.code != .cancelled else { return }
+            recordAttempt(p, error: error)
+            if let typed = error as? ProviderError {
+                applyFailure(slot: slot, provider: p, existing: results[slot] ?? .empty(p), error: typed)
+            } else {
+                var cur = results[slot] ?? .empty(p)
+                cur.error = error.localizedDescription
+                cur.updatedAt = Date()
+                commitResult(cur, slot: slot)
+            }
+        }
+    }
+
+    private func preserveTransientEmpty(_ p: ProviderID, discoveredCount: Int) -> Bool {
+        if discoveredCount > 0 { emptyDiscoveryCounts[p] = 0; return false }
+        let old = results.values.filter { $0.provider == p && !$0.accountKey.isEmpty }
+        guard !old.isEmpty else { return false }
+        emptyDiscoveryCounts[p, default: 0] += 1
+        // First empty observation may be a transient rename/read failure. Keep last
+        // data with an error, never mark it as a successful/live snapshot.
+        guard emptyDiscoveryCounts[p] == 1 else { return false }
+        var next = results
+        for var usage in old {
+            usage.error = ProviderError.noCredentials(p.displayName).errorDescription
+            usage.updatedAt = Date()
+            if p == .gemini { usage.isActiveAccount = false; usage.isLiveAccount = false }
+            next[usage.slotID] = usage
+        }
+        commitResults(next)
+        return true
+    }
+
+    private func refreshCodex(epoch: Int) async {
         let discovery = await discoverCodex(force: true)
-        guard Prefs.shared.isProviderEnabled(.codex), !Task.isCancelled else { return }
+        guard accepts(.codex, epoch: epoch) else { return }
+        if preserveTransientEmpty(.codex, discoveredCount: discovery.accounts.count) { return }
+        if codexDiscovery != discovery { codexDiscovery = discovery }
         let wanted = discovery.accounts.filter { Prefs.shared.isCodexAccountEnabled($0.accountId) }
         let wantedIDs = Set(wanted.map(\.accountId))
 
@@ -308,25 +427,31 @@ final class UsageStore: ObservableObject {
             for account in wanted {
                 let slot = CodexProvider.placeholder(account).slotID
                 if let until = backoffUntil[slot], Date() < until { continue }
+                let providerGate = codexFetchGate, globalGate = globalFetchGate
                 group.addTask {
                     do {
-                        return (slot, CodexProvider.placeholder(account), .success(try await CodexProvider.fetch(account: account)))
+                        let usage = try await providerGate.run {
+                            try await globalGate.run { try await CodexProvider.fetch(account: account) }
+                        }
+                        return (slot, CodexProvider.placeholder(account), .success(usage))
                     } catch {
                         return (slot, CodexProvider.placeholder(account), .failure(error))
                     }
                 }
             }
             for await (slot, fallback, outcome) in group {
-                guard !Task.isCancelled, Prefs.shared.isProviderEnabled(.codex),
+                guard accepts(.codex, epoch: epoch),
                       Prefs.shared.isCodexAccountEnabled(fallback.accountKey) else { continue }
                 switch outcome {
                 case .success(let usage):
+                    recordAttempt(.codex, error: nil)
                     commitResult(usage, slot: slot)
                     lastSuccessfulRefresh = Date()
                     backoffStep[slot] = nil
                     backoffUntil[slot] = nil
                 case .failure(let error):
-                    if error is CancellationError { continue }
+                    if error is CancellationError || (error as? URLError)?.code == .cancelled { continue }
+                    recordAttempt(.codex, error: error)
                     let previous = results[slot] ?? fallback
                     if let typed = error as? ProviderError {
                         applyFailure(slot: slot, provider: .codex, existing: previous, error: typed)
@@ -344,14 +469,16 @@ final class UsageStore: ObservableObject {
     private enum GeminiFetchOutcome {
         case success(ProviderUsage)
         case providerError(ProviderError)
-        case otherError(String)
+        case otherError(Error)
     }
 
-    private func refreshGemini() async {
+    private func refreshGemini(epoch: Int) async {
         let includeKeyring = Prefs.shared.readAiswKeyringProfiles
         let discovery = await Task.detached(priority: .utility) {
             GeminiProvider.discoverForApp(includeSystemKeyring: includeKeyring)
         }.value
+        guard accepts(.gemini, epoch: epoch), Prefs.shared.readAiswKeyringProfiles == includeKeyring else { return }
+        if preserveTransientEmpty(.gemini, discoveredCount: discovery.accounts.count) { return }
         if geminiDiscovery != discovery { geminiDiscovery = discovery }
         let wanted = discovery.accounts.filter { Prefs.shared.isGeminiAccountEnabled($0.accountKey) }
         let wantedIDs = Set(wanted.map(\.accountKey))
@@ -362,7 +489,7 @@ final class UsageStore: ObservableObject {
                 backoffUntil[key] = nil
                 backoffStep[key] = nil
             }
-            await refreshSingleSlot(.gemini)
+            await refreshSingleSlot(.gemini, epoch: epoch)
             return
         }
 
@@ -391,14 +518,16 @@ final class UsageStore: ObservableObject {
             }
         }
 
-        await fetchGeminiAccounts(wanted, respectBackoff: true)
+        await fetchGeminiAccounts(wanted, respectBackoff: true, epoch: epoch)
     }
 
-    private func performSyncGeminiFromDisk() async {
+    private func performSyncGeminiFromDisk(epoch: Int) async {
         let includeKeyring = Prefs.shared.readAiswKeyringProfiles
         let discovery = await Task.detached(priority: .utility) {
             GeminiProvider.discoverForApp(includeSystemKeyring: includeKeyring)
         }.value
+        guard accepts(.gemini, epoch: epoch), Prefs.shared.readAiswKeyringProfiles == includeKeyring else { return }
+        if preserveTransientEmpty(.gemini, discoveredCount: discovery.accounts.count) { return }
 
         let previous = geminiDiscovery
         let prevByKey = Dictionary(uniqueKeysWithValues: previous.accounts.map { ($0.accountKey, $0) })
@@ -412,7 +541,7 @@ final class UsageStore: ObservableObject {
             }
             if geminiDiscovery != discovery { geminiDiscovery = discovery }
             if hadAccounts {
-                await refreshSingleSlot(.gemini)
+                await refreshSingleSlot(.gemini, epoch: epoch)
             }
             return
         }
@@ -476,11 +605,11 @@ final class UsageStore: ObservableObject {
 
         if geminiDiscovery != discovery { geminiDiscovery = discovery }
         if !toFetch.isEmpty {
-            await fetchGeminiAccounts(toFetch, respectBackoff: false)
+            await fetchGeminiAccounts(toFetch, respectBackoff: false, epoch: epoch)
         }
     }
 
-    private func fetchGeminiAccounts(_ accounts: [GeminiAccount], respectBackoff: Bool = true) async {
+    private func fetchGeminiAccounts(_ accounts: [GeminiAccount], respectBackoff: Bool = true, epoch: Int) async {
         guard !accounts.isEmpty else { return }
         let includeKeyring = Prefs.shared.readAiswKeyringProfiles
         let now = Date()
@@ -493,31 +622,40 @@ final class UsageStore: ObservableObject {
 
         await withTaskGroup(of: (GeminiAccount, String, GeminiFetchOutcome).self) { group in
             for (account, slot) in eligible {
+                let providerGate = geminiFetchGate, globalGate = globalFetchGate
                 group.addTask {
                     do {
-                        return (account, slot, .success(try await GeminiProvider.fetch(
-                            account: account,
-                            allowLiveKeychainRescue: includeKeyring
-                        )))
+                        let usage = try await providerGate.run {
+                            try await globalGate.run {
+                                try await GeminiProvider.fetch(account: account, allowLiveKeychainRescue: includeKeyring)
+                            }
+                        }
+                        return (account, slot, .success(usage))
                     } catch let error as ProviderError {
                         return (account, slot, .providerError(error))
                     } catch {
-                        return (account, slot, .otherError(error.localizedDescription))
+                        return (account, slot, .otherError(error))
                     }
                 }
             }
             for await (account, slot, outcome) in group {
+                guard accepts(.gemini, epoch: epoch), Prefs.shared.isGeminiAccountEnabled(account.accountKey),
+                      Prefs.shared.readAiswKeyringProfiles == includeKeyring else { continue }
                 switch outcome {
                 case .success(var usage):
+                    recordAttempt(.gemini, error: nil)
                     applyAccountMetadata(account, to: &usage)
                     commitResult(usage, slot: slot)
                     lastSuccessfulRefresh = Date()
                     backoffStep[slot] = nil
                     backoffUntil[slot] = nil
                 case .providerError(let error):
+                    recordAttempt(.gemini, error: error)
                     applyGeminiFailure(account: account, slot: slot, providerError: error)
-                case .otherError(let message):
-                    applyGeminiOtherFailure(account: account, slot: slot, message: message)
+                case .otherError(let error):
+                    if error is CancellationError || (error as? URLError)?.code == .cancelled { continue }
+                    recordAttempt(.gemini, error: error)
+                    applyGeminiOtherFailure(account: account, slot: slot, message: error.localizedDescription)
                 }
             }
         }
@@ -558,10 +696,10 @@ final class UsageStore: ObservableObject {
     }
 
     private func disableProvider(_ p: ProviderID) {
-        for key in Array(results.keys) where results[key]?.provider == p {
-            commitResult(nil, slot: key)
-        }
-        commitResult(.empty(p), slot: p.rawValue)
+        var next = results.filter { $0.value.provider != p }
+        next[p.rawValue] = .empty(p)
+        commitResults(next)
+        emptyDiscoveryCounts[p] = 0
         if p == .codex || p == .gemini {
             let prefix = p.rawValue
             for key in Array(backoffUntil.keys) where key == prefix || key.hasPrefix("\(prefix):") {

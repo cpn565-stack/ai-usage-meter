@@ -699,9 +699,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     @objc private func providerToggled(_ sender: NSSwitch) {
         guard let raw = sender.identifier?.rawValue, let p = ProviderID(rawValue: raw) else { return }
         Prefs.shared.setProvider(p, enabled: sender.state == .on)
-        if sender.state == .on {
-            Task { await store.refresh(p) }
-        }
+        store.providerSettingsChanged(p)
     }
     @objc private func menuProviderChanged(_ sender: NSPopUpButton) {
         let opts = store.menuSources(lang: lang).map(\.id)
@@ -727,14 +725,14 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         let parts = raw.split(separator: "|", maxSplits: 1).map(String.init)
         guard parts.count == 2, parts[0] == "codexAccount" else { return }
         Prefs.shared.setCodexAccount(parts[1], enabled: sender.state == .on)
-        Task { await store.refresh(.codex) }
+        store.providerSettingsChanged(.codex)
     }
     @objc private func geminiAccountToggled(_ sender: NSButton) {
         guard let raw = sender.identifier?.rawValue else { return }
         let parts = raw.split(separator: "|", maxSplits: 1).map(String.init)
         guard parts.count == 2, parts[0] == "geminiAccount" else { return }
         Prefs.shared.setGeminiAccount(parts[1], enabled: sender.state == .on)
-        Task { await store.refresh(.gemini) }
+        store.providerSettingsChanged(.gemini)
     }
     @objc private func geminiSortOrderChanged(_ sender: NSPopUpButton) {
         guard sender.indexOfSelectedItem >= 0,
@@ -743,7 +741,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
     @objc private func geminiKeyringToggled(_ sender: NSButton) {
         Prefs.shared.readAiswKeyringProfiles = (sender.state == .on)
-        Task { await store.refresh(.gemini) }
+        store.providerSettingsChanged(.gemini)
     }
     @objc private func codexResetShowToggled(_ sender: NSButton) {
         Prefs.shared.showCodexResetCredits = (sender.state == .on)
