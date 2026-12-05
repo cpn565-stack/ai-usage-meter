@@ -96,11 +96,35 @@ enum Loc {
         // 偏好設定「顯示細項」下的勾選（與 5 小時 / 週 同列）
         "codex.reset.show":  [.zhHant: "重置數量",    .ja: "リセット回数",      .en: "Reset credits"],
         // Antigravity 官方 Model Quota：Gemini Models / Claude and GPT models × Weekly + Five Hour
-        "gemini.bucket.gemini.5h":   [.zhHant: "Gemini · 5 小時", .ja: "Gemini · 5時間", .en: "Gemini · 5h"],
-        "gemini.bucket.gemini.week": [.zhHant: "Gemini · 週",     .ja: "Gemini · 週間",  .en: "Gemini · Week"],
-        "gemini.bucket.argon.5h":    [.zhHant: "Argon · 5 小時",  .ja: "Argon · 5時間",  .en: "Argon · 5h"],
-        "gemini.bucket.argon.week":  [.zhHant: "Argon · 週",      .ja: "Argon · 週間",   .en: "Argon · Week"],
-        "gemini.bucket.partner.5h":  [.zhHant: "Claude/GPT · 5 小時", .ja: "Claude/GPT · 5時間", .en: "Claude/GPT · 5h"],
-        "gemini.bucket.partner.week":[.zhHant: "Claude/GPT · 週",   .ja: "Claude/GPT · 週間", .en: "Claude/GPT · Week"],
+        // 卡片列前已有模型圓點識別，去掉多餘的「·」讓三語皆乾淨不截斷
+        "gemini.bucket.gemini.5h":   [.zhHant: "Gemini 5 小時", .ja: "Gemini 5時間", .en: "Gemini 5h"],
+        "gemini.bucket.gemini.week": [.zhHant: "Gemini 週",     .ja: "Gemini 週間",  .en: "Gemini Week"],
+        "gemini.bucket.argon.5h":    [.zhHant: "Argon 5 小時",  .ja: "Argon 5時間",  .en: "Argon 5h"],
+        "gemini.bucket.argon.week":  [.zhHant: "Argon 週",      .ja: "Argon 週間",   .en: "Argon Week"],
+        "gemini.bucket.partner.5h":  [.zhHant: "Claude 5 小時", .ja: "Claude 5時間", .en: "Claude 5h"],
+        "gemini.bucket.partner.week":[.zhHant: "Claude 週",     .ja: "Claude 週間",  .en: "Claude Week"],
+        // UI Refresh: 注意橫幅、狀態過舊、tooltip 節奏與絕對時刻、偏好設定分組
+        "banner.exhausted.reset": [.zhHant: "%@ %@ 已用完 · %@ 後恢復",  .ja: "%@ %@ 上限到達 · %@後に回復",   .en: "%@ %@ exhausted · resets in %@"],
+        "banner.exhausted":       [.zhHant: "%@ %@ 已用完",              .ja: "%@ %@ 上限到達",                .en: "%@ %@ exhausted"],
+        "banner.high.reset":      [.zhHant: "%@ %@ 已用 %d%% · %@ 後重置", .ja: "%@ %@ %d%%使用 · %@後にリセット", .en: "%@ %@ at %d%% · resets in %@"],
+        "banner.high":            [.zhHant: "%@ %@ 已用 %d%%",           .ja: "%@ %@ %d%%使用",                .en: "%@ %@ at %d%%"],
+        "banner.more":            [.zhHant: "另 %d 項",                  .ja: "ほか%d件",                      .en: "+%d more"],
+        "banner.status.exhausted":[.zhHant: "已用完",                    .ja: "上限",                          .en: "100%"],
+        "status.stale":           [.zhHant: "資料可能過舊",              .ja: "データが古い可能性",             .en: "may be stale"],
+        "tip.elapsed":            [.zhHant: "已過 %d%%",                 .ja: "経過 %d%%",                     .en: "%d%% elapsed"],
+        "tip.used":               [.zhHant: "已用 %d%%",                 .ja: "使用 %d%%",                     .en: "%d%% used"],
+        "tip.resetsAt":           [.zhHant: "重置於 %@",                 .ja: "%@ にリセット",                 .en: "resets %@"],
+        "date.today":             [.zhHant: "今天",                      .ja: "今日",                          .en: "Today"],
+        "date.tomorrow":          [.zhHant: "明天",                      .ja: "明日",                          .en: "Tomorrow"],
+        "set.menubar.section":    [.zhHant: "選單列",                    .ja: "メニューバー",                  .en: "Menu bar"],
+        "set.menubar.source":     [.zhHant: "顯示來源",                  .ja: "表示対象",                      .en: "Source"],
+        "set.menubar.preview":    [.zhHant: "預覽",                      .ja: "プレビュー",                    .en: "Preview"],
+        "set.sourcesAndItems":    [.zhHant: "來源與顯示項目",            .ja: "ソースと表示項目",              .en: "Sources & items"],
+        "set.accounts":           [.zhHant: "帳號",                      .ja: "アカウント",                    .en: "Accounts"],
+        // 外觀偏好（UI v2）
+        "pref.appearance":        [.zhHant: "外觀",                      .ja: "外観",                          .en: "Appearance"],
+        "pref.appearance.system": [.zhHant: "跟隨系統",                  .ja: "システム",                      .en: "System"],
+        "pref.appearance.light":  [.zhHant: "淺色",                      .ja: "ライト",                        .en: "Light"],
+        "pref.appearance.dark":   [.zhHant: "深色",                      .ja: "ダーク",                        .en: "Dark"],
     ]
 }

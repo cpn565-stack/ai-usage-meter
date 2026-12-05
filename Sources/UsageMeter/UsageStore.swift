@@ -690,12 +690,11 @@ final class UsageStore: ObservableObject {
         return out
     }
 
-    /// menu bar 標題:依偏好顯示「全部最高」或指定家/指定細項。
-    var menuBarText: String {
+    /// menu bar 對應的百分比（nil 表示尚無資料）。
+    var menuBarPercent: Double? {
         let prefs = Prefs.shared
-        let pct: Double?
         if prefs.menuProvider == "all" {
-            pct = orderedUsages()
+            return orderedUsages()
                 .filter { Prefs.shared.isProviderEnabled($0.provider) }
                 .flatMap { enabledBuckets(for: $0) }
                 .map(\.usedPercent)
@@ -704,9 +703,9 @@ final class UsageStore: ObservableObject {
                   let usage = results[prefs.menuProvider] {
             if !prefs.menuBucketKey.isEmpty,
                let bucket = enabledBuckets(for: usage).first(where: { $0.key == prefs.menuBucketKey }) {
-                pct = bucket.usedPercent
+                return bucket.usedPercent
             } else {
-                pct = enabledBuckets(for: usage).map(\.usedPercent).max()
+                return enabledBuckets(for: usage).map(\.usedPercent).max()
             }
         } else if let p = ProviderID(rawValue: prefs.menuProvider) {
             let buckets = enabledBuckets(p)
@@ -714,14 +713,17 @@ final class UsageStore: ObservableObject {
             if !multi,
                !prefs.menuBucketKey.isEmpty,
                let bucket = buckets.first(where: { $0.key == prefs.menuBucketKey }) {
-                pct = bucket.usedPercent
+                return bucket.usedPercent
             } else {
-                pct = buckets.map(\.usedPercent).max()
+                return buckets.map(\.usedPercent).max()
             }
-        } else {
-            pct = nil
         }
-        if let pct { return "\(Int(pct.rounded()))%" }
+        return nil
+    }
+
+    /// menu bar 標題:依偏好顯示「全部最高」或指定家/指定細項。
+    var menuBarText: String {
+        if let pct = menuBarPercent { return "\(Int(pct.rounded()))%" }
         return "—"
     }
 
@@ -730,7 +732,7 @@ final class UsageStore: ObservableObject {
         return last.addingTimeInterval(secs)
     }
 
-    var activeErrorCount: Int {
+    func activeErrorUsages() -> [ProviderUsage] {
         orderedUsages()
             .filter { Prefs.shared.isProviderEnabled($0.provider) }
             .filter { usage in
@@ -744,6 +746,9 @@ final class UsageStore: ObservableObject {
                 }
                 return usage.error != nil
             }
-            .count
+    }
+
+    var activeErrorCount: Int {
+        activeErrorUsages().count
     }
 }

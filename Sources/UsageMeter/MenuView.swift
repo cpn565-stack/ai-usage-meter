@@ -1,35 +1,52 @@
 import AppKit
 import Combine
 
-let panelWidth: CGFloat = 300
+let panelWidth: CGFloat = 320
 private let listMaxHeight: CGFloat = 460
+private let headerHorizontalPad: CGFloat = 14
+private let cardOuterPad: CGFloat = 10
+private let cardInnerHPad: CGFloat = 11
+private let cardInnerVPad: CGFloat = 9
 /// Header 上下留白：用外層 constraint 常數（不要用 NSStackView.cross-axis edgeInsets——
 /// 實測它會被取成 min(top, bottom) 兩邊通用，非對稱設定直接失效）。
-private let headerTopPad: CGFloat = 16
-private let headerBottomPad: CGFloat = 10
+private let headerTopPad: CGFloat = 14
+private let headerBottomPad: CGFloat = 11
+private let attentionBottomGap: CGFloat = 10
 
-/// 用量列左側標籤欄寬。0.2.8 起 Gemini 標籤變長
-///（`Claude/GPT · 5 小時` 11pt 約 106pt），74 會截成 `...`，故放到 110。
-let barLabelWidth: CGFloat = 110
+/// 用量列左側標籤欄寬（含 Gemini 卡片 5.5pt 模型圓點 + 5pt 間距）。
+/// 三語最長標籤 `Claude 5 小時` / `Gemini 5 小時`（11pt 約 70pt + 10.5pt 圓點 ≈ 81pt），86pt 保留安全餘裕。
+let barLabelWidth: CGFloat = 86
+let modelDotDiameter: CGFloat = 5.5
+let modelDotSpacing: CGFloat = 5
+private let barPercentWidth: CGFloat = 38
+private let barResetMinWidth: CGFloat = 44
 
-/// 點選單列 icon 後彈出的面板(取代 SwiftUI MenuView)。
-/// 布局以 v0.2 為準;只多做「取消細項時高度能縮」與 self-test probe。
+/// 點選單列 icon 後彈出的面板（原生 NSPopover 鎖定啟用態 + 低調微卡片 + 語意漸層進度條）。
 @MainActor
 final class PanelViewController: NSViewController {
     private let store: UsageStore
     private let openSettings: () -> Void
     private var cancellables = Set<AnyCancellable>()
 
+    private let appTile = AppTileView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let statusLabel = NSTextField(labelWithString: "")
-    private let timeLabel = NSTextField(labelWithString: "")
-    private let refreshButton = NSButton()
+    private let errorBadge = ErrorBadgeView()
+    private let refreshButton = IconHoverButton(symbolName: "arrow.clockwise")
     private let spinner = NSProgressIndicator()
     private let headerStack = NSStackView()
+
+    private let attentionHost = NSView()
+    private var attentionHeight: NSLayoutConstraint!
+    private var scrollTopGap: NSLayoutConstraint!
+    private var attentionBannerView: NSView?
+
     private let providerStack = NSStackView()
     private let scrollView = NSScrollView()
     private var scrollHeight: NSLayoutConstraint!
     private let footerStack = NSStackView()
+    private var rowViewsBySlot: [String: NSView] = [:]
+
     var contentSizeDidChange: ((NSSize) -> Void)?
     /// 測試用：強制模擬本機是否有裝 `aisw`，確保切換按鈕布局在無 `aisw` 環境也能回歸測試。
     var aiswInstalledOverrideForTest: Bool? = nil
@@ -45,21 +62,22 @@ final class PanelViewController: NSViewController {
     required init?(coder: NSCoder) { fatalError() }
 
     override func loadView() {
-        let root = NSView()
+        let root = PanelRootView()
+        root.onRefresh = { [weak self] in self?.refreshTapped() }
+        root.onOpenSettings = { [weak self] in self?.openSettings() }
+        root.onQuit = { NSApp.terminate(nil) }
+        root.onEscape = { [weak self] in self?.view.window?.performClose(nil) }
         root.widthAnchor.constraint(equalToConstant: panelWidth).isActive = true
 
-        // ── Header:標題 + 時間 + 右上角重新整理 ──
+        // ── Header：25pt App 圖塊 + 標題/狀態列 + 錯誤徽章（有錯才出現）+ 右上角重新整理 ──
         titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-        statusLabel.font = .systemFont(ofSize: 10)
-        statusLabel.textColor = .secondaryLabelColor
+        titleLabel.textColor = Theme.textPrimary
+        statusLabel.font = .systemFont(ofSize: 10.5)
+        statusLabel.textColor = Theme.textSecondary
         statusLabel.lineBreakMode = .byTruncatingTail
-        timeLabel.font = .systemFont(ofSize: 10)
-        timeLabel.textColor = .secondaryLabelColor
 
-        refreshButton.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)
-        refreshButton.isBordered = false
-        refreshButton.imagePosition = .imageOnly
-        refreshButton.contentTintColor = .labelColor
+        errorBadge.isHidden = true
+
         refreshButton.target = self
         refreshButton.action = #selector(refreshTapped)
 
@@ -69,74 +87,92 @@ final class PanelViewController: NSViewController {
 
         let titleCol = NSStackView(views: [titleLabel, statusLabel])
         titleCol.orientation = .vertical
-        titleCol.spacing = 2
+        titleCol.spacing = 1.5
         titleCol.alignment = .leading
         titleCol.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        titleCol.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let headerSpacer = NSView()
-        headerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        headerSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        headerSpacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+
         headerStack.orientation = .horizontal
         headerStack.spacing = 6
         headerStack.alignment = .centerY
-        headerStack.edgeInsets = NSEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
+        headerStack.edgeInsets = NSEdgeInsets(top: 0, left: headerHorizontalPad, bottom: 0, right: headerHorizontalPad)
         headerStack.translatesAutoresizingMaskIntoConstraints = false
-        for v in [titleCol as NSView, headerSpacer, timeLabel, refreshButton, spinner] {
+        for v in [appTile as NSView, titleCol, headerSpacer, errorBadge, refreshButton, spinner] {
             headerStack.addArrangedSubview(v)
         }
+        headerStack.setCustomSpacing(9, after: appTile)
 
-        // ── 用量清單(可捲動)──
+        // ── 注意橫幅容器（僅在有 ≥90% 項目時顯示）──
+        attentionHost.translatesAutoresizingMaskIntoConstraints = false
+        attentionHeight = attentionHost.heightAnchor.constraint(equalToConstant: 0)
+        attentionHeight.isActive = true
+
+        // ── 用量清單（可捲動微卡片群組）──
         providerStack.orientation = .vertical
         providerStack.alignment = .leading
-        providerStack.spacing = 10
+        providerStack.spacing = 7
         providerStack.translatesAutoresizingMaskIntoConstraints = false
 
-        let doc = NSView()
+        let doc = FlippedDocumentView()
         doc.translatesAutoresizingMaskIntoConstraints = false
         doc.addSubview(providerStack)
         NSLayoutConstraint.activate([
             providerStack.topAnchor.constraint(equalTo: doc.topAnchor),
-            providerStack.leadingAnchor.constraint(equalTo: doc.leadingAnchor, constant: 12),
-            providerStack.trailingAnchor.constraint(equalTo: doc.trailingAnchor, constant: -12),
-            providerStack.bottomAnchor.constraint(equalTo: doc.bottomAnchor),
+            providerStack.leadingAnchor.constraint(equalTo: doc.leadingAnchor, constant: cardOuterPad),
+            providerStack.trailingAnchor.constraint(equalTo: doc.trailingAnchor, constant: -cardOuterPad),
+            providerStack.bottomAnchor.constraint(equalTo: doc.bottomAnchor, constant: -3),
         ])
 
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
         scrollView.documentView = doc
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         doc.widthAnchor.constraint(equalTo: scrollView.widthAnchor).isActive = true
         scrollHeight = scrollView.heightAnchor.constraint(equalToConstant: 60)
         scrollHeight.isActive = true
 
-        // ── 分隔線 + 動作列 ──
-        let sep = NSBox()
-        sep.boxType = .separator
+        // ── 分隔線 + 單列精簡動作列 ──
+        let sep = HairlineView(color: Theme.separator)
         sep.translatesAutoresizingMaskIntoConstraints = false
 
-        footerStack.orientation = .vertical
-        footerStack.alignment = .leading
-        footerStack.spacing = 2
-        footerStack.edgeInsets = NSEdgeInsets(top: 0, left: 6, bottom: 8, right: 6)
+        footerStack.orientation = .horizontal
+        footerStack.alignment = .centerY
+        footerStack.spacing = 8
+        footerStack.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 8, right: 10)
         footerStack.translatesAutoresizingMaskIntoConstraints = false
 
         root.addSubview(headerStack)
+        root.addSubview(attentionHost)
         root.addSubview(scrollView)
         root.addSubview(sep)
         root.addSubview(footerStack)
+
+        scrollTopGap = scrollView.topAnchor.constraint(equalTo: attentionHost.bottomAnchor, constant: 0)
+
         NSLayoutConstraint.activate([
             headerStack.topAnchor.constraint(equalTo: root.topAnchor, constant: headerTopPad),
             headerStack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             headerStack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
 
-            scrollView.topAnchor.constraint(equalTo: headerStack.bottomAnchor, constant: headerBottomPad),
+            attentionHost.topAnchor.constraint(equalTo: headerStack.bottomAnchor, constant: headerBottomPad),
+            attentionHost.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: cardOuterPad),
+            attentionHost.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -cardOuterPad),
+
+            scrollTopGap,
             scrollView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
 
-            sep.topAnchor.constraint(equalTo: scrollView.bottomAnchor, constant: 8),
-            sep.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
-            sep.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
+            sep.topAnchor.constraint(equalTo: scrollView.bottomAnchor, constant: 7),
+            sep.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: headerHorizontalPad),
+            sep.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -headerHorizontalPad),
+            sep.heightAnchor.constraint(equalToConstant: 1),
 
-            footerStack.topAnchor.constraint(equalTo: sep.bottomAnchor, constant: 8),
+            footerStack.topAnchor.constraint(equalTo: sep.bottomAnchor, constant: 5),
             footerStack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             footerStack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             footerStack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
@@ -155,11 +191,25 @@ final class PanelViewController: NSViewController {
         store.$geminiSwitchError.sink { _ in refresh() }.store(in: &cancellables)
         store.$geminiDiscovery.sink { _ in refresh() }.store(in: &cancellables)
         Prefs.shared.objectWillChange.sink { _ in refresh() }.store(in: &cancellables)
+        NSWorkspace.shared.notificationCenter
+            .publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)
+            .sink { _ in refresh() }
+            .store(in: &cancellables)
     }
 
     override func viewWillAppear() {
         super.viewWillAppear()
+        enforceActivePopoverSurface()
         rebuild()
+    }
+
+    /// 強制外層 NSPopoverFrame（NSVisualEffectView）維持 active 狀態，避免未啟用時掉入暗灰材質。
+    func enforceActivePopoverSurface() {
+        (view as? PanelRootView)?.enforceActiveSurface()
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        view.window?.performClose(nil)
     }
 
     @objc private func refreshTapped() { Task { await store.refreshAll() } }
@@ -169,7 +219,7 @@ final class PanelViewController: NSViewController {
         Task { await store.switchGeminiProfile(profile) }
     }
 
-    /// Self-test probe。不改布局,只量測。
+    /// Self-test probe。不改布局，只量測。
     func probeLayoutForTest() -> PanelLayoutProbe {
         _ = view
         rebuild()
@@ -178,8 +228,11 @@ final class PanelViewController: NSViewController {
         let headerFrame = headerStack.convert(headerStack.bounds, to: view)
         let statusFrame = statusLabel.convert(statusLabel.bounds, to: view)
         let titleFrame = titleLabel.convert(titleLabel.bounds, to: view)
+        let attentionFrame = attentionBannerView.map { $0.convert($0.bounds, to: view) }
+        let scrollFrame = scrollView.convert(scrollView.bounds, to: view)
         var rightmost: CGFloat = 0
         func walk(_ v: NSView) {
+            if v.isHidden { return }
             let f = v.convert(v.bounds, to: self.view)
             rightmost = max(rightmost, f.maxX)
             for c in v.subviews { walk(c) }
@@ -196,41 +249,46 @@ final class PanelViewController: NSViewController {
             refreshMaxX: refreshFrame.maxX,
             refreshMinY: refreshFrame.minY,
             rightmostContentX: rightmost,
-            panelWidth: panelWidth
+            panelWidth: panelWidth,
+            attentionBannerFrame: attentionFrame,
+            scrollViewFrame: scrollFrame
         )
     }
 
     private func rebuild() {
         guard isViewLoaded else { return }
+        let now = Date()
         titleLabel.stringValue = Loc.tr("app.title", lang)
+        titleLabel.textColor = Theme.textPrimary
         refreshButton.toolTip = Loc.tr("btn.refresh", lang)
-        statusLabel.stringValue = statusText()
-        statusLabel.toolTip = statusLabel.stringValue
 
-        if let d = store.lastRefresh {
-            let f = DateFormatter(); f.dateFormat = "HH:mm"
-            timeLabel.stringValue = f.string(from: d)
+        let status = statusInfo(now: now)
+        statusLabel.stringValue = status.text
+        statusLabel.textColor = status.isWarning ? Theme.errorText : Theme.textSecondary
+        statusLabel.toolTip = status.text
+
+        let multiCodex = store.visibleCodexCount > 1
+        let multiGemini = store.visibleGeminiCount > 1
+
+        let errorUsages = store.activeErrorUsages()
+        if errorUsages.isEmpty {
+            errorBadge.isHidden = true
         } else {
-            timeLabel.stringValue = ""
+            errorBadge.isHidden = false
+            let names = errorUsages.map {
+                $0.rowTitle(multiCodex: multiCodex, multiGemini: multiGemini, lang: lang)
+            }
+            errorBadge.configure(count: errorUsages.count, tooltip: names.joined(separator: "\n"))
         }
-        if store.activeErrorCount > 0 {
-            timeLabel.stringValue = "\(store.activeErrorCount)!"
-            timeLabel.textColor = .systemOrange
-        } else {
-            timeLabel.textColor = .secondaryLabelColor
-        }
+
         if store.isRefreshing {
             refreshButton.isHidden = true; spinner.isHidden = false; spinner.startAnimation(nil)
         } else {
             spinner.stopAnimation(nil); spinner.isHidden = true; refreshButton.isHidden = false
         }
 
-        // 重建各家用量列
-        for v in providerStack.arrangedSubviews { providerStack.removeArrangedSubview(v); v.removeFromSuperview() }
-        var rowCount = 0
-        var showedGeminiSwitchError = false
-        let multiCodex = store.visibleCodexCount > 1
-        let multiGemini = store.visibleGeminiCount > 1
+        // 收集顯示中的項目，同時用來建注意橫幅與用量清單
+        var visibleEntries: [(usage: ProviderUsage, shown: [UsageBucket])] = []
         for usage in store.orderedUsages() where Prefs.shared.isProviderEnabled(usage.provider) {
             if usage.provider == .codex, !usage.accountKey.isEmpty,
                !Prefs.shared.isCodexAccountEnabled(usage.accountKey) {
@@ -243,6 +301,38 @@ final class PanelViewController: NSViewController {
             let shown = usage.buckets.filter { Prefs.shared.isOn(usage.slotID, $0.key, buckets: usage.buckets) }
             // 全取消勾選且無錯誤就整家隱藏
             if shown.isEmpty && usage.error == nil && !usage.buckets.isEmpty { continue }
+            visibleEntries.append((usage, shown))
+        }
+
+        // 重建注意橫幅（有 ≥90% 時才顯示）
+        for v in attentionHost.subviews { v.removeFromSuperview() }
+        attentionBannerView = nil
+        if let attention = Self.attentionBannerInfo(
+            entries: visibleEntries,
+            multiCodex: multiCodex,
+            multiGemini: multiGemini,
+            lang: lang,
+            now: now
+        ) {
+            let banner = makeAttentionBanner(attention)
+            banner.translatesAutoresizingMaskIntoConstraints = false
+            attentionHost.addSubview(banner)
+            NSLayoutConstraint.activate([
+                banner.topAnchor.constraint(equalTo: attentionHost.topAnchor),
+                banner.leadingAnchor.constraint(equalTo: attentionHost.leadingAnchor),
+                banner.trailingAnchor.constraint(equalTo: attentionHost.trailingAnchor),
+                banner.bottomAnchor.constraint(equalTo: attentionHost.bottomAnchor),
+            ])
+            attentionBannerView = banner
+        }
+
+        // 重建各家用量微卡片
+        for v in providerStack.arrangedSubviews { providerStack.removeArrangedSubview(v); v.removeFromSuperview() }
+        rowViewsBySlot.removeAll()
+        var showedGeminiSwitchError = false
+
+        for entry in visibleEntries {
+            let usage = entry.usage
             if usage.provider == .gemini, !showedGeminiSwitchError,
                let switchErr = store.geminiSwitchError, !switchErr.isEmpty {
                 let banner = makeSwitchErrorBanner(switchErr)
@@ -250,35 +340,60 @@ final class PanelViewController: NSViewController {
                 banner.widthAnchor.constraint(equalTo: providerStack.widthAnchor).isActive = true
                 showedGeminiSwitchError = true
             }
-            let row = makeProviderRow(usage, shown: shown, multiCodex: multiCodex, multiGemini: multiGemini)
-            providerStack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: providerStack.widthAnchor).isActive = true
-            rowCount += 1
+            let card = makeProviderCard(usage, shown: entry.shown,
+                                        multiCodex: multiCodex, multiGemini: multiGemini, now: now)
+            providerStack.addArrangedSubview(card)
+            card.widthAnchor.constraint(equalTo: providerStack.widthAnchor).isActive = true
+            rowViewsBySlot[usage.slotID] = card
         }
-        if rowCount == 0 {
-            let empty = makeLabel(Loc.tr("row.noProviders", lang), size: 11, color: .secondaryLabelColor)
+        if visibleEntries.isEmpty {
+            let empty = makeLabel(Loc.tr("row.noProviders", lang), size: 11, color: Theme.textSecondary)
             providerStack.addArrangedSubview(empty)
             empty.widthAnchor.constraint(equalTo: providerStack.widthAnchor).isActive = true
         }
 
-        // 重建動作列
+        // 重建單列精簡動作列（左：偏好設定… ⌘, ｜ 右：結束 ⌘Q）
         for v in footerStack.arrangedSubviews { footerStack.removeArrangedSubview(v); v.removeFromSuperview() }
-        let prefsRow = MenuRowView(title: Loc.tr("btn.prefs", lang)) { [weak self] in self?.openSettings() }
-        let quitRow = MenuRowView(title: Loc.tr("btn.quit", lang)) { NSApp.terminate(nil) }
-        for r in [prefsRow, quitRow] {
-            footerStack.addArrangedSubview(r)
-            r.widthAnchor.constraint(equalTo: footerStack.widthAnchor).isActive = true
+        let prefsBtn = FooterActionButton(title: Loc.tr("btn.prefs", lang), shortcut: "⌘,") { [weak self] in
+            self?.openSettings()
+        }
+        let footerSpacer = NSView()
+        footerSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        footerSpacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        let quitBtn = FooterActionButton(title: Loc.tr("btn.quit", lang), shortcut: "⌘Q") {
+            NSApp.terminate(nil)
+        }
+        for v in [prefsBtn as NSView, footerSpacer, quitBtn] {
+            footerStack.addArrangedSubview(v)
         }
 
         updateContentSize()
     }
 
+    private func scrollToProvider(slotID: String) {
+        guard let target = rowViewsBySlot[slotID], let doc = scrollView.documentView else { return }
+        let rectInDoc = target.convert(target.bounds, to: doc)
+        doc.scrollToVisible(rectInDoc.insetBy(dx: 0, dy: -6))
+    }
+
     private func updateContentSize() {
         // 絕不 setFrameSize 到異常高度 — 那會讓 popover 只顯示一截並裁掉 header。
-        //
-        // 高度用各段加總,不用 view.fittingSize(它會被上一輪 frame 污染)。
-        // scroll 先收成 1 再量 stack,避免取消細項後仍被撐高。
+        // 高度用各段加總，不用 view.fittingSize（它會被上一輪 frame 污染）。
         scrollHeight.constant = 1
+
+        let attentionBlockH: CGFloat
+        if let banner = attentionBannerView {
+            banner.layoutSubtreeIfNeeded()
+            let h = max(ceil(banner.fittingSize.height), 26)
+            attentionHeight.constant = h
+            scrollTopGap.constant = attentionBottomGap
+            attentionBlockH = h + attentionBottomGap
+        } else {
+            attentionHeight.constant = 0
+            scrollTopGap.constant = 0
+            attentionBlockH = 0
+        }
+
         view.layoutSubtreeIfNeeded()
 
         var stackH: CGFloat = 0
@@ -291,6 +406,7 @@ final class PanelViewController: NSViewController {
                 stackH += max(row.fittingSize.height, 1)
                 if i > 0 { stackH += providerStack.spacing }
             }
+            stackH += 3 // providerStack bottom inset
         }
         scrollHeight.constant = min(max(stackH, 1), listMaxHeight)
         view.layoutSubtreeIfNeeded()
@@ -298,19 +414,236 @@ final class PanelViewController: NSViewController {
         // fitting 只量內容高（header 內層 insets 已歸零避開 NSStackView min() 怪癖），
         // 上下留白由 headerTopPad / headerBottomPad 外層 constraint 提供，這裡要加回去。
         let headerH = max(headerStack.fittingSize.height, 30) + headerTopPad + headerBottomPad
-        let footerH = max(footerStack.fittingSize.height, 54)
-        let chrome: CGFloat = 8 + 1 + 8   // gaps around separator
-        let totalH = ceil(headerH + scrollHeight.constant + chrome + footerH)
+        let footerH = max(footerStack.fittingSize.height, 30)
+        let chrome: CGFloat = 7 + 1 + 5   // gaps around separator
+        let totalH = ceil(headerH + attentionBlockH + scrollHeight.constant + chrome + footerH)
         let size = NSSize(width: panelWidth, height: max(totalH, 100))
         preferredContentSize = size
         contentSizeDidChange?(size)
     }
 
-    // MARK: - Row builders
+    // MARK: - Pure UI helpers (testable)
 
-    private func makeProviderRow(_ usage: ProviderUsage, shown: [UsageBucket], multiCodex: Bool, multiGemini: Bool) -> NSView {
+    /// 同一家所有顯示中 bucket 的重置時間皆存在且差距 < 60 秒（且至少 2 列）時，合併到標題列右側。
+    static func sharedResetDate(for buckets: [UsageBucket]) -> Date? {
+        guard buckets.count >= 2 else { return nil }
+        let dates = buckets.compactMap(\.resetsAt)
+        guard dates.count == buckets.count,
+              let earliest = dates.min(),
+              let latest = dates.max(),
+              latest.timeIntervalSince(earliest) < 60 else {
+            return nil
+        }
+        return earliest
+    }
+
+    struct AttentionInfo {
+        /// 左側精簡項目名（可優雅尾端省略，不截斷半字）
+        var subject: String
+        /// 右側固定狀態與倒數（例如「已用完 · 3h03m」或「95% · 3h35m」，絕不截斷）
+        var detail: String
+        /// 完整單行／多行 tooltip（列出全部 ≥90% 項目）
+        var tooltip: String
+        var firstSlotID: String
+        var count: Int
+        var extraCount: Int { max(0, count - 1) }
+    }
+
+    /// 彙整所有顯示中 ≥90% 的項目（多帳號 Gemini 僅提醒使用中／實際登入帳號，避免切走後的舊帳號讓頂部常駐紅條）。
+    /// 橫幅採單行「左精簡名稱 ＋ 右固定狀態倒數 ＋ 選填 +N」，避免長帳號名擠爆或截字。
+    static func attentionBannerInfo(
+        entries: [(usage: ProviderUsage, shown: [UsageBucket])],
+        multiCodex: Bool,
+        multiGemini: Bool,
+        lang: AppLanguage,
+        now: Date = Date()
+    ) -> AttentionInfo? {
+        struct Item {
+            var usage: ProviderUsage
+            var bucket: UsageBucket
+            var order: Int
+        }
+        var items: [Item] = []
+        var idx = 0
+        for entry in entries {
+            // 多帳號 Gemini：已切換走的備用帳號靠列表紅條提示即可，不霸佔頂部注意橫幅
+            if entry.usage.provider == .gemini, multiGemini,
+               !entry.usage.isActiveAccount && !entry.usage.isLiveAccount {
+                continue
+            }
+            for b in entry.shown where b.usedPercent >= 90 {
+                items.append(Item(usage: entry.usage, bucket: b, order: idx))
+                idx += 1
+            }
+        }
+        guard !items.isEmpty else { return nil }
+        items.sort { a, b in
+            if a.bucket.usedPercent != b.bucket.usedPercent {
+                return a.bucket.usedPercent > b.bucket.usedPercent
+            }
+            switch (a.bucket.resetsAt, b.bucket.resetsAt) {
+            case let (da?, db?) where da != db: return da < db
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default: return a.order < b.order
+            }
+        }
+
+        func shortSubject(_ item: Item) -> String {
+            let bucketLabel = Loc.tr(item.bucket.label, lang)
+            if item.usage.provider == .gemini, multiGemini {
+                let acct = item.usage.localizedAccountLabel(lang)
+                if !acct.isEmpty { return "\(acct) · \(bucketLabel)" }
+            }
+            let provTitle = item.usage.rowTitle(multiCodex: multiCodex, multiGemini: multiGemini, lang: lang)
+            return "\(provTitle) \(bucketLabel)"
+        }
+
+        func compactDetail(_ item: Item) -> String {
+            let pctInt = Int(item.bucket.usedPercent.rounded())
+            let status = pctInt >= 100 ? Loc.tr("banner.status.exhausted", lang) : "\(pctInt)%"
+            let resetStr = formatReset(item.bucket.resetsAt, lang: lang, glyph: false, now: now)
+            return resetStr.isEmpty ? status : "\(status) · \(resetStr)"
+        }
+
+        func fullTooltipLine(_ item: Item) -> String {
+            let provTitle = item.usage.rowTitle(multiCodex: multiCodex, multiGemini: multiGemini, lang: lang)
+            let bucketLabel = Loc.tr(item.bucket.label, lang)
+            let pctInt = Int(item.bucket.usedPercent.rounded())
+            let resetStr = formatReset(item.bucket.resetsAt, lang: lang, glyph: false, now: now)
+            if pctInt >= 100 {
+                if !resetStr.isEmpty {
+                    return String(format: Loc.tr("banner.exhausted.reset", lang), provTitle, bucketLabel, resetStr)
+                }
+                return String(format: Loc.tr("banner.exhausted", lang), provTitle, bucketLabel)
+            } else {
+                if !resetStr.isEmpty {
+                    return String(format: Loc.tr("banner.high.reset", lang), provTitle, bucketLabel, pctInt, resetStr)
+                }
+                return String(format: Loc.tr("banner.high", lang), provTitle, bucketLabel, pctInt)
+            }
+        }
+
+        let top = items[0]
+        return AttentionInfo(
+            subject: shortSubject(top),
+            detail: compactDetail(top),
+            tooltip: items.map(fullTooltipLine).joined(separator: "\n"),
+            firstSlotID: top.usage.slotID,
+            count: items.count
+        )
+    }
+
+    static func barTooltip(label: String, bucket: UsageBucket, lang: AppLanguage, now: Date = Date()) -> String {
+        var parts: [String] = [label]
+        if let elapsed = bucket.elapsedFraction(now: now) {
+            parts.append(String(format: Loc.tr("tip.elapsed", lang), Int((elapsed * 100).rounded())))
+        }
+        parts.append(String(format: Loc.tr("tip.used", lang), Int(bucket.usedPercent.rounded())))
+        if let resetsAt = bucket.resetsAt {
+            let absStr = formatAbsoluteReset(resetsAt, lang: lang, now: now)
+            if !absStr.isEmpty {
+                parts.append(String(format: Loc.tr("tip.resetsAt", lang), absStr))
+            }
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    static func barColor(_ p: Double) -> NSColor {
+        Theme.barPrimaryColor(for: p)
+    }
+
+    static func percentColor(_ p: Double) -> NSColor {
+        Theme.percentTextColor(for: p)
+    }
+
+    static func resetColor(_ date: Date?, now: Date = Date()) -> NSColor {
+        Theme.resetTextColor(for: date, now: now)
+    }
+
+    // MARK: - Card & Row builders
+
+    private func makeAttentionBanner(_ info: AttentionInfo) -> NSView {
+        let box = InteractiveTintBoxView(
+            normalColor: Theme.attentionBg,
+            hoverColor: Theme.attentionHoverBg,
+            cornerRadius: 8
+        ) { [weak self] in
+            self?.scrollToProvider(slotID: info.firstSlotID)
+        }
+        box.layer?.masksToBounds = true
+        box.toolTip = info.tooltip
+
+        let accentBar = TintBoxView(backgroundColor: Theme.criticalText, cornerRadius: 0)
+        accentBar.translatesAutoresizingMaskIntoConstraints = false
+        accentBar.setAccessibilityElement(false)
+        box.addSubview(accentBar)
+
+        let dot = TintBoxView(backgroundColor: Theme.criticalText, cornerRadius: 3)
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        dot.setAccessibilityElement(false)
+        NSLayoutConstraint.activate([
+            dot.widthAnchor.constraint(equalToConstant: 6),
+            dot.heightAnchor.constraint(equalToConstant: 6),
+        ])
+
+        let subjectLbl = makeLabel(info.subject, size: 11, weight: .medium, color: Theme.criticalText, truncates: true)
+        subjectLbl.isSelectable = false
+        subjectLbl.usesSingleLineMode = true
+        subjectLbl.maximumNumberOfLines = 1
+        subjectLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        subjectLbl.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let detailLbl = makeLabel(info.detail, size: 10.5, weight: .semibold, color: Theme.criticalText, mono: true)
+        detailLbl.isSelectable = false
+        detailLbl.usesSingleLineMode = true
+        detailLbl.alignment = .right
+        detailLbl.setContentHuggingPriority(.required, for: .horizontal)
+        detailLbl.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+
+        var rowViews: [NSView] = [dot, subjectLbl, spacer, detailLbl]
+        if info.extraCount > 0 {
+            let moreBadge = makeBadge(
+                "+\(info.extraCount)",
+                textColor: Theme.criticalText,
+                backgroundColor: Theme.attentionBg
+            )
+            rowViews.append(moreBadge)
+        }
+
+        let h = NSStackView(views: rowViews)
+        h.orientation = .horizontal
+        h.spacing = 6
+        h.alignment = .centerY
+        h.distribution = .fill
+        h.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(h)
+
+        NSLayoutConstraint.activate([
+            accentBar.leadingAnchor.constraint(equalTo: box.leadingAnchor),
+            accentBar.topAnchor.constraint(equalTo: box.topAnchor),
+            accentBar.bottomAnchor.constraint(equalTo: box.bottomAnchor),
+            accentBar.widthAnchor.constraint(equalToConstant: 3),
+
+            h.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 10),
+            h.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -10),
+            h.topAnchor.constraint(equalTo: box.topAnchor, constant: 6),
+            h.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -6),
+        ])
+        return box
+    }
+
+    private func makeProviderCard(_ usage: ProviderUsage, shown: [UsageBucket],
+                                  multiCodex: Bool, multiGemini: Bool, now: Date) -> NSView {
+        let brand = Theme.brand(for: usage.provider)
+        let tile = ProviderTileView(brand: brand)
+
         let title = usage.rowTitle(multiCodex: multiCodex, multiGemini: multiGemini, lang: lang)
-        let name = makeLabel(title, size: 13, weight: .semibold)
+        let name = makeStyledProviderTitle(title)
         name.maximumNumberOfLines = 1
         name.cell?.truncatesLastVisibleLine = true
         name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -321,27 +654,27 @@ final class PanelViewController: NSViewController {
             name.toolTip = title
         }
 
-        let head = NSStackView(views: [name])
+        let head = NSStackView(views: [tile, name])
         head.orientation = .horizontal
-        head.spacing = 5
+        head.spacing = 5.5
         head.alignment = .centerY
 
         if usage.provider == .gemini {
             if !multiGemini, let plan = usage.plan {
-                head.addArrangedSubview(makeBadge(plan))
+                head.addArrangedSubview(makeBadge(
+                    plan,
+                    textColor: Theme.brandBadgeText(.gemini),
+                    backgroundColor: Theme.brandBadgeBg(.gemini)
+                ))
             }
             if multiGemini && usage.isActiveAccount {
-                head.addArrangedSubview(makeBadge(
-                    Loc.tr("gemini.profile.active", lang),
-                    textColor: .systemGreen,
-                    backgroundColor: NSColor.systemGreen.withAlphaComponent(0.16)
-                ))
+                head.addArrangedSubview(ActiveBadgeView(title: Loc.tr("gemini.profile.active", lang)))
             }
             if (usage.isLiveAccount && !usage.isActiveAccount) || usage.geminiSource == .liveKeychain {
                 let liveBadge = makeBadge(
                     Loc.tr("gemini.profile.liveBadge", lang),
-                    textColor: .systemOrange,
-                    backgroundColor: NSColor.systemOrange.withAlphaComponent(0.16)
+                    textColor: Theme.errorText,
+                    backgroundColor: Theme.errorBg
                 )
                 if store.geminiDiscovery.liveMismatch {
                     liveBadge.toolTip = Loc.tr("gemini.mismatch.tooltip", lang)
@@ -349,7 +682,13 @@ final class PanelViewController: NSViewController {
                 head.addArrangedSubview(liveBadge)
             }
         } else {
-            if let plan = usage.plan { head.addArrangedSubview(makeBadge(plan)) }
+            if let plan = usage.plan {
+                head.addArrangedSubview(makeBadge(
+                    plan,
+                    textColor: Theme.brandBadgeText(brand),
+                    backgroundColor: Theme.brandBadgeBg(brand)
+                ))
+            }
             if shouldShowPlanAccessory(usage), let extra = usage.planAccessory, !extra.isEmpty {
                 head.addArrangedSubview(makeBadge(extra))
             }
@@ -360,6 +699,21 @@ final class PanelViewController: NSViewController {
         spacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
         head.addArrangedSubview(spacer)
 
+        let sharedReset = Self.sharedResetDate(for: shown)
+        if let sharedReset {
+            let resetStr = formatReset(sharedReset, lang: lang, glyph: false, now: now)
+            let resetLbl = makeLabel(resetStr, size: 10.5, weight: .regular,
+                                     color: Self.resetColor(sharedReset, now: now), mono: true)
+            resetLbl.alignment = .right
+            resetLbl.setContentHuggingPriority(.required, for: .horizontal)
+            resetLbl.setContentCompressionResistancePriority(.required, for: .horizontal)
+            let absStr = formatAbsoluteReset(sharedReset, lang: lang, now: now)
+            if !absStr.isEmpty {
+                resetLbl.toolTip = String(format: Loc.tr("tip.resetsAt", lang), absStr)
+            }
+            head.addArrangedSubview(resetLbl)
+        }
+
         if usage.provider == .gemini,
            isAiswAvailable,
            let profile = usage.aiswProfileName, !profile.isEmpty {
@@ -367,24 +721,41 @@ final class PanelViewController: NSViewController {
             let showSwitch = !usage.isActiveAccount
             if showSwitch || showSync {
                 let isThisSwitching = (store.switchingGeminiProfile == profile)
-                let btnTitle: String
-                let tint: NSColor
+                let btn: PillButton
                 if isThisSwitching {
-                    btnTitle = Loc.tr("gemini.action.switching", lang)
-                    tint = .secondaryLabelColor
+                    btn = PillButton(
+                        title: Loc.tr("gemini.action.switching", lang),
+                        textColor: Theme.textSecondary,
+                        normalBg: Theme.neutralBadgeBg,
+                        hoverBg: Theme.neutralBadgeBg,
+                        borderColor: nil,
+                        target: self,
+                        action: #selector(switchGeminiTapped)
+                    )
                 } else if showSync {
-                    btnTitle = Loc.tr("gemini.action.sync", lang)
-                    tint = .systemOrange
+                    btn = PillButton(
+                        title: Loc.tr("gemini.action.sync", lang),
+                        textColor: Theme.errorText,
+                        normalBg: Theme.errorBg,
+                        hoverBg: Theme.errorHoverBg,
+                        borderColor: Theme.errorBorder,
+                        target: self,
+                        action: #selector(switchGeminiTapped)
+                    )
+                    btn.toolTip = Loc.tr("gemini.mismatch.tooltip", lang)
                 } else {
-                    btnTitle = Loc.tr("gemini.action.switch", lang)
-                    tint = .controlAccentColor
+                    btn = PillButton(
+                        title: Loc.tr("gemini.action.switch", lang),
+                        textColor: Theme.switchAccent,
+                        normalBg: Theme.switchNormalBg,
+                        hoverBg: Theme.switchHoverBg,
+                        borderColor: Theme.switchBorder,
+                        target: self,
+                        action: #selector(switchGeminiTapped)
+                    )
                 }
-                let btn = PillButton(title: btnTitle, tint: tint, target: self, action: #selector(switchGeminiTapped))
                 btn.identifier = NSUserInterfaceItemIdentifier(profile)
                 btn.isEnabled = (store.switchingGeminiProfile == nil)
-                if showSync {
-                    btn.toolTip = Loc.tr("gemini.mismatch.tooltip", lang)
-                }
                 head.addArrangedSubview(btn)
             }
         }
@@ -392,29 +763,153 @@ final class PanelViewController: NSViewController {
         let col = NSStackView(views: [head])
         col.orientation = .vertical
         col.alignment = .leading
-        col.spacing = 6
+        col.spacing = 4
+        col.setCustomSpacing(7, after: head)
+        col.translatesAutoresizingMaskIntoConstraints = false
         head.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true
+
         if let e = usage.error {
-            let err = makeLabel(e, size: 10, color: .systemOrange)
-            err.toolTip = e
-            err.maximumNumberOfLines = 2
-            err.lineBreakMode = .byWordWrapping
-            col.addArrangedSubview(err)
-            err.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true
+            let errRow = makeErrorRow(e)
+            col.addArrangedSubview(errRow)
+            errRow.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true
+            col.setCustomSpacing(5, after: errRow)
         }
 
         if shown.isEmpty {
             if usage.error == nil {
-                col.addArrangedSubview(makeLabel(Loc.tr("row.loading", lang), size: 11, color: .secondaryLabelColor))
+                for w in [64.0, 48.0] {
+                    let sk = makeSkeletonRow(labelBarWidth: w)
+                    col.addArrangedSubview(sk)
+                    sk.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true
+                }
             }
         } else {
             for b in shown {
-                let row = makeBarRow(b)
+                let row = makeBarRow(b, provider: usage.provider, providerTitle: title,
+                                     hideReset: sharedReset != nil, now: now)
                 col.addArrangedSubview(row)
                 row.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true
             }
         }
-        return col
+
+        let cardStyle: AccountCardView.Style
+        if usage.error != nil {
+            cardStyle = .error
+        } else if usage.provider == .gemini && multiGemini && usage.isActiveAccount {
+            cardStyle = .active
+        } else {
+            cardStyle = .normal
+        }
+
+        let card = AccountCardView(style: cardStyle)
+        card.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(col)
+        NSLayoutConstraint.activate([
+            col.topAnchor.constraint(equalTo: card.topAnchor, constant: cardInnerVPad),
+            col.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -cardInnerVPad),
+            col.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: cardInnerHPad),
+            col.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -cardInnerHPad),
+        ])
+        return card
+    }
+
+    private func makeStyledProviderTitle(_ title: String) -> NSTextField {
+        let tf = NSTextField(labelWithString: "")
+        tf.lineBreakMode = .byTruncatingTail
+        let baseFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        let sepFont = NSFont.systemFont(ofSize: 13, weight: .medium)
+        let attr = NSMutableAttributedString(
+            string: title,
+            attributes: [.font: baseFont, .foregroundColor: Theme.textPrimary]
+        )
+        let sep = " · "
+        var searchRange = title.startIndex..<title.endIndex
+        while let r = title.range(of: sep, range: searchRange) {
+            let nsRange = NSRange(r, in: title)
+            attr.addAttributes([.font: sepFont, .foregroundColor: Theme.textTertiary], range: nsRange)
+            searchRange = r.upperBound..<title.endIndex
+        }
+        tf.attributedStringValue = attr
+        return tf
+    }
+
+    private func makeErrorRow(_ message: String) -> NSView {
+        let iconView = NSImageView()
+        let img = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)
+        let cfg = NSImage.SymbolConfiguration(pointSize: 10, weight: .medium)
+        iconView.image = img?.withSymbolConfiguration(cfg) ?? img
+        iconView.contentTintColor = Theme.errorText
+        iconView.setContentHuggingPriority(.required, for: .horizontal)
+        iconView.setContentCompressionResistancePriority(.required, for: .horizontal)
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            iconView.widthAnchor.constraint(equalToConstant: 12),
+            iconView.heightAnchor.constraint(equalToConstant: 12),
+        ])
+
+        let err = NSTextField(wrappingLabelWithString: message)
+        err.font = .systemFont(ofSize: 10)
+        err.textColor = Theme.errorText
+        err.toolTip = message
+        err.maximumNumberOfLines = 2
+        err.lineBreakMode = .byTruncatingTail
+        err.preferredMaxLayoutWidth = panelWidth - (cardOuterPad * 2) - (cardInnerHPad * 2) - 17
+        err.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let h = NSStackView(views: [iconView, err])
+        h.orientation = .horizontal
+        h.spacing = 5
+        h.alignment = .top
+        return h
+    }
+
+    private func makeSkeletonRow(labelBarWidth: CGFloat) -> NSView {
+        let labelHost = NSView()
+        labelHost.translatesAutoresizingMaskIntoConstraints = false
+        labelHost.widthAnchor.constraint(equalToConstant: barLabelWidth).isActive = true
+        labelHost.heightAnchor.constraint(equalToConstant: 16).isActive = true
+        let labelPill = TintBoxView(backgroundColor: Theme.trackFill, cornerRadius: 3)
+        labelPill.translatesAutoresizingMaskIntoConstraints = false
+        labelHost.addSubview(labelPill)
+        NSLayoutConstraint.activate([
+            labelPill.leadingAnchor.constraint(equalTo: labelHost.leadingAnchor),
+            labelPill.centerYAnchor.constraint(equalTo: labelHost.centerYAnchor),
+            labelPill.widthAnchor.constraint(equalToConstant: labelBarWidth),
+            labelPill.heightAnchor.constraint(equalToConstant: 7),
+        ])
+
+        let bar = BarView()
+        bar.percent = 0
+        bar.elapsedFraction = nil
+        bar.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let pctHost = NSView()
+        pctHost.translatesAutoresizingMaskIntoConstraints = false
+        pctHost.widthAnchor.constraint(equalToConstant: barPercentWidth).isActive = true
+        pctHost.heightAnchor.constraint(equalToConstant: 16).isActive = true
+        let pctPill = TintBoxView(backgroundColor: Theme.trackFill, cornerRadius: 3)
+        pctPill.translatesAutoresizingMaskIntoConstraints = false
+        pctHost.addSubview(pctPill)
+        NSLayoutConstraint.activate([
+            pctPill.trailingAnchor.constraint(equalTo: pctHost.trailingAnchor),
+            pctPill.centerYAnchor.constraint(equalTo: pctHost.centerYAnchor),
+            pctPill.widthAnchor.constraint(equalToConstant: 24),
+            pctPill.heightAnchor.constraint(equalToConstant: 7),
+        ])
+
+        let resetSpacer = NSView()
+        resetSpacer.translatesAutoresizingMaskIntoConstraints = false
+        resetSpacer.widthAnchor.constraint(equalToConstant: barResetMinWidth).isActive = true
+        resetSpacer.heightAnchor.constraint(equalToConstant: 16).isActive = true
+
+        let h = NSStackView(views: [labelHost, bar, pctHost, resetSpacer])
+        h.orientation = .horizontal
+        h.spacing = 7
+        h.setCustomSpacing(4, after: pctHost)
+        h.alignment = .centerY
+        h.distribution = .fill
+        h.setAccessibilityLabel(Loc.tr("row.loading", lang))
+        return h
     }
 
     /// Codex 的 planAccessory 受偏好「重置數量」控制；其他家若有 accessory 一律顯示。
@@ -425,59 +920,107 @@ final class PanelViewController: NSViewController {
         return true
     }
 
-    private func makeBarRow(_ b: UsageBucket) -> NSView {
+    private func makeBarRow(_ b: UsageBucket, provider: ProviderID, providerTitle: String,
+                            hideReset: Bool, now: Date) -> NSView {
         let labelText = Loc.tr(b.label, lang)
-        let name = makeLabel(labelText, size: 11)
-        name.toolTip = labelText
-        name.widthAnchor.constraint(equalToConstant: barLabelWidth).isActive = true
-        name.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let tip = Self.barTooltip(label: labelText, bucket: b, lang: lang, now: now)
+
+        let labelView: NSView
+        if let modelBrand = Theme.modelIdentity(for: b, provider: provider) {
+            let dot = ModelDotView(brand: modelBrand)
+            let name = makeLabel(labelText, size: 11, color: Theme.textSecondary, truncates: true)
+            name.toolTip = tip
+            name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let group = NSStackView(views: [dot, name])
+            group.orientation = .horizontal
+            group.spacing = modelDotSpacing
+            group.alignment = .centerY
+            group.translatesAutoresizingMaskIntoConstraints = false
+            group.widthAnchor.constraint(equalToConstant: barLabelWidth).isActive = true
+            group.setContentCompressionResistancePriority(.required, for: .horizontal)
+            group.toolTip = tip
+            labelView = group
+        } else {
+            let name = makeLabel(labelText, size: 11, color: Theme.textSecondary, truncates: true)
+            name.toolTip = tip
+            name.widthAnchor.constraint(equalToConstant: barLabelWidth).isActive = true
+            name.setContentCompressionResistancePriority(.required, for: .horizontal)
+            labelView = name
+        }
 
         let bar = BarView()
         bar.percent = b.usedPercent
-        bar.fillColor = Self.barColor(b.usedPercent)
+        bar.elapsedFraction = b.elapsedFraction(now: now)
+        bar.toolTip = tip
+        bar.setAccessibilityLabel("\(providerTitle) \(labelText)")
+        bar.setAccessibilityHelp(tip)
         bar.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let pct = makeLabel("\(Int(b.usedPercent.rounded()))%", size: 11, mono: true)
+        let pctText = "\(Int(b.usedPercent.rounded()))%"
+        let pctWeight: NSFont.Weight = b.usedPercent >= 70 ? .semibold : .medium
+        let pct = makeLabel(pctText, size: 12, weight: pctWeight,
+                            color: Self.percentColor(b.usedPercent), mono: true)
         pct.alignment = .right
-        pct.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        pct.toolTip = tip
+        pct.widthAnchor.constraint(equalToConstant: barPercentWidth).isActive = true
+        pct.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let reset = makeLabel(formatReset(b.resetsAt, lang: lang), size: 10, color: .secondaryLabelColor)
+        let resetStr = hideReset ? "" : formatReset(b.resetsAt, lang: lang, glyph: false, now: now)
+        let reset = makeLabel(resetStr, size: 10.5, weight: .regular,
+                              color: Self.resetColor(b.resetsAt, now: now), mono: true)
         reset.alignment = .right
-        reset.widthAnchor.constraint(equalToConstant: 52).isActive = true
+        reset.toolTip = tip
+        reset.widthAnchor.constraint(greaterThanOrEqualToConstant: barResetMinWidth).isActive = true
+        reset.setContentHuggingPriority(.required, for: .horizontal)
+        reset.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let h = NSStackView(views: [name, bar, pct, reset])
+        let h = NSStackView(views: [labelView, bar, pct, reset])
         h.orientation = .horizontal
-        h.spacing = 8
+        h.spacing = 7
+        h.setCustomSpacing(4, after: pct)
         h.alignment = .centerY
         h.distribution = .fill
+        h.heightAnchor.constraint(greaterThanOrEqualToConstant: 18).isActive = true
+        h.toolTip = tip
         return h
     }
 
     private func makeLabel(_ s: String, size: CGFloat, weight: NSFont.Weight = .regular,
-                           color: NSColor = .labelColor, mono: Bool = false) -> NSTextField {
+                           color: NSColor = Theme.textPrimary, mono: Bool = false,
+                           truncates: Bool = false) -> NSTextField {
         let tf = NSTextField(labelWithString: s)
         tf.font = mono ? .monospacedDigitSystemFont(ofSize: size, weight: weight)
                        : .systemFont(ofSize: size, weight: weight)
         tf.textColor = color
-        tf.lineBreakMode = .byTruncatingTail
+        if truncates {
+            tf.lineBreakMode = .byTruncatingTail
+        }
         return tf
     }
 
-    private func statusText() -> String {
-        if store.isRefreshing { return Loc.tr("status.refreshing", lang) }
+    private func statusInfo(now: Date) -> (text: String, isWarning: Bool) {
+        if store.isRefreshing { return (Loc.tr("status.refreshing", lang), false) }
         let enabledCount = ProviderID.allCases.filter { Prefs.shared.isProviderEnabled($0) }.count
-        if enabledCount == 0 { return Loc.tr("status.noProviders", lang) }
+        if enabledCount == 0 { return (Loc.tr("status.noProviders", lang), false) }
         if store.activeErrorCount > 0 {
-            return String(format: Loc.tr("status.errors", lang), store.activeErrorCount)
+            return (String(format: Loc.tr("status.errors", lang), store.activeErrorCount), true)
         }
         guard let last = store.lastSuccessfulRefresh ?? store.lastRefresh else {
-            return Loc.tr("foot.never", lang)
+            return (Loc.tr("foot.never", lang), false)
         }
         let updated = String(format: Loc.tr("status.updated", lang), shortTime(last))
-        if let next = store.nextRefresh {
-            return updated + " · " + String(format: Loc.tr("status.next", lang), shortTime(next))
+        let isStale: Bool = {
+            guard let interval = Prefs.shared.pollInterval.seconds,
+                  let lastOK = store.lastSuccessfulRefresh else { return false }
+            return now.timeIntervalSince(lastOK) > 2 * interval
+        }()
+        if isStale {
+            return (updated + " · " + Loc.tr("status.stale", lang), true)
         }
-        return updated + " · " + Loc.tr("interval.manual", lang)
+        if let next = store.nextRefresh {
+            return (updated + " · " + String(format: Loc.tr("status.next", lang), shortTime(next)), false)
+        }
+        return (updated + " · " + Loc.tr("interval.manual", lang), false)
     }
 
     private func shortTime(_ date: Date) -> String {
@@ -487,17 +1030,19 @@ final class PanelViewController: NSViewController {
     }
 
     private func makeBadge(_ s: String,
-                           textColor: NSColor = .secondaryLabelColor,
-                           backgroundColor: NSColor = NSColor.gray.withAlphaComponent(0.15)) -> NSView {
-        let box = TintBoxView(backgroundColor: backgroundColor, cornerRadius: 4)
-        let tf = makeLabel(s, size: 10, weight: textColor == .secondaryLabelColor ? .regular : .medium, color: textColor)
+                           textColor: NSColor = Theme.textSecondary,
+                           backgroundColor: NSColor = Theme.neutralBadgeBg) -> NSView {
+        let box = TintBoxView(backgroundColor: backgroundColor, cornerRadius: 4.5)
+        let tf = makeLabel(s, size: 10, weight: .medium, color: textColor)
+        tf.setContentHuggingPriority(.required, for: .horizontal)
+        tf.setContentCompressionResistancePriority(.required, for: .horizontal)
         tf.translatesAutoresizingMaskIntoConstraints = false
         box.addSubview(tf)
         NSLayoutConstraint.activate([
-            tf.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 5),
-            tf.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -5),
-            tf.topAnchor.constraint(equalTo: box.topAnchor, constant: 1),
-            tf.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -1),
+            tf.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 5.5),
+            tf.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -5.5),
+            tf.topAnchor.constraint(equalTo: box.topAnchor, constant: 1.5),
+            tf.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -1.5),
         ])
         box.setContentHuggingPriority(.required, for: .horizontal)
         box.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -505,12 +1050,14 @@ final class PanelViewController: NSViewController {
     }
 
     private func makeSwitchErrorBanner(_ message: String) -> NSView {
-        let box = TintBoxView(backgroundColor: NSColor.systemOrange.withAlphaComponent(0.14), cornerRadius: 5)
-        let tf = makeLabel(message, size: 10, color: .systemOrange)
+        let box = TintBoxView(backgroundColor: Theme.errorBg, cornerRadius: 6)
+        let tf = NSTextField(wrappingLabelWithString: message)
+        tf.font = .systemFont(ofSize: 10)
+        tf.textColor = Theme.errorText
         tf.toolTip = message
         tf.maximumNumberOfLines = 2
-        tf.lineBreakMode = .byWordWrapping
-        tf.preferredMaxLayoutWidth = panelWidth - 24 - 14
+        tf.lineBreakMode = .byTruncatingTail
+        tf.preferredMaxLayoutWidth = panelWidth - (cardOuterPad * 2) - 14
         tf.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         tf.translatesAutoresizingMaskIntoConstraints = false
         box.addSubview(tf)
@@ -522,15 +1069,434 @@ final class PanelViewController: NSViewController {
         ])
         return box
     }
+}
 
-    static func barColor(_ p: Double) -> NSColor {
-        if p >= 90 { return .systemRed }
-        if p >= 70 { return .systemOrange }
-        return .systemGreen
+// MARK: - Supporting Views
+
+private final class FlippedDocumentView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// 支援鍵盤快捷鍵（⌘R / ⌘, / ⌘Q / Esc）並自動鎖定外層 NSPopoverFrame 啟用態的面板根視圖。
+final class PanelRootView: NSView {
+    var onRefresh: (() -> Void)?
+    var onOpenSettings: (() -> Void)?
+    var onQuit: (() -> Void)?
+    var onEscape: (() -> Void)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        enforceActiveSurface()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        enforceActiveSurface()
+    }
+
+    /// 向上尋找外層 NSPopoverFrame（NSVisualEffectView）並鎖定 state = .active，
+    /// 避免在 .accessory app 短暫未啟用時退化為暗灰半透明材質。
+    func enforceActiveSurface() {
+        var cur: NSView? = superview
+        while let v = cur {
+            if let vev = v as? NSVisualEffectView {
+                vev.state = .active
+            }
+            cur = v.superview
+        }
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags == .command, let ch = event.charactersIgnoringModifiers?.lowercased() {
+            switch ch {
+            case "r": onRefresh?(); return true
+            case ",": onOpenSettings?(); return true
+            case "q": onQuit?(); return true
+            default: break
+            }
+        }
+        if flags.isEmpty && event.keyCode == 53 {
+            onEscape?()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
 }
 
-/// 支援明暗外觀切換的圓角色塊背景。
+/// 帳號微卡片容器（D5：低對比微區隔，使用中帳號帶極淡綠細邊與頂部柔和漸層）。
+private final class AccountCardView: NSView {
+    enum Style { case normal, active, error }
+
+    private let style: Style
+    private let activeGradient = CAGradientLayer()
+
+    init(style: Style) {
+        self.style = style
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 10
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 1
+        layer?.masksToBounds = true
+        if style == .active {
+            activeGradient.locations = [0.0, 0.75]
+            layer?.insertSublayer(activeGradient, at: 0)
+        }
+        updateColors()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() { updateColors() }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    override func layout() {
+        super.layout()
+        if style == .active {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            activeGradient.frame = bounds
+            let flipped = layer?.isGeometryFlipped == true
+            activeGradient.startPoint = CGPoint(x: 0.5, y: flipped ? 0.0 : 1.0)
+            activeGradient.endPoint = CGPoint(x: 0.5, y: flipped ? 1.0 : 0.0)
+            CATransaction.commit()
+        }
+        updateColors()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let fill = Theme.cardFill.cgColor
+            self.layer?.backgroundColor = fill
+            switch self.style {
+            case .normal:
+                self.layer?.borderColor = Theme.cardBorder.cgColor
+            case .active:
+                self.layer?.borderColor = Theme.cardActiveBorder.cgColor
+                self.activeGradient.colors = [Theme.cardActiveTopTint.cgColor, NSColor.clear.cgColor]
+            case .error:
+                self.layer?.borderColor = Theme.cardErrorBorder.cgColor
+            }
+        }
+    }
+}
+
+/// Header 左側 25pt App 漸層圖塊（三色漸層＋白色儀表 SF Symbol）。
+private final class AppTileView: NSView {
+    private let grad = CAGradientLayer()
+    private let iconView = NSImageView()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 6.5
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
+        layer?.borderWidth = 0.5
+
+        grad.locations = [0.0, 0.58, 1.0]
+        layer?.addSublayer(grad)
+
+        let img = NSImage(systemSymbolName: "gauge.with.dots.needle.50percent", accessibilityDescription: nil)
+        let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)
+        iconView.image = img?.withSymbolConfiguration(cfg) ?? img
+        iconView.contentTintColor = .white
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.setAccessibilityElement(false)
+        addSubview(iconView)
+        NSLayoutConstraint.activate([
+            iconView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        updateColors()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: 25, height: 25) }
+    override func isAccessibilityElement() -> Bool { false }
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() { updateColors() }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        grad.frame = bounds
+        let flipped = layer?.isGeometryFlipped == true
+        grad.startPoint = CGPoint(x: 0.0, y: flipped ? 0.0 : 1.0)
+        grad.endPoint = CGPoint(x: 1.0, y: flipped ? 1.0 : 0.0)
+        CATransaction.commit()
+        updateColors()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let g = Theme.appTileGradient
+            self.grad.colors = [g.start.cgColor, g.mid.cgColor, g.end.cgColor]
+            self.layer?.borderColor = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.26).cgColor
+        }
+    }
+}
+
+/// 16×16pt Provider 品牌識別圖塊（純幾何向量符號，不含商標圖檔）。
+private final class ProviderTileView: NSView {
+    private let brand: BrandIdentity
+    private let grad = CAGradientLayer()
+    private let glyph = CAShapeLayer()
+
+    init(brand: BrandIdentity) {
+        self.brand = brand
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 4.5
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
+        layer?.addSublayer(grad)
+
+        glyph.isGeometryFlipped = true
+        glyph.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+        configureGlyphPath()
+        layer?.addSublayer(glyph)
+
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        updateColors()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: 16, height: 16) }
+    override func isAccessibilityElement() -> Bool { false }
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() { updateColors() }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        grad.frame = bounds
+        let flipped = layer?.isGeometryFlipped == true
+        grad.startPoint = CGPoint(x: 0.0, y: flipped ? 0.0 : 1.0)
+        grad.endPoint = CGPoint(x: 1.0, y: flipped ? 1.0 : 0.0)
+        glyph.frame = bounds
+        CATransaction.commit()
+        updateColors()
+    }
+
+    private func configureGlyphPath() {
+        let p = CGMutablePath()
+        switch brand {
+        case .codex:
+            // < > 程式碼括號
+            p.move(to: CGPoint(x: 6.4, y: 4.8))
+            p.addLine(to: CGPoint(x: 3.4, y: 8.0))
+            p.addLine(to: CGPoint(x: 6.4, y: 11.2))
+            p.move(to: CGPoint(x: 9.6, y: 4.8))
+            p.addLine(to: CGPoint(x: 12.6, y: 8.0))
+            p.addLine(to: CGPoint(x: 9.6, y: 11.2))
+            glyph.fillColor = nil
+            glyph.lineWidth = 1.6
+            glyph.lineCap = .round
+            glyph.lineJoin = .round
+        case .gemini:
+            // ✦ 四芒星
+            p.move(to: CGPoint(x: 8.0, y: 2.5))
+            p.addCurve(to: CGPoint(x: 13.5, y: 8.0),
+                       control1: CGPoint(x: 8.3, y: 6.1),
+                       control2: CGPoint(x: 9.9, y: 7.7))
+            p.addCurve(to: CGPoint(x: 8.0, y: 13.5),
+                       control1: CGPoint(x: 9.9, y: 8.3),
+                       control2: CGPoint(x: 8.3, y: 9.9))
+            p.addCurve(to: CGPoint(x: 2.5, y: 8.0),
+                       control1: CGPoint(x: 7.7, y: 9.9),
+                       control2: CGPoint(x: 6.1, y: 8.3))
+            p.addCurve(to: CGPoint(x: 8.0, y: 2.5),
+                       control1: CGPoint(x: 6.1, y: 7.7),
+                       control2: CGPoint(x: 7.7, y: 6.1))
+            p.closeSubpath()
+            glyph.strokeColor = nil
+        case .claude:
+            // ✳ 六芒星芒
+            let cx: CGFloat = 8.0, cy: CGFloat = 8.0, r: CGFloat = 4.3
+            for deg in [0.0, 60.0, 120.0] {
+                let rad = CGFloat(deg * .pi / 180.0)
+                let dx = sin(rad) * r
+                let dy = cos(rad) * r
+                p.move(to: CGPoint(x: cx - dx, y: cy - dy))
+                p.addLine(to: CGPoint(x: cx + dx, y: cy + dy))
+            }
+            glyph.fillColor = nil
+            glyph.lineWidth = 1.5
+            glyph.lineCap = .round
+        case .grok:
+            // ⚡ 閃電
+            p.move(to: CGPoint(x: 9.2, y: 2.4))
+            p.addLine(to: CGPoint(x: 4.3, y: 8.6))
+            p.addLine(to: CGPoint(x: 7.8, y: 8.6))
+            p.addLine(to: CGPoint(x: 6.8, y: 13.6))
+            p.addLine(to: CGPoint(x: 11.7, y: 7.4))
+            p.addLine(to: CGPoint(x: 8.2, y: 7.4))
+            p.closeSubpath()
+            glyph.strokeColor = nil
+        }
+        glyph.path = p
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let g = Theme.brandTileGradient(self.brand)
+            self.grad.colors = [g.start.cgColor, g.end.cgColor]
+            let fg = Theme.brandTileGlyphColor(self.brand).cgColor
+            switch self.brand {
+            case .codex, .claude:
+                self.glyph.strokeColor = fg
+            case .gemini, .grok:
+                self.glyph.fillColor = fg
+            }
+        }
+    }
+}
+
+/// 5.5pt 模型識別圓點（僅用於 Gemini 多模型卡片內的模型區隔）。
+private final class ModelDotView: NSView {
+    private let brand: BrandIdentity
+    private let grad = CAGradientLayer()
+
+    init(brand: BrandIdentity) {
+        self.brand = brand
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = modelDotDiameter / 2
+        layer?.masksToBounds = true
+        layer?.addSublayer(grad)
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        updateColors()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: modelDotDiameter, height: modelDotDiameter) }
+    override func isAccessibilityElement() -> Bool { false }
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() { updateColors() }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        grad.frame = bounds
+        let flipped = layer?.isGeometryFlipped == true
+        grad.startPoint = CGPoint(x: 0.0, y: flipped ? 0.0 : 1.0)
+        grad.endPoint = CGPoint(x: 1.0, y: flipped ? 1.0 : 0.0)
+        CATransaction.commit()
+        updateColors()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let g = Theme.brandDotGradient(self.brand)
+            self.grad.colors = [g.start.cgColor, g.end.cgColor]
+        }
+    }
+}
+
+/// 「使用中」綠點狀態徽章（5pt 實心綠點 ＋ 綠字 ＋ 14% 淡綠底）。
+private final class ActiveBadgeView: NSView {
+    private let bg = TintBoxView(backgroundColor: Theme.activeBadgeBg, cornerRadius: 4.5)
+
+    init(title: String) {
+        super.init(frame: .zero)
+        bg.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(bg)
+
+        let dot = TintBoxView(backgroundColor: Theme.activeGreen, cornerRadius: 2.5)
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        dot.setAccessibilityElement(false)
+        NSLayoutConstraint.activate([
+            dot.widthAnchor.constraint(equalToConstant: 5),
+            dot.heightAnchor.constraint(equalToConstant: 5),
+        ])
+
+        let tf = NSTextField(labelWithString: title)
+        tf.font = .systemFont(ofSize: 10, weight: .medium)
+        tf.textColor = Theme.activeGreen
+        tf.setContentHuggingPriority(.required, for: .horizontal)
+        tf.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let h = NSStackView(views: [dot, tf])
+        h.orientation = .horizontal
+        h.spacing = 4
+        h.alignment = .centerY
+        h.translatesAutoresizingMaskIntoConstraints = false
+        bg.addSubview(h)
+
+        NSLayoutConstraint.activate([
+            bg.topAnchor.constraint(equalTo: topAnchor),
+            bg.leadingAnchor.constraint(equalTo: leadingAnchor),
+            bg.trailingAnchor.constraint(equalTo: trailingAnchor),
+            bg.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            h.leadingAnchor.constraint(equalTo: bg.leadingAnchor, constant: 5.5),
+            h.trailingAnchor.constraint(equalTo: bg.trailingAnchor, constant: -5.5),
+            h.topAnchor.constraint(equalTo: bg.topAnchor, constant: 1.5),
+            h.bottomAnchor.constraint(equalTo: bg.bottomAnchor, constant: -1.5),
+        ])
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+}
+
+/// 支援明暗外觀動態切換的 1px 分隔線。
+private final class HairlineView: NSView {
+    private let lineColor: NSColor
+
+    init(color: NSColor) {
+        self.lineColor = color
+        super.init(frame: .zero)
+        wantsLayer = true
+        updateColors()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() { updateColors() }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.layer?.backgroundColor = self.lineColor.cgColor
+        }
+    }
+}
+
+/// 支援明暗外觀動態切換的圓角色塊背景。
 private final class TintBoxView: NSView {
     private let bgColor: NSColor
 
@@ -539,25 +1505,205 @@ private final class TintBoxView: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = cornerRadius
-        layer?.backgroundColor = backgroundColor.cgColor
+        updateColors()
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() { updateColors() }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        layer?.backgroundColor = bgColor.cgColor
+        updateColors()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.layer?.backgroundColor = self.bgColor.cgColor
+        }
     }
 }
 
-/// 緊湊的膠囊動作按鈕（用於 Antigravity 一鍵切換 / 同步）。
+/// 可點擊、帶 hover 高亮的圓角橫幅背景（用於注意橫幅點擊捲動到對應來源）。
+private final class InteractiveTintBoxView: NSView {
+    private let normalColor: NSColor
+    private let hoverColor: NSColor
+    private let onClick: () -> Void
+    private var hovering = false
+
+    init(normalColor: NSColor, hoverColor: NSColor, cornerRadius: CGFloat, onClick: @escaping () -> Void) {
+        self.normalColor = normalColor
+        self.hoverColor = hoverColor
+        self.onClick = onClick
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = cornerRadius
+        layer?.cornerCurve = .continuous
+        updateColors()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() { updateColors() }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.layer?.backgroundColor = (self.hovering ? self.hoverColor : self.normalColor).cgColor
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for ta in trackingAreas { removeTrackingArea(ta) }
+        addTrackingArea(NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self
+        ))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hovering = true
+        updateColors()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hovering = false
+        updateColors()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        return bounds.contains(local) ? self : nil
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) { onClick() }
+    }
+}
+
+/// Header 右上角錯誤徽章（僅在 activeErrorCount > 0 時顯示）。
+private final class ErrorBadgeView: NSView {
+    private let bg = TintBoxView(backgroundColor: Theme.errorBg, cornerRadius: 4.5)
+    private let countLabel = NSTextField(labelWithString: "")
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        bg.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(bg)
+
+        let iconView = NSImageView()
+        let img = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)
+        let cfg = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .medium)
+        iconView.image = img?.withSymbolConfiguration(cfg) ?? img
+        iconView.contentTintColor = Theme.errorText
+
+        countLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+        countLabel.textColor = Theme.errorText
+
+        let h = NSStackView(views: [iconView, countLabel])
+        h.orientation = .horizontal
+        h.spacing = 3
+        h.alignment = .centerY
+        h.translatesAutoresizingMaskIntoConstraints = false
+        bg.addSubview(h)
+
+        NSLayoutConstraint.activate([
+            bg.topAnchor.constraint(equalTo: topAnchor),
+            bg.leadingAnchor.constraint(equalTo: leadingAnchor),
+            bg.trailingAnchor.constraint(equalTo: trailingAnchor),
+            bg.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            h.leadingAnchor.constraint(equalTo: bg.leadingAnchor, constant: 5),
+            h.trailingAnchor.constraint(equalTo: bg.trailingAnchor, constant: -5),
+            h.topAnchor.constraint(equalTo: bg.topAnchor, constant: 2),
+            h.bottomAnchor.constraint(equalTo: bg.bottomAnchor, constant: -2),
+        ])
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func configure(count: Int, tooltip: String) {
+        countLabel.stringValue = "\(count)"
+        toolTip = tooltip
+    }
+}
+
+/// 帶 hover 視覺回饋的無框圖示按鈕（Header 重新整理用）。
+private final class IconHoverButton: NSButton {
+    private var hovering = false
+
+    init(symbolName: String) {
+        super.init(frame: .zero)
+        let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
+        let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+        self.image = img?.withSymbolConfiguration(cfg) ?? img
+        self.isBordered = false
+        self.imagePosition = .imageOnly
+        self.wantsLayer = true
+        self.layer?.cornerRadius = 6
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        updateStyle()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: 24, height: 24) }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateStyle()
+    }
+
+    private func updateStyle() {
+        contentTintColor = hovering ? Theme.textPrimary : Theme.textSecondary
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.layer?.backgroundColor = self.hovering
+                ? Theme.hoverFill.cgColor
+                : NSColor.clear.cgColor
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for ta in trackingAreas { removeTrackingArea(ta) }
+        addTrackingArea(NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self
+        ))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hovering = true
+        updateStyle()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hovering = false
+        updateStyle()
+    }
+}
+
+/// 輕量描邊膠囊動作按鈕（用於 Antigravity 一鍵切換 / 同步）。
 private final class PillButton: NSButton {
     private let normalBg: NSColor
     private let hoverBg: NSColor
+    private let borderColor: NSColor?
     private var hovering = false
 
-    init(title: String, tint: NSColor, target: AnyObject?, action: Selector?) {
-        self.normalBg = tint.withAlphaComponent(0.14)
-        self.hoverBg = tint.withAlphaComponent(0.24)
+    init(title: String, textColor: NSColor, normalBg: NSColor, hoverBg: NSColor,
+         borderColor: NSColor?, target: AnyObject?, action: Selector?) {
+        self.normalBg = normalBg
+        self.hoverBg = hoverBg
+        self.borderColor = borderColor
         super.init(frame: .zero)
         self.title = title
         self.target = target
@@ -570,19 +1716,21 @@ private final class PillButton: NSButton {
             string: title,
             attributes: [
                 .font: NSFont.systemFont(ofSize: 10, weight: .medium),
-                .foregroundColor: tint,
+                .foregroundColor: textColor,
             ]
         )
-        self.layer?.cornerRadius = 4
-        self.layer?.backgroundColor = normalBg.cgColor
+        self.layer?.cornerRadius = 5.5
+        self.layer?.cornerCurve = .continuous
+        self.layer?.borderWidth = borderColor == nil ? 0 : 1
         setContentHuggingPriority(.required, for: .horizontal)
         setContentCompressionResistancePriority(.required, for: .horizontal)
+        updateColors()
     }
     required init?(coder: NSCoder) { fatalError() }
 
     override var intrinsicContentSize: NSSize {
         let base = super.intrinsicContentSize
-        return NSSize(width: ceil(base.width) + 12, height: max(ceil(base.height) + 4, 18))
+        return NSSize(width: ceil(base.width) + 14, height: max(ceil(base.height) + 4, 18))
     }
 
     override var isEnabled: Bool {
@@ -591,7 +1739,14 @@ private final class PillButton: NSButton {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        layer?.backgroundColor = (hovering ? hoverBg : normalBg).cgColor
+        updateColors()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.layer?.backgroundColor = (self.hovering ? self.hoverBg : self.normalBg).cgColor
+            self.layer?.borderColor = self.borderColor?.cgColor
+        }
     }
 
     override func updateTrackingAreas() {
@@ -607,81 +1762,206 @@ private final class PillButton: NSButton {
     override func mouseEntered(with event: NSEvent) {
         guard isEnabled else { return }
         hovering = true
-        layer?.backgroundColor = hoverBg.cgColor
+        updateColors()
     }
 
     override func mouseExited(with event: NSEvent) {
         hovering = false
-        layer?.backgroundColor = normalBg.cgColor
+        updateColors()
     }
 }
 
-/// 用量進度條(layer 繪製,輕量)。
+/// 用量進度條（CAGradientLayer 語意漸層、≥90% 柔和光暈、2pt 時間節奏刻度與 VoiceOver 支援）。
 final class BarView: NSView {
+    private let criticalGlowLayer = CALayer()
     private let track = CALayer()
-    private let fill = CALayer()
-    var percent: Double = 0 { didSet { needsLayout = true } }
-    var fillColor: NSColor = .systemGreen { didSet { fill.backgroundColor = fillColor.cgColor } }
+    private let fillGradient = CAGradientLayer()
+    private let paceTick = CALayer()
+
+    var percent: Double = 0 { didSet { needsLayout = true; needsDisplay = true } }
+    var elapsedFraction: Double? = nil { didSet { needsLayout = true; needsDisplay = true } }
+
+    private static let barHeight: CGFloat = 6
+    private static let tickWidth: CGFloat = 2.0
+    private static let tickExtraHeight: CGFloat = 4 // barHeight + 4 = 10pt
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        track.backgroundColor = NSColor.gray.withAlphaComponent(0.22).cgColor
-        track.cornerRadius = 4
-        fill.cornerRadius = 4
-        fill.backgroundColor = NSColor.systemGreen.cgColor
+        layer?.masksToBounds = false
+
+        criticalGlowLayer.cornerRadius = Self.barHeight / 2
+        criticalGlowLayer.masksToBounds = false
+        criticalGlowLayer.shadowOffset = .zero
+        criticalGlowLayer.shadowRadius = 3.5
+        criticalGlowLayer.shadowOpacity = 1.0
+        criticalGlowLayer.isHidden = true
+
+        track.cornerRadius = Self.barHeight / 2
+        track.masksToBounds = true
+
+        fillGradient.cornerRadius = Self.barHeight / 2
+        fillGradient.startPoint = CGPoint(x: 0, y: 0.5)
+        fillGradient.endPoint = CGPoint(x: 1, y: 0.5)
+
+        paceTick.cornerRadius = Self.tickWidth / 2
+
+        track.addSublayer(fillGradient)
+        layer?.addSublayer(criticalGlowLayer)
         layer?.addSublayer(track)
-        layer?.addSublayer(fill)
+        layer?.addSublayer(paceTick)
+        updateLayerColors()
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 8) }
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: Self.barHeight + Self.tickExtraHeight)
+    }
+
     override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        updateLayerColors()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateLayerColors()
+    }
+
+    private func updateLayerColors() {
+        let severity = Theme.severity(for: percent)
+        let grad = Theme.barGradient(for: percent)
+        let isCritical = (severity == .critical && percent > 0)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.track.backgroundColor = Theme.trackFill.cgColor
+            self.fillGradient.colors = [grad.start.cgColor, grad.end.cgColor]
+
+            self.criticalGlowLayer.isHidden = !isCritical
+            if isCritical {
+                self.criticalGlowLayer.backgroundColor = grad.end.cgColor
+                self.criticalGlowLayer.shadowColor = Theme.criticalGlow.cgColor
+            }
+
+            if let elapsed = self.elapsedFraction {
+                let overPace = (self.percent / 100.0) > elapsed
+                self.paceTick.backgroundColor = (overPace ? Theme.paceTickOver : Theme.paceTickNormal).cgColor
+            }
+        }
+    }
 
     override func layout() {
         super.layout()
-        CATransaction.begin(); CATransaction.setDisableActions(true)
-        track.frame = bounds
-        fill.frame = NSRect(x: 0, y: 0, width: bounds.width * CGFloat(min(percent / 100, 1)), height: bounds.height)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        let barY = floor((bounds.height - Self.barHeight) / 2)
+        track.frame = NSRect(x: 0, y: barY, width: bounds.width, height: Self.barHeight)
+
+        let clampedRatio = CGFloat(min(max(percent, 0) / 100.0, 1.0))
+        let rawFillW = bounds.width * clampedRatio
+        // 非零低百分比至少維持 1 個圓點直徑（barHeight），避免 <6pt 時圓角被擠成細長梭形。
+        let fillW: CGFloat = percent > 0 ? min(bounds.width, max(rawFillW, Self.barHeight)) : 0
+        fillGradient.isHidden = (fillW <= 0)
+        fillGradient.frame = NSRect(x: 0, y: 0, width: fillW, height: Self.barHeight)
+        criticalGlowLayer.frame = NSRect(x: 0, y: barY, width: fillW, height: Self.barHeight)
+
+        if let elapsed = elapsedFraction {
+            let clamped = CGFloat(min(max(elapsed, 0.0), 1.0))
+            let tickX = (bounds.width - Self.tickWidth) * clamped
+            paceTick.isHidden = false
+            paceTick.frame = NSRect(x: tickX, y: 0, width: Self.tickWidth, height: bounds.height)
+        } else {
+            paceTick.isHidden = true
+        }
+
         CATransaction.commit()
+        updateLayerColors()
     }
+
+    // MARK: - Accessibility
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .levelIndicator }
+    override func accessibilityValue() -> Any? { "\(Int(percent.rounded()))%" }
 }
 
-/// 全寬、滑過 highlight 的選單列(模擬原生 menu item)。
-final class MenuRowView: NSView {
+/// 精簡底部動作按鈕（次要文字 + 三級灰快捷鍵提示，hover 轉主色＋柔和圓角底）。
+private final class FooterActionButton: NSView {
     private let titleLabel: NSTextField
+    private let shortcutLabel: NSTextField
     private let onClick: () -> Void
+    private var hovering = false
 
-    init(title: String, onClick: @escaping () -> Void) {
-        titleLabel = NSTextField(labelWithString: title)
+    init(title: String, shortcut: String, onClick: @escaping () -> Void) {
+        self.titleLabel = NSTextField(labelWithString: title)
+        self.shortcutLabel = NSTextField(labelWithString: shortcut)
         self.onClick = onClick
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 5
-        titleLabel.font = .systemFont(ofSize: 13)
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(titleLabel)
+        layer?.cornerRadius = 6
+
+        titleLabel.font = .systemFont(ofSize: 12)
+        titleLabel.textColor = Theme.textSecondary
+        shortcutLabel.font = .systemFont(ofSize: 10.5)
+        shortcutLabel.textColor = Theme.textTertiary
+
+        let h = NSStackView(views: [titleLabel, shortcutLabel])
+        h.orientation = .horizontal
+        h.spacing = 5
+        h.alignment = .firstBaseline
+        h.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(h)
+
         NSLayoutConstraint.activate([
-            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            heightAnchor.constraint(equalToConstant: 24),
+            h.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            h.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            h.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            h.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
         ])
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        updateStyle()
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateStyle()
+    }
+
+    private func updateStyle() {
+        titleLabel.textColor = hovering ? Theme.textPrimary : Theme.textSecondary
+        shortcutLabel.textColor = hovering ? Theme.textSecondary : Theme.textTertiary
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.layer?.backgroundColor = self.hovering
+                ? Theme.hoverFill.cgColor
+                : NSColor.clear.cgColor
+        }
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         for ta in trackingAreas { removeTrackingArea(ta) }
-        addTrackingArea(NSTrackingArea(rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+        addTrackingArea(NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self
+        ))
     }
+
     override func mouseEntered(with event: NSEvent) {
-        layer?.backgroundColor = NSColor.controlAccentColor.cgColor
-        titleLabel.textColor = .white
+        hovering = true
+        updateStyle()
     }
+
     override func mouseExited(with event: NSEvent) {
-        layer?.backgroundColor = NSColor.clear.cgColor
-        titleLabel.textColor = .labelColor
+        hovering = false
+        updateStyle()
     }
-    override func mouseUp(with event: NSEvent) { onClick() }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) { onClick() }
+    }
 }

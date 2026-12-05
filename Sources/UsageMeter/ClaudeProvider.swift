@@ -255,20 +255,21 @@ enum ClaudeProvider {
     }
 
     private static func parseLegacyBuckets(_ obj: [String: Any]) -> [UsageBucket] {
-        // (jsonKey, bucketKey, label, defaultOn)
-        let cats: [(String, String, String, Bool)] = [
-            ("five_hour",          "5h",     "win.5h",   true),
-            ("seven_day",          "week",   "win.week", true),
-            ("seven_day_omelette", "design", "Design",   true),   // Claude Design
-            ("seven_day_sonnet",   "sonnet", "Sonnet",   false),
-            ("seven_day_opus",     "opus",   "Opus",     false),
-            ("seven_day_cowork",   "cowork", "Cowork",   false),
+        // (jsonKey, bucketKey, label, defaultOn, windowSeconds)
+        let cats: [(String, String, String, Bool, TimeInterval)] = [
+            ("five_hour",          "5h",     "win.5h",   true,  5 * 3600),
+            ("seven_day",          "week",   "win.week", true,  7 * 86_400),
+            ("seven_day_omelette", "design", "Design",   true,  7 * 86_400),   // Claude Design
+            ("seven_day_sonnet",   "sonnet", "Sonnet",   false, 7 * 86_400),
+            ("seven_day_opus",     "opus",   "Opus",     false, 7 * 86_400),
+            ("seven_day_cowork",   "cowork", "Cowork",   false, 7 * 86_400),
         ]
         var buckets: [UsageBucket] = []
-        for (jk, key, label, on) in cats {
+        for (jk, key, label, on, winSecs) in cats {
             guard let w = obj[jk] as? [String: Any], let u = w["utilization"] as? Double else { continue }
             buckets.append(UsageBucket(key: key, label: label, usedPercent: u,
-                                       resetsAt: Date.fromISO(w["resets_at"] as? String), defaultOn: on))
+                                       resetsAt: Date.fromISO(w["resets_at"] as? String),
+                                       defaultOn: on, windowSeconds: winSecs))
         }
         return buckets
     }
@@ -285,17 +286,21 @@ enum ClaudeProvider {
 
         switch kind {
         case "session":
-            return UsageBucket(key: "5h", label: "win.5h", usedPercent: percent, resetsAt: reset)
+            return UsageBucket(key: "5h", label: "win.5h", usedPercent: percent, resetsAt: reset,
+                               windowSeconds: 5 * 3600)
         case "weekly_all":
-            return UsageBucket(key: "week", label: "win.week", usedPercent: percent, resetsAt: reset)
+            return UsageBucket(key: "week", label: "win.week", usedPercent: percent, resetsAt: reset,
+                               windowSeconds: 7 * 86_400)
         case "weekly_scoped":
             let scoped = scopedLimitIdentity(limit["scope"])
             return UsageBucket(key: "weekly.\(scoped.key)", label: scoped.label,
-                               usedPercent: percent, resetsAt: reset, defaultOn: true)
+                               usedPercent: percent, resetsAt: reset, defaultOn: true,
+                               windowSeconds: 7 * 86_400)
         default:
             let label = titleFromIdentifier(kind)
             return UsageBucket(key: stableKeyPart(kind), label: label,
-                               usedPercent: percent, resetsAt: reset, defaultOn: false)
+                               usedPercent: percent, resetsAt: reset, defaultOn: false,
+                               windowSeconds: nil)
         }
     }
 

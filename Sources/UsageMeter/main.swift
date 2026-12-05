@@ -72,6 +72,32 @@ if CommandLine.arguments.contains("--self-test")
     exit(failed ? 1 : 0)
 }
 
+// `--render-preview <dir>`:離線渲染明/暗外觀的面板與偏好設定 PNG 預覽圖（不碰憑證、不連網）。
+if let idx = CommandLine.arguments.firstIndex(of: "--render-preview"),
+   idx + 1 < CommandLine.arguments.count {
+    let dirURL = URL(fileURLWithPath: CommandLine.arguments[idx + 1], isDirectory: true)
+    let sem = DispatchSemaphore(value: 0)
+    var renderErr: Error?
+    var renderedPaths: [String] = []
+    DispatchQueue.main.async {
+        do {
+            renderedPaths = try PanelLayoutSelfTests.renderPreviews(to: dirURL)
+        } catch {
+            renderErr = error
+        }
+        sem.signal()
+    }
+    while sem.wait(timeout: .now() + 0.05) == .timedOut {
+        RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
+    }
+    if let renderErr {
+        print("✗ Render preview failed:", renderErr.localizedDescription)
+        exit(1)
+    }
+    for p in renderedPaths { print("✓ Rendered:", p) }
+    exit(0)
+}
+
 // `--once`:無頭模式,抓一次用量印出後結束(方便終端機驗證)。
 if CommandLine.arguments.contains("--once") {
     let sem = DispatchSemaphore(value: 0)

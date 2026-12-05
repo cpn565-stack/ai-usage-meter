@@ -7,7 +7,17 @@ struct UsageBucket: Equatable, Identifiable {
     var usedPercent: Double    // 0...100
     var resetsAt: Date?
     var defaultOn: Bool = true // 首次預設是否顯示
+    /// 此額度窗口的總長度（秒）；未知時為 nil（UI 不畫時間節奏刻度，不猜測）。
+    var windowSeconds: TimeInterval? = nil
     var id: String { key }
+
+    /// 此窗口已經過的時間比例（0...1）；無重置時間或未知窗口長度時回傳 nil。
+    func elapsedFraction(now: Date = Date()) -> Double? {
+        guard let resetsAt, let windowSeconds, windowSeconds > 0 else { return nil }
+        let remaining = resetsAt.timeIntervalSince(now)
+        let elapsed = 1.0 - (remaining / windowSeconds)
+        return min(max(elapsed, 0.0), 1.0)
+    }
 }
 
 enum ProviderID: String, CaseIterable, Identifiable {

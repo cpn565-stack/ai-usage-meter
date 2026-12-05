@@ -31,6 +31,18 @@ enum GeminiSortOrder: String, CaseIterable, Identifiable {
     }
 }
 
+enum AppearanceMode: String, CaseIterable, Identifiable {
+    case system, light, dark
+    var id: String { rawValue }
+    var locKey: String {
+        switch self {
+        case .system: return "pref.appearance.system"
+        case .light:  return "pref.appearance.light"
+        case .dark:   return "pref.appearance.dark"
+        }
+    }
+}
+
 /// 使用者偏好(語言、更新頻率、選單列顯示來源、各家要顯示哪些細項)。
 @MainActor
 final class Prefs: ObservableObject {
@@ -93,6 +105,10 @@ final class Prefs: ObservableObject {
     @Published var readAiswKeyringProfiles: Bool {
         didSet { d.set(readAiswKeyringProfiles, forKey: "readAiswKeyringProfiles") }
     }
+    /// 面板與偏好設定外觀：預設跟隨系統，可手動固定淺色或深色。
+    @Published var appearanceMode: AppearanceMode {
+        didSet { d.set(appearanceMode.rawValue, forKey: "appearanceMode") }
+    }
 
     private init() {
         language = AppLanguage(rawValue: d.string(forKey: "language") ?? "") ?? .system
@@ -122,6 +138,7 @@ final class Prefs: ObservableObject {
         disabledGeminiAccounts = d.stringArray(forKey: "disabledGeminiAccounts") ?? []
         geminiSortOrder = GeminiSortOrder(rawValue: d.string(forKey: "geminiSortOrder") ?? "") ?? .activeThenName
         readAiswKeyringProfiles = d.bool(forKey: "readAiswKeyringProfiles")
+        appearanceMode = AppearanceMode(rawValue: d.string(forKey: "appearanceMode") ?? "") ?? .system
     }
 
     func isProviderEnabled(_ provider: ProviderID) -> Bool {
@@ -239,6 +256,7 @@ final class Prefs: ObservableObject {
         var disabledGeminiAccounts: [String]
         var geminiSortOrder: GeminiSortOrder
         var readAiswKeyringProfiles: Bool
+        var appearanceMode: AppearanceMode
     }
 
     func snapshotForTest() -> Snapshot {
@@ -250,7 +268,8 @@ final class Prefs: ObservableObject {
                  disabledCodexAccounts: disabledCodexAccounts,
                  disabledGeminiAccounts: disabledGeminiAccounts,
                  geminiSortOrder: geminiSortOrder,
-                 readAiswKeyringProfiles: readAiswKeyringProfiles)
+                 readAiswKeyringProfiles: readAiswKeyringProfiles,
+                 appearanceMode: appearanceMode)
     }
 
     func restoreForTest(_ s: Snapshot) {
@@ -266,6 +285,7 @@ final class Prefs: ObservableObject {
         disabledGeminiAccounts = s.disabledGeminiAccounts
         geminiSortOrder = s.geminiSortOrder
         readAiswKeyringProfiles = s.readAiswKeyringProfiles
+        appearanceMode = s.appearanceMode
     }
 
     /// 測試用:啟用全部 provider,並覆寫各家顯示的 bucket keys。
@@ -290,15 +310,50 @@ final class Prefs: ObservableObject {
     }
 }
 
-/// 重置倒數的共用格式:>1 天用「6d22h」、>1 小時用「3h26m」、否則「45m」。
-func formatReset(_ date: Date?, lang: AppLanguage) -> String {
+/// 重置倒數的共用格式:>1 天用「6d22h」、>1 小時用「3h03m」、否則「45m」。
+func formatReset(_ date: Date?, lang: AppLanguage, glyph: Bool = true, now: Date = Date()) -> String {
     guard let date else { return "" }
-    let secs = Int(date.timeIntervalSinceNow)
-    if secs <= 0 { return "↻" + Loc.tr("reset.now", lang) }
+    let prefix = glyph ? "↻" : ""
+    let secs = Int(date.timeIntervalSince(now))
+    if secs <= 0 { return prefix + Loc.tr("reset.now", lang) }
     let dys = secs / 86400
     let h = (secs % 86400) / 3600
     let m = (secs % 3600) / 60
-    if dys >= 1 { return "↻\(dys)d\(h)h" }
-    if h >= 1 { return "↻\(h)h\(m)m" }
-    return "↻\(m)m"
+    if dys >= 1 { return "\(prefix)\(dys)d\(h)h" }
+    if h >= 1 { return "\(prefix)\(h)h\(String(format: "%02d", m))m" }
+    return "\(prefix)\(m)m"
+}
+
+/// 絕對重置時刻（tooltip 用）：今天 →「今天 23:29」、明天 →「明天 09:00」、其他 →「12/08（一）14:30」。
+func formatAbsoluteReset(_ date: Date?, lang: AppLanguage, now: Date = Date(),
+                         calendar: Calendar = .current) -> String {
+    guard let date else { return "" }
+    let resolved = Loc.resolve(lang)
+    let timeFmt = DateFormatter()
+    timeFmt.calendar = calendar
+    timeFmt.dateFormat = "HH:mm"
+    let hm = timeFmt.string(from: date)
+
+    if calendar.isDate(date, inSameDayAs: now) {
+        return "\(Loc.tr("date.today", lang)) \(hm)"
+    }
+    if let tomorrow = calendar.date(byAdding: .day, value: 1, to: now),
+       calendar.isDate(date, inSameDayAs: tomorrow) {
+        return "\(Loc.tr("date.tomorrow", lang)) \(hm)"
+    }
+
+    let dayFmt = DateFormatter()
+    dayFmt.calendar = calendar
+    switch resolved {
+    case .zhHant:
+        dayFmt.locale = Locale(identifier: "zh_Hant_TW")
+        dayFmt.dateFormat = "MM/dd（EEEEE）HH:mm"
+    case .ja:
+        dayFmt.locale = Locale(identifier: "ja_JP")
+        dayFmt.dateFormat = "MM/dd(E) HH:mm"
+    case .en, .system:
+        dayFmt.locale = Locale(identifier: "en_US_POSIX")
+        dayFmt.dateFormat = "MMM d (EEE) HH:mm"
+    }
+    return dayFmt.string(from: date)
 }

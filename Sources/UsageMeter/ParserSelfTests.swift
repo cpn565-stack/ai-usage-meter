@@ -61,6 +61,8 @@ enum ParserSelfTests {
         try expect(usage.buckets.count == 2, "Claude bucket count mismatch")
         try expect(usage.buckets.first?.key == "5h", "Claude first bucket mismatch")
         try expect(Int(usage.buckets.first?.usedPercent ?? 0) == 42, "Claude percent mismatch")
+        try expect(usage.buckets[0].windowSeconds == 5 * 3600, "Claude 5h windowSeconds mismatch")
+        try expect(usage.buckets[1].windowSeconds == 7 * 86_400, "Claude week windowSeconds mismatch")
     }
 
     private static func testClaudeLimitsListParsing() throws {
@@ -102,6 +104,9 @@ enum ParserSelfTests {
         try expect(usage.buckets.map(\.label) == ["win.5h", "win.week", "Fable"], "Claude limits labels mismatch")
         try expect(Int(usage.buckets[2].usedPercent) == 3, "Claude Fable percent mismatch")
         try expect(usage.buckets[2].defaultOn, "Claude Fable should default on")
+        try expect(usage.buckets[0].windowSeconds == 5 * 3600, "Claude session windowSeconds mismatch")
+        try expect(usage.buckets[1].windowSeconds == 7 * 86_400, "Claude weekly_all windowSeconds mismatch")
+        try expect(usage.buckets[2].windowSeconds == 7 * 86_400, "Claude weekly_scoped windowSeconds mismatch")
     }
 
     private static func testCodexUsageParsing() throws {
@@ -893,6 +898,8 @@ enum ParserSelfTests {
         try expect(Int(usage.buckets[4].usedPercent) == 2, "Grok other percent mismatch")
         try expect(usage.buckets[4].label == "grok.other", "Grok other label key mismatch")
         try expect(usage.buckets[4].defaultOn == false, "Grok other should default off")
+        try expect(usage.buckets[0].windowSeconds == 7 * 86_400, "Grok week windowSeconds mismatch")
+        try expect(usage.buckets[1].windowSeconds == 7 * 86_400, "Grok sub-bucket matching week reset should inherit 7d window")
         try expect(usage.buckets[5].usedPercent == 0, "Grok plugins missing % → 0")
         try expect(usage.buckets[0].resetsAt != nil, "Grok reset date missing")
 

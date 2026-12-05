@@ -234,19 +234,28 @@ enum GrokProvider {
         let config = (root["config"] as? [String: Any]) ?? root
 
         let period = config["currentPeriod"] as? [String: Any]
+        let periodStart = Date.fromISO(period?["start"] as? String)
         let resetsAt = Date.fromISO(period?["end"] as? String)
             ?? Date.fromISO(config["billingPeriodEnd"] as? String)
+        let periodDuration: TimeInterval? = {
+            if let s = periodStart, let e = resetsAt, e > s { return e.timeIntervalSince(s) }
+            return nil
+        }()
+        let weekWindowSeconds: TimeInterval = periodDuration ?? (7 * 86_400)
 
         var buckets: [UsageBucket] = []
+        var weekResetsAt: Date? = nil
 
         // 總週用量(對應 UI「23% 已使用」)。null 時略過。
         if let total = number(config["creditUsagePercent"]) {
+            weekResetsAt = resetsAt
             buckets.append(UsageBucket(
                 key: "week",
                 label: "win.week",
                 usedPercent: clampPercent(total),
                 resetsAt: resetsAt,
-                defaultOn: true
+                defaultOn: true,
+                windowSeconds: weekWindowSeconds
             ))
         }
 
@@ -260,12 +269,15 @@ enum GrokProvider {
                     ?? (stableKey(product), product, false)
                 // 避免重複 key（GrokOther / Other）
                 if buckets.contains(where: { $0.key == meta.key }) { continue }
+                // 子限額僅在與同家 week 重置時間相同時視為週窗，否則不猜
+                let subWindow: TimeInterval? = (weekResetsAt != nil && resetsAt == weekResetsAt) ? weekWindowSeconds : nil
                 buckets.append(UsageBucket(
                     key: meta.key,
                     label: meta.label,
                     usedPercent: clampPercent(pct),
                     resetsAt: resetsAt,
-                    defaultOn: meta.defaultOn
+                    defaultOn: meta.defaultOn,
+                    windowSeconds: subWindow
                 ))
             }
         }
@@ -280,7 +292,8 @@ enum GrokProvider {
                     label: "win.week",
                     usedPercent: clampPercent(used / limit * 100),
                     resetsAt: resetsAt,
-                    defaultOn: true
+                    defaultOn: true,
+                    windowSeconds: periodDuration
                 ))
             }
         }
@@ -292,7 +305,8 @@ enum GrokProvider {
                 label: "win.week",
                 usedPercent: 0,
                 resetsAt: resetsAt,
-                defaultOn: true
+                defaultOn: true,
+                windowSeconds: weekWindowSeconds
             ))
         }
 

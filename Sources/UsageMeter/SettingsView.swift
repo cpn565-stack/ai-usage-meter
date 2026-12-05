@@ -1,25 +1,40 @@
 import AppKit
 import Combine
 
-/// 偏好設定視窗(取代 SwiftUI SettingsView)。語言/用量改變時整體重建以重新本地化。
+private let settingsWindowWidth: CGFloat = 440
+private let settingsMinHeight: CGFloat = 360
+private let settingsMaxHeight: CGFloat = 760
+private let settingsOuterPad: CGFloat = 16
+private let settingsCardPad: CGFloat = 12
+private let settingsCardInnerWidth: CGFloat = settingsWindowWidth - (settingsOuterPad * 2) - (settingsCardPad * 2)
+
+/// 偏好設定視窗（對齊 macOS 系統設定分組表單；合併讀取來源與顯示項目、即時選單列預覽、保留捲動位置）。
 @MainActor
 final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let store: UsageStore
     private var cancellables = Set<AnyCancellable>()
+    private let scrollView = NSScrollView()
+    private let docView = SettingsFlippedView()
     private let contentStack = NSStackView()
     private var rebuilding = false
+    private var hasSizedInitially = false
+    private var infoPopover: NSPopover?
 
     private var lang: AppLanguage { Prefs.shared.language }
 
     init(store: UsageStore) {
         self.store = store
-        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 380, height: 560),
-                           styleMask: [.titled, .closable, .miniaturizable],
-                           backing: .buffered, defer: false)
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: settingsWindowWidth, height: 560),
+            styleMask: [.titled, .closable, .miniaturizable],
+            backing: .buffered,
+            defer: false
+        )
         win.isReleasedWhenClosed = false
         super.init(window: win)
         win.delegate = self
         win.title = Loc.tr("set.title", lang)
+        applyAppearance()
         setupScroll()
         rebuild()
 
@@ -30,29 +45,46 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    private func setupScroll() {
-        guard let win = window else { return }
-        let scroll = NSScrollView(frame: win.contentView!.bounds)
-        scroll.autoresizingMask = [.width, .height]
-        scroll.hasVerticalScroller = true
-        scroll.drawsBackground = false
+    func applyAppearance() {
+        window?.appearance = Theme.resolvedAppearance(for: Prefs.shared.appearanceMode)
+    }
 
-        let doc = NSView()
-        doc.translatesAutoresizingMaskIntoConstraints = false
+    private func setupScroll() {
+        guard let win = window, let cv = win.contentView else { return }
+        scrollView.frame = cv.bounds
+        scrollView.autoresizingMask = [.width, .height]
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.drawsBackground = false
+
+        docView.translatesAutoresizingMaskIntoConstraints = false
         contentStack.orientation = .vertical
         contentStack.alignment = .leading
-        contentStack.spacing = 16
+        contentStack.spacing = 12
         contentStack.translatesAutoresizingMaskIntoConstraints = false
-        doc.addSubview(contentStack)
+        docView.addSubview(contentStack)
         NSLayoutConstraint.activate([
-            contentStack.topAnchor.constraint(equalTo: doc.topAnchor, constant: 20),
-            contentStack.leadingAnchor.constraint(equalTo: doc.leadingAnchor, constant: 20),
-            contentStack.trailingAnchor.constraint(equalTo: doc.trailingAnchor, constant: -20),
-            contentStack.bottomAnchor.constraint(equalTo: doc.bottomAnchor, constant: -20),
+            contentStack.topAnchor.constraint(equalTo: docView.topAnchor, constant: settingsOuterPad),
+            contentStack.leadingAnchor.constraint(equalTo: docView.leadingAnchor, constant: settingsOuterPad),
+            contentStack.trailingAnchor.constraint(equalTo: docView.trailingAnchor, constant: -settingsOuterPad),
+            contentStack.bottomAnchor.constraint(equalTo: docView.bottomAnchor, constant: -settingsOuterPad),
         ])
-        scroll.documentView = doc
-        doc.widthAnchor.constraint(equalTo: scroll.widthAnchor).isActive = true
-        win.contentView!.addSubview(scroll)
+        scrollView.documentView = docView
+        docView.widthAnchor.constraint(equalTo: scrollView.widthAnchor).isActive = true
+        cv.addSubview(scrollView)
+    }
+
+    /// 供 self-test 驗證重建前後捲動位置不跳動與布局不溢出。
+    func probeScrollAndRebuildForTest(scrollToY: CGFloat) -> (beforeY: CGFloat, afterY: CGFloat, docHeight: CGFloat, windowWidth: CGFloat) {
+        docView.layoutSubtreeIfNeeded()
+        let maxY = max(0, docView.frame.height - scrollView.contentView.bounds.height)
+        let targetY = min(max(scrollToY, 0), maxY)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        let beforeY = scrollView.contentView.bounds.origin.y
+        rebuild()
+        let afterY = scrollView.contentView.bounds.origin.y
+        return (beforeY, afterY, docView.frame.height, window?.contentLayoutRect.width ?? settingsWindowWidth)
     }
 
     private func rebuild() {
@@ -60,173 +92,446 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         rebuilding = true
         defer { rebuilding = false }
 
+        // S-5：記下重建前的捲動位置，重建後還原（避免切換選項時跳回頂端）。
+        let savedOrigin = scrollView.contentView.bounds.origin
+
         window?.title = Loc.tr("set.title", lang)
-        for v in contentStack.arrangedSubviews { contentStack.removeArrangedSubview(v); v.removeFromSuperview() }
-
-        // ── 一般 ──
-        let langPopup = popup(AppLanguage.allCases.map { $0 == .system ? Loc.tr("lang.system", lang) : $0.nativeName },
-                              selected: AppLanguage.allCases.firstIndex(of: Prefs.shared.language) ?? 0,
-                              action: #selector(languageChanged))
-        let intervalPopup = popup(PollInterval.allCases.map { Loc.tr($0.locKey, lang) },
-                                  selected: PollInterval.allCases.firstIndex(of: Prefs.shared.pollInterval) ?? 0,
-                                  action: #selector(intervalChanged))
-        let launch = NSButton(checkboxWithTitle: Loc.tr("set.launch", lang), target: self, action: #selector(launchToggled))
-        launch.state = LoginItem.isEnabled ? .on : .off
-        var providerRows: [NSView] = []
-        for p in ProviderID.allCases {
-            let cb = NSButton(checkboxWithTitle: p.displayName, target: self, action: #selector(providerToggled))
-            cb.state = Prefs.shared.isProviderEnabled(p) ? .on : .off
-            cb.identifier = NSUserInterfaceItemIdentifier(p.rawValue)
-            providerRows.append(cb)
-            if p == .codex, Prefs.shared.isProviderEnabled(.codex) {
-                let accounts = CodexProvider.discover().accounts
-                if accounts.count > 1 {
-                    for account in accounts {
-                        let title = codexAccountTitle(account)
-                        let accountCb = NSButton(checkboxWithTitle: title, target: self, action: #selector(codexAccountToggled))
-                        accountCb.state = Prefs.shared.isCodexAccountEnabled(account.accountId) ? .on : .off
-                        accountCb.identifier = NSUserInterfaceItemIdentifier("codexAccount|\(account.accountId)")
-                        accountCb.toolTip = account.email
-                        providerRows.append(indented(accountCb))
-                    }
-                }
-            }
-            if p == .gemini, Prefs.shared.isProviderEnabled(.gemini) {
-                let accounts: [GeminiAccount]
-                if !store.geminiDiscovery.accounts.isEmpty {
-                    accounts = store.geminiDiscovery.accounts
-                } else if store.lastRefresh == nil {
-                    // 主執行緒 fallback 僅做純磁碟掃描，避免在開啟偏好設定時同步碰 Keychain 卡住 UI。
-                    accounts = GeminiProvider.discover(
-                        aiswHomeOverride: ProcessInfo.processInfo.environment["AISW_HOME"],
-                        includeLiveKeychain: false,
-                        includeSystemKeyring: false
-                    ).accounts
-                } else {
-                    accounts = []
-                }
-                if accounts.count > 1 {
-                    for account in accounts {
-                        let title = geminiAccountTitle(account)
-                        let accountCb = NSButton(checkboxWithTitle: title, target: self, action: #selector(geminiAccountToggled))
-                        accountCb.state = Prefs.shared.isGeminiAccountEnabled(account.accountKey) ? .on : .off
-                        accountCb.identifier = NSUserInterfaceItemIdentifier("geminiAccount|\(account.accountKey)")
-                        accountCb.toolTip = geminiAccountTooltip(account)
-                        providerRows.append(indented(accountCb))
-                    }
-                }
-                let sortPopup = popup(
-                    GeminiSortOrder.allCases.map { Loc.tr($0.locKey, lang) },
-                    selected: GeminiSortOrder.allCases.firstIndex(of: Prefs.shared.geminiSortOrder) ?? 0,
-                    action: #selector(geminiSortOrderChanged)
-                )
-                providerRows.append(indented(labeledRow(Loc.tr("gemini.sort.label", lang), sortPopup)))
-                let keyringCb = NSButton(
-                    checkboxWithTitle: Loc.tr("gemini.keyring.read", lang),
-                    target: self,
-                    action: #selector(geminiKeyringToggled)
-                )
-                keyringCb.state = Prefs.shared.readAiswKeyringProfiles ? .on : .off
-                keyringCb.toolTip = Loc.tr("gemini.keyring.tooltip", lang)
-                providerRows.append(indented(keyringCb))
-            }
+        for v in contentStack.arrangedSubviews {
+            contentStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
         }
-        let checkUpdate = NSButton(title: Loc.tr("btn.checkUpdate", lang),
-                                   target: self, action: #selector(checkUpdateTapped))
-        checkUpdate.bezelStyle = .rounded
-        addSection(Loc.tr("set.general", lang), rows: [
-            labeledRow(Loc.tr("set.language", lang), langPopup),
-            labeledRow(Loc.tr("set.interval", lang), intervalPopup),
-            launch,
-            labeledRow(Loc.tr("set.version", lang), makeLabel(appVersion(), size: 13, color: .secondaryLabelColor)),
-            checkUpdate,
-        ])
-        addSection(Loc.tr("set.providers", lang), rows: providerRows)
 
-        // ── 選單列顯示 ──
+        // ── 1. 一般 ──
+        let langPopup = popup(
+            AppLanguage.allCases.map { $0 == .system ? Loc.tr("lang.system", lang) : $0.nativeName },
+            selected: AppLanguage.allCases.firstIndex(of: Prefs.shared.language) ?? 0,
+            action: #selector(languageChanged)
+        )
+        let appearanceSeg = NSSegmentedControl(
+            labels: AppearanceMode.allCases.map { Loc.tr($0.locKey, lang) },
+            trackingMode: .selectOne,
+            target: self,
+            action: #selector(appearanceChanged)
+        )
+        appearanceSeg.controlSize = .small
+        appearanceSeg.selectedSegment = AppearanceMode.allCases.firstIndex(of: Prefs.shared.appearanceMode) ?? 0
+        appearanceSeg.setContentHuggingPriority(.required, for: .horizontal)
+        appearanceSeg.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let intervalPopup = popup(
+            PollInterval.allCases.map { Loc.tr($0.locKey, lang) },
+            selected: PollInterval.allCases.firstIndex(of: Prefs.shared.pollInterval) ?? 0,
+            action: #selector(intervalChanged)
+        )
+        let launchSwitch = makeSwitch(isOn: LoginItem.isEnabled, action: #selector(launchToggled))
+
+        addGroupedSection(Loc.tr("set.general", lang), rows: [
+            labeledRow(Loc.tr("set.language", lang), langPopup),
+            labeledRow(Loc.tr("pref.appearance", lang), appearanceSeg),
+            labeledRow(Loc.tr("set.interval", lang), intervalPopup),
+            labeledRow(Loc.tr("set.launch", lang), launchSwitch),
+        ])
+
+        // ── 2. 選單列（S-1 修正重複標題 + S-6 即時預覽）──
+        let previewView = MenuBarRenderer.makePreviewView(percent: store.menuBarPercent)
         let sources = store.menuSources(lang: lang)
         let provOpts = sources.map(\.id)
         let provTitles = sources.map(\.title)
-        let provPopup = popup(provTitles,
-                              selected: provOpts.firstIndex(of: Prefs.shared.menuProvider) ?? 0,
-                              action: #selector(menuProviderChanged))
-        var menubarRows: [NSView] = [labeledRow(Loc.tr("set.menubar", lang), provPopup)]
+        let provPopup = popup(
+            provTitles,
+            selected: provOpts.firstIndex(of: Prefs.shared.menuProvider) ?? 0,
+            action: #selector(menuProviderChanged)
+        )
+        var menubarRows: [NSView] = [
+            labeledRow(Loc.tr("set.menubar.preview", lang), previewView),
+            labeledRow(Loc.tr("set.menubar.source", lang), provPopup),
+        ]
         if let windowUsage = menuWindowUsage() {
             let shown = store.enabledBuckets(for: windowUsage)
             let keys = [""] + shown.map(\.key)
             let titles = [Loc.tr("bucket.max", lang)] + shown.map { Loc.tr($0.label, lang) }
-            let bucketPopup = popup(titles,
-                                    selected: keys.firstIndex(of: Prefs.shared.menuBucketKey) ?? 0,
-                                    action: #selector(menuBucketChanged))
+            let bucketPopup = popup(
+                titles,
+                selected: keys.firstIndex(of: Prefs.shared.menuBucketKey) ?? 0,
+                action: #selector(menuBucketChanged)
+            )
             menubarRows.append(labeledRow(Loc.tr("menu.window", lang), bucketPopup))
         }
-        addSection(Loc.tr("set.menubar", lang), rows: menubarRows)
+        addGroupedSection(Loc.tr("set.menubar.section", lang), rows: menubarRows)
 
-        // ── 顯示細項(各家逐項勾選)──
-        var displayRows: [NSView] = []
+        // ── 3. 來源與顯示項目（S-2 合併讀取來源與顯示細項）──
+        let providerBlocks = ProviderID.allCases.map { buildProviderBlock($0) }
+        addGroupedSection(Loc.tr("set.sourcesAndItems", lang), rows: providerBlocks)
+
+        // ── 4. 底部版本資訊與檢查更新（S-3 移至最底置中）──
+        let footerRow = buildVersionFooter()
+        contentStack.addArrangedSubview(footerRow)
+        footerRow.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
+
+        // 量測並調整視窗高度（固定上緣、不超過 720pt）＋還原捲動位置
+        docView.layoutSubtreeIfNeeded()
+        let contentH = ceil(contentStack.fittingSize.height + settingsOuterPad * 2)
+        if let win = window {
+            let screenCap = win.screen.map { max(settingsMinHeight, $0.visibleFrame.height - 80) } ?? settingsMaxHeight
+            let desiredH = min(max(contentH, settingsMinHeight), min(settingsMaxHeight, screenCap))
+            let currentContentH = win.contentLayoutRect.height
+            if !hasSizedInitially || abs(desiredH - currentContentH) > 1 {
+                let frame = win.frame
+                let targetFrameSize = win.frameRect(forContentRect: NSRect(x: 0, y: 0, width: settingsWindowWidth, height: desiredH)).size
+                let newY = frame.maxY - targetFrameSize.height
+                win.setFrame(NSRect(x: frame.origin.x, y: newY, width: targetFrameSize.width, height: targetFrameSize.height),
+                             display: true, animate: false)
+                hasSizedInitially = true
+            }
+        }
+
+        docView.layoutSubtreeIfNeeded()
+        let maxScrollY = max(0, docView.frame.height - scrollView.contentView.bounds.height)
+        let restoredY = min(max(savedOrigin.y, 0), maxScrollY)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: restoredY))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+
+    // MARK: - Provider unified block builder
+
+    private func buildProviderBlock(_ provider: ProviderID) -> NSView {
+        let isEnabled = Prefs.shared.isProviderEnabled(provider)
+        let providerUsages = store.usages(for: provider)
+        let planText = providerUsages.compactMap(\.plan).first
+
+        let nameLabel = makeLabel(provider.displayName, size: 13, weight: .semibold)
+        let titleStack = NSStackView(views: [nameLabel])
+        titleStack.orientation = .horizontal
+        titleStack.spacing = 6
+        titleStack.alignment = .centerY
+        if let planText, !planText.isEmpty {
+            titleStack.addArrangedSubview(makeBadge(planText))
+        }
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+
+        let toggle = makeSwitch(isOn: isEnabled, action: #selector(providerToggled))
+        toggle.identifier = NSUserInterfaceItemIdentifier(provider.rawValue)
+
+        let head = NSStackView(views: [titleStack, spacer, toggle])
+        head.orientation = .horizontal
+        head.spacing = 8
+        head.alignment = .centerY
+        head.heightAnchor.constraint(greaterThanOrEqualToConstant: 24).isActive = true
+
+        let col = NSStackView(views: [head])
+        col.orientation = .vertical
+        col.alignment = .leading
+        col.spacing = 6
+        head.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true
+
+        guard isEnabled else {
+            // 關閉時整塊收起，不顯示帳號與細項
+            return col
+        }
+
+        // 多帳號勾選與 provider 專屬設定
+        var showedAccountGroup = false
+        if provider == .codex {
+            let accounts = CodexProvider.discover().accounts
+            if accounts.count > 1 {
+                let accountBoxes: [NSView] = accounts.map { account in
+                    let cb = NSButton(
+                        checkboxWithTitle: codexAccountTitle(account),
+                        target: self,
+                        action: #selector(codexAccountToggled)
+                    )
+                    cb.font = .systemFont(ofSize: 12)
+                    cb.state = Prefs.shared.isCodexAccountEnabled(account.accountId) ? .on : .off
+                    cb.identifier = NSUserInterfaceItemIdentifier("codexAccount|\(account.accountId)")
+                    cb.toolTip = account.email
+                    return cb
+                }
+                addSubGroup(title: Loc.tr("set.accounts", lang), flowItems: accountBoxes, to: col)
+                showedAccountGroup = true
+            }
+        } else if provider == .gemini {
+            let accounts: [GeminiAccount]
+            if !store.geminiDiscovery.accounts.isEmpty {
+                accounts = store.geminiDiscovery.accounts
+            } else if store.lastRefresh == nil {
+                // 主執行緒 fallback 僅做純磁碟掃描，避免在開啟偏好設定時同步碰 Keychain 卡住 UI。
+                accounts = GeminiProvider.discover(
+                    aiswHomeOverride: ProcessInfo.processInfo.environment["AISW_HOME"],
+                    includeLiveKeychain: false,
+                    includeSystemKeyring: false
+                ).accounts
+            } else {
+                accounts = []
+            }
+            if accounts.count > 1 {
+                let accountBoxes: [NSView] = accounts.map { account in
+                    let cb = NSButton(
+                        checkboxWithTitle: geminiAccountTitle(account),
+                        target: self,
+                        action: #selector(geminiAccountToggled)
+                    )
+                    cb.font = .systemFont(ofSize: 12)
+                    cb.state = Prefs.shared.isGeminiAccountEnabled(account.accountKey) ? .on : .off
+                    cb.identifier = NSUserInterfaceItemIdentifier("geminiAccount|\(account.accountKey)")
+                    cb.toolTip = geminiAccountTooltip(account)
+                    return cb
+                }
+                addSubGroup(title: Loc.tr("set.accounts", lang), flowItems: accountBoxes, to: col)
+                showedAccountGroup = true
+            }
+
+            let sortPopup = popup(
+                GeminiSortOrder.allCases.map { Loc.tr($0.locKey, lang) },
+                selected: GeminiSortOrder.allCases.firstIndex(of: Prefs.shared.geminiSortOrder) ?? 0,
+                action: #selector(geminiSortOrderChanged),
+                controlSize: .small
+            )
+            let sortRow = labeledRow(Loc.tr("gemini.sort.label", lang), sortPopup, fontSize: 12, labelColor: .labelColor)
+            col.addArrangedSubview(sortRow)
+            sortRow.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true
+
+            let keyringRow = buildGeminiKeyringRow()
+            col.addArrangedSubview(keyringRow)
+            keyringRow.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true
+        }
+
+        // 各 slot 細項（橫向自動換行）
         let multiCodex = store.visibleCodexCount > 1
         let multiGemini = store.visibleGeminiCount > 1
         var didShowCodexReset = false
-        for usage in store.orderedUsages() {
-            let p = usage.provider
-            displayRows.append(makeLabel(usage.rowTitle(multiCodex: multiCodex, multiGemini: multiGemini, lang: lang), size: 12, weight: .semibold))
-            if !Prefs.shared.isProviderEnabled(p)
-                || (p == .codex && !usage.accountKey.isEmpty && !Prefs.shared.isCodexAccountEnabled(usage.accountKey))
-                || (p == .gemini && !usage.accountKey.isEmpty && !Prefs.shared.isGeminiAccountEnabled(usage.accountKey)) {
-                displayRows.append(makeLabel(Loc.tr("row.disabled", lang), size: 11, color: .secondaryLabelColor))
-                continue
+
+        let activeSlots = providerUsages.filter { usage in
+            if provider == .codex, !usage.accountKey.isEmpty,
+               !Prefs.shared.isCodexAccountEnabled(usage.accountKey) {
+                return false
             }
+            if provider == .gemini, !usage.accountKey.isEmpty,
+               !Prefs.shared.isGeminiAccountEnabled(usage.accountKey) {
+                return false
+            }
+            return true
+        }
+
+        for usage in activeSlots {
+            let showSlotHeader = (provider == .codex && multiCodex) || (provider == .gemini && multiGemini)
+            if showSlotHeader {
+                let sub = makeLabel(
+                    usage.rowTitle(multiCodex: multiCodex, multiGemini: multiGemini, lang: lang),
+                    size: 11.5, weight: .medium, color: .secondaryLabelColor
+                )
+                col.addArrangedSubview(sub)
+            } else if showedAccountGroup {
+                let sub = makeLabel(Loc.tr("set.display", lang), size: 11, weight: .medium, color: .secondaryLabelColor)
+                col.addArrangedSubview(sub)
+            }
+
             let all = usage.buckets
-            if all.isEmpty {
-                displayRows.append(makeLabel(Loc.tr("row.loading", lang), size: 11, color: .secondaryLabelColor))
-            } else {
-                for b in all {
-                    let cb = NSButton(checkboxWithTitle: Loc.tr(b.label, lang), target: self, action: #selector(bucketToggled))
-                    cb.state = Prefs.shared.isOn(usage.slotID, b.key, buckets: all) ? .on : .off
-                    cb.identifier = NSUserInterfaceItemIdentifier("\(usage.slotID)|\(b.key)")
-                    displayRows.append(cb)
-                }
+            var items: [NSView] = []
+            for b in all {
+                let cb = NSButton(
+                    checkboxWithTitle: Loc.tr(b.label, lang),
+                    target: self,
+                    action: #selector(bucketToggled)
+                )
+                cb.font = .systemFont(ofSize: 12)
+                cb.state = Prefs.shared.isOn(usage.slotID, b.key, buckets: all) ? .on : .off
+                cb.identifier = NSUserInterfaceItemIdentifier("\(usage.slotID)|\(b.key)")
+                items.append(cb)
             }
-            if p == .codex, !didShowCodexReset, Prefs.shared.isProviderEnabled(.codex) {
-                let resetCb = NSButton(checkboxWithTitle: Loc.tr("codex.reset.show", lang),
-                                       target: self, action: #selector(codexResetShowToggled))
+            if provider == .codex, !didShowCodexReset {
+                let resetCb = NSButton(
+                    checkboxWithTitle: Loc.tr("codex.reset.show", lang),
+                    target: self,
+                    action: #selector(codexResetShowToggled)
+                )
+                resetCb.font = .systemFont(ofSize: 12)
                 resetCb.state = Prefs.shared.showCodexResetCredits ? .on : .off
-                displayRows.append(resetCb)
+                items.append(resetCb)
                 didShowCodexReset = true
             }
+
+            if all.isEmpty {
+                let loading = makeLabel(Loc.tr("row.loading", lang), size: 11, color: .tertiaryLabelColor)
+                col.addArrangedSubview(loading)
+            }
+            if !items.isEmpty {
+                let flow = FlowWrapView(items: items, maxWidth: settingsCardInnerWidth, hSpacing: 14, vSpacing: 6)
+                col.addArrangedSubview(flow)
+                flow.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true
+            }
         }
-        addSection(Loc.tr("set.display", lang), rows: displayRows)
+
+        return col
     }
 
-    // MARK: - Section / row helpers
+    private func addSubGroup(title: String, flowItems: [NSView], to parent: NSStackView) {
+        let lbl = makeLabel(title, size: 11, weight: .medium, color: .secondaryLabelColor)
+        let flow = FlowWrapView(items: flowItems, maxWidth: settingsCardInnerWidth, hSpacing: 14, vSpacing: 6)
+        let box = NSStackView(views: [lbl, flow])
+        box.orientation = .vertical
+        box.alignment = .leading
+        box.spacing = 4
+        flow.widthAnchor.constraint(equalTo: box.widthAnchor).isActive = true
+        parent.addArrangedSubview(box)
+        box.widthAnchor.constraint(equalTo: parent.widthAnchor).isActive = true
+    }
 
-    private func addSection(_ title: String, rows: [NSView]) {
-        let header = makeLabel(title, size: 13, weight: .semibold)
-        let section = NSStackView(views: [header] + rows)
+    private func buildGeminiKeyringRow() -> NSView {
+        let keyringCb = NSButton(
+            checkboxWithTitle: Loc.tr("gemini.keyring.read", lang),
+            target: self,
+            action: #selector(geminiKeyringToggled)
+        )
+        keyringCb.font = .systemFont(ofSize: 12)
+        keyringCb.state = Prefs.shared.readAiswKeyringProfiles ? .on : .off
+        keyringCb.toolTip = Loc.tr("gemini.keyring.tooltip", lang)
+        keyringCb.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let infoBtn = NSButton()
+        let img = NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)
+        let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)
+        infoBtn.image = img?.withSymbolConfiguration(cfg) ?? img
+        infoBtn.isBordered = false
+        infoBtn.imagePosition = .imageOnly
+        infoBtn.contentTintColor = .secondaryLabelColor
+        infoBtn.target = self
+        infoBtn.action = #selector(geminiKeyringInfoTapped)
+        infoBtn.toolTip = Loc.tr("gemini.keyring.tooltip", lang)
+        infoBtn.setContentHuggingPriority(.required, for: .horizontal)
+        infoBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let h = NSStackView(views: [keyringCb, infoBtn])
+        h.orientation = .horizontal
+        h.spacing = 6
+        h.alignment = .centerY
+        return h
+    }
+
+    private func buildVersionFooter() -> NSView {
+        let verLabel = makeLabel("UsageMeter \(appVersion())", size: 11, color: .secondaryLabelColor)
+        let dot = makeLabel("·", size: 11, color: .tertiaryLabelColor)
+        let checkUpdate = NSButton(
+            title: Loc.tr("btn.checkUpdate", lang),
+            target: self,
+            action: #selector(checkUpdateTapped)
+        )
+        checkUpdate.bezelStyle = .rounded
+        checkUpdate.controlSize = .small
+
+        let inner = NSStackView(views: [verLabel, dot, checkUpdate])
+        inner.orientation = .horizontal
+        inner.spacing = 6
+        inner.alignment = .centerY
+        inner.translatesAutoresizingMaskIntoConstraints = false
+
+        let container = NSView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(inner)
+        NSLayoutConstraint.activate([
+            inner.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            inner.topAnchor.constraint(equalTo: container.topAnchor, constant: 2),
+            inner.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -2),
+        ])
+        return container
+    }
+
+    // MARK: - Grouped card helpers
+
+    private func addGroupedSection(_ title: String, rows: [NSView]) {
+        let header = makeLabel(title, size: 12, weight: .semibold, color: .secondaryLabelColor)
+
+        let headerWrap = NSView()
+        headerWrap.translatesAutoresizingMaskIntoConstraints = false
+        header.translatesAutoresizingMaskIntoConstraints = false
+        headerWrap.addSubview(header)
+        NSLayoutConstraint.activate([
+            header.leadingAnchor.constraint(equalTo: headerWrap.leadingAnchor, constant: 4),
+            header.trailingAnchor.constraint(lessThanOrEqualTo: headerWrap.trailingAnchor),
+            header.topAnchor.constraint(equalTo: headerWrap.topAnchor),
+            header.bottomAnchor.constraint(equalTo: headerWrap.bottomAnchor),
+        ])
+
+        let card = SettingsCardView()
+        card.translatesAutoresizingMaskIntoConstraints = false
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 0
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        for (index, row) in rows.enumerated() {
+            if index > 0 {
+                let div = SettingsHairlineView()
+                div.translatesAutoresizingMaskIntoConstraints = false
+                stack.addArrangedSubview(div)
+                NSLayoutConstraint.activate([
+                    div.widthAnchor.constraint(equalTo: stack.widthAnchor),
+                    div.heightAnchor.constraint(equalToConstant: 0.5),
+                ])
+            }
+            let rowWrap = NSView()
+            rowWrap.translatesAutoresizingMaskIntoConstraints = false
+            row.translatesAutoresizingMaskIntoConstraints = false
+            rowWrap.addSubview(row)
+            NSLayoutConstraint.activate([
+                row.topAnchor.constraint(equalTo: rowWrap.topAnchor, constant: 5),
+                row.bottomAnchor.constraint(equalTo: rowWrap.bottomAnchor, constant: -5),
+                row.leadingAnchor.constraint(equalTo: rowWrap.leadingAnchor),
+                row.trailingAnchor.constraint(equalTo: rowWrap.trailingAnchor),
+                rowWrap.heightAnchor.constraint(greaterThanOrEqualToConstant: 28),
+            ])
+            stack.addArrangedSubview(rowWrap)
+            rowWrap.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+
+        card.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 2),
+            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -2),
+            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: settingsCardPad),
+            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -settingsCardPad),
+        ])
+
+        let section = NSStackView(views: [headerWrap, card])
         section.orientation = .vertical
         section.alignment = .leading
-        section.spacing = 8
+        section.spacing = 5
         section.translatesAutoresizingMaskIntoConstraints = false
         contentStack.addArrangedSubview(section)
         section.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
-        for r in rows where r is NSStackView {
-            r.widthAnchor.constraint(equalTo: section.widthAnchor).isActive = true
-        }
+        headerWrap.widthAnchor.constraint(equalTo: section.widthAnchor).isActive = true
+        card.widthAnchor.constraint(equalTo: section.widthAnchor).isActive = true
     }
 
-    private func indented(_ view: NSView, pad: CGFloat = 18) -> NSView {
-        let spacer = NSView()
-        spacer.translatesAutoresizingMaskIntoConstraints = false
-        spacer.widthAnchor.constraint(equalToConstant: pad).isActive = true
-        spacer.setContentHuggingPriority(.required, for: .horizontal)
-        let h = NSStackView(views: [spacer, view])
-        h.orientation = .horizontal
-        h.spacing = 0
-        h.alignment = .centerY
-        if view is NSStackView {
-            h.distribution = .fill
-        }
-        return h
+    private func makeSwitch(isOn: Bool, action: Selector) -> NSSwitch {
+        let sw = NSSwitch()
+        sw.controlSize = .small
+        sw.state = isOn ? .on : .off
+        sw.target = self
+        sw.action = action
+        sw.setContentHuggingPriority(.required, for: .horizontal)
+        sw.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return sw
+    }
+
+    private func makeBadge(_ text: String) -> NSView {
+        let box = SettingsBadgeView()
+        let tf = makeLabel(text, size: 10, weight: .medium, color: .secondaryLabelColor)
+        tf.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(tf)
+        NSLayoutConstraint.activate([
+            tf.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 5),
+            tf.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -5),
+            tf.topAnchor.constraint(equalTo: box.topAnchor, constant: 1.5),
+            tf.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -1.5),
+        ])
+        box.setContentHuggingPriority(.required, for: .horizontal)
+        box.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return box
     }
 
     private func codexAccountTitle(_ account: CodexAccount) -> String {
@@ -286,21 +591,26 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         return store.usages(for: p).first
     }
 
-    private func labeledRow(_ title: String, _ control: NSView) -> NSView {
-        let l = makeLabel(title, size: 13)
+    private func labeledRow(_ title: String, _ control: NSView,
+                            fontSize: CGFloat = 13, labelColor: NSColor = .labelColor) -> NSView {
+        let l = makeLabel(title, size: fontSize, color: labelColor)
         let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
         let h = NSStackView(views: [l, spacer, control])
         h.orientation = .horizontal
         h.spacing = 8
         h.alignment = .centerY
-        control.widthAnchor.constraint(lessThanOrEqualToConstant: 200).isActive = true
+        control.widthAnchor.constraint(lessThanOrEqualToConstant: 210).isActive = true
         control.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         return h
     }
 
-    private func popup(_ titles: [String], selected: Int, action: Selector) -> NSPopUpButton {
+    private func popup(_ titles: [String], selected: Int, action: Selector,
+                       controlSize: NSControl.ControlSize = .regular) -> NSPopUpButton {
         let b = NSPopUpButton(frame: .zero, pullsDown: false)
+        b.controlSize = controlSize
+        if controlSize == .small { b.font = .systemFont(ofSize: 12) }
         b.addItems(withTitles: titles)
         if selected >= 0 && selected < titles.count { b.selectItem(at: selected) }
         b.target = self
@@ -329,16 +639,46 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         AppUpdater.shared.checkForUpdates()
     }
 
+    @objc private func geminiKeyringInfoTapped(_ sender: NSButton) {
+        infoPopover?.performClose(nil)
+        let pop = NSPopover()
+        pop.behavior = .transient
+        let vc = NSViewController()
+        let wrap = NSView()
+        let tf = NSTextField(wrappingLabelWithString: Loc.tr("gemini.keyring.tooltip", lang))
+        tf.font = .systemFont(ofSize: 11.5)
+        tf.textColor = .labelColor
+        tf.preferredMaxLayoutWidth = 260
+        tf.translatesAutoresizingMaskIntoConstraints = false
+        wrap.addSubview(tf)
+        NSLayoutConstraint.activate([
+            tf.topAnchor.constraint(equalTo: wrap.topAnchor, constant: 10),
+            tf.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -10),
+            tf.leadingAnchor.constraint(equalTo: wrap.leadingAnchor, constant: 12),
+            tf.trailingAnchor.constraint(equalTo: wrap.trailingAnchor, constant: -12),
+        ])
+        vc.view = wrap
+        pop.contentViewController = vc
+        pop.show(relativeTo: sender.bounds, of: sender, preferredEdge: .maxY)
+        infoPopover = pop
+    }
+
     @objc private func languageChanged(_ sender: NSPopUpButton) {
         Prefs.shared.language = AppLanguage.allCases[sender.indexOfSelectedItem]
+    }
+    @objc private func appearanceChanged(_ sender: NSSegmentedControl) {
+        let idx = sender.selectedSegment
+        guard idx >= 0, idx < AppearanceMode.allCases.count else { return }
+        Prefs.shared.appearanceMode = AppearanceMode.allCases[idx]
+        applyAppearance()
     }
     @objc private func intervalChanged(_ sender: NSPopUpButton) {
         Prefs.shared.pollInterval = PollInterval.allCases[sender.indexOfSelectedItem]
     }
-    @objc private func launchToggled(_ sender: NSButton) {
+    @objc private func launchToggled(_ sender: NSSwitch) {
         LoginItem.set(sender.state == .on)
     }
-    @objc private func providerToggled(_ sender: NSButton) {
+    @objc private func providerToggled(_ sender: NSSwitch) {
         guard let raw = sender.identifier?.rawValue, let p = ProviderID(rawValue: raw) else { return }
         Prefs.shared.setProvider(p, enabled: sender.state == .on)
         if sender.state == .on {
@@ -389,5 +729,149 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
     @objc private func codexResetShowToggled(_ sender: NSButton) {
         Prefs.shared.showCodexResetCredits = (sender.state == .on)
+    }
+}
+
+// MARK: - Settings Supporting Views
+
+private final class SettingsFlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// 分組表單卡片（對齊 macOS 系統設定，支援明暗外觀切換）。
+private final class SettingsCardView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.borderWidth = 0.5
+        updateColors()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() { updateColors() }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    private func updateColors() {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let bg: NSColor = isDark
+                ? NSColor.labelColor.withAlphaComponent(0.06)
+                : NSColor.controlBackgroundColor
+            self.layer?.backgroundColor = bg.cgColor
+            self.layer?.borderColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.12 : 0.09).cgColor
+        }
+    }
+}
+
+private final class SettingsHairlineView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        updateColors()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() { updateColors() }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.layer?.backgroundColor = NSColor.separatorColor.cgColor
+        }
+    }
+}
+
+private final class SettingsBadgeView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 4
+        updateColors()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() { updateColors() }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.07).cgColor
+        }
+    }
+}
+
+/// 橫向自動換行容器（用於細項與多帳號 checkbox 排列）。
+private final class FlowWrapView: NSView {
+    private let items: [NSView]
+    private let maxWidth: CGFloat
+    private let hSpacing: CGFloat
+    private let vSpacing: CGFloat
+    private var cachedHeight: CGFloat = 0
+
+    init(items: [NSView], maxWidth: CGFloat, hSpacing: CGFloat = 14, vSpacing: CGFloat = 6) {
+        self.items = items
+        self.maxWidth = max(maxWidth, 60)
+        self.hSpacing = hSpacing
+        self.vSpacing = vSpacing
+        super.init(frame: .zero)
+        for item in items {
+            item.translatesAutoresizingMaskIntoConstraints = true
+            addSubview(item)
+        }
+        layoutItems(width: self.maxWidth)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var isFlipped: Bool { true }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: cachedHeight)
+    }
+
+    override func layout() {
+        super.layout()
+        let w = bounds.width > 1 ? bounds.width : maxWidth
+        let prev = cachedHeight
+        layoutItems(width: w)
+        if abs(cachedHeight - prev) > 0.5 {
+            invalidateIntrinsicContentSize()
+        }
+    }
+
+    private func layoutItems(width: CGFloat) {
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+
+        for item in items {
+            var size = item.fittingSize
+            size.width = min(ceil(size.width), width)
+            size.height = ceil(size.height)
+            if x > 0 && x + size.width > width {
+                x = 0
+                y += rowHeight + vSpacing
+                rowHeight = 0
+            }
+            item.frame = NSRect(x: x, y: y, width: size.width, height: size.height)
+            x += size.width + hSpacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        cachedHeight = items.isEmpty ? 0 : (y + rowHeight)
     }
 }

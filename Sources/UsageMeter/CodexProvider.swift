@@ -497,12 +497,24 @@ enum CodexProvider {
             reset = nil
         }
 
+        let resolvedWindowSeconds: TimeInterval?
+        if let s = windowSeconds, s > 0 {
+            resolvedWindowSeconds = s
+        } else if identity.key == "5h" {
+            resolvedWindowSeconds = 5 * 3600
+        } else if identity.key == "week" {
+            resolvedWindowSeconds = 7 * 86_400
+        } else {
+            resolvedWindowSeconds = nil
+        }
+
         return UsageBucket(
             key: identity.key,
             label: preferredLabel ?? identity.label,
             usedPercent: percent,
             resetsAt: reset,
-            defaultOn: true
+            defaultOn: true,
+            windowSeconds: resolvedWindowSeconds
         )
     }
 

@@ -17,7 +17,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 偏好設定新增 Gemini 帳號排序（依名稱／依最低用量優先）與 macOS Keychain 讀取開關（同時控制共用即時登入 `gemini/antigravity` 並集／救援與 `aisw` `system_keyring` 設定檔，預設關閉以確保檔案型設定檔零鑰匙圈彈窗，啟用時附 session 拒絕存取守衛）；暫時性錯誤時保留既有額度條。
 
 ### Changed
-- **面板拋光**：header 上緣改為明確 16pt（之前貼邊太擠；注意 NSStackView 橫向排列時上下 edgeInsets 會被取成 `min(top, bottom)` 兩邊通用，所以上下留白改用外層 constraint 常數）、標題/狀態列間距、provider 段落與列間距放寬、進度條 7→8pt 藥丸形、底部動作列留白增加。
+- **UI v2 色彩、微卡片與底色啟用態鎖定（見 `UI_COLOR_SURFACE_SPEC_20261203.md`）**：
+  - **底色啟用態穩定化**：`togglePopover()` 顯示時主動啟用 `.accessory` app 並呼叫 `makeKey()`，`PanelRootView` 掛載進視窗後將外層 `NSPopoverFrame`（`NSVisualEffectView`）鎖定為 `state = .active`，並明確設定非 vibrant 的 `.aqua`／`.darkAqua` 外觀，徹底修掉 macOS 26 下未啟用時掉成 `#4F4F4F` 暗灰導致黑字對比崩潰的問題（同時讓 `⌘R`／`⌘,`／`⌘Q`／`Esc` 一點開就能直接按）。
+  - **語意漸層色階與品牌小面積識別**：抽離 `Theme.swift`，進度條改用 `CAGradientLayer` 語意漸層（`<70%` 青綠→天藍、`70–89%` 琥珀→橘、`≥90%` 紅＋柔和光暈、刻度加粗至 `2pt`）；Header 新增 25pt App 漸層圖塊，各家卡片標題列加入 16pt 向量品牌圖塊與品牌色方案徽章，Gemini 多模型卡片內依 bucket key 前綴顯示 5.5pt Gemini／Claude 模型圓點並精簡列標籤。
+  - **低調微卡片分組**：每個帳號獨立微卡片（淺色 `white 32%` 柔白塊於 `#D6D7D9` 底、深色 `white 4.5%` 微亮塊於 `#232428` 底），使用中帳號以淡綠細邊＋頂部極淡綠漸層與綠點徽章區隔，切換按鈕改輕量描邊膠囊；所有文字與進度條 Token 皆以 WCAG AA 對比自動自測守門。
+  - **外觀偏好設定**：偏好設定「一般」新增「外觀」三段切換（跟隨系統／淺色／深色），即時同步至面板與設定視窗並支援三語系。
+- **UI Refresh（面板／選單列／偏好設定全面改版，見 `UI_REFRESH_SPEC_20261203.md`）**：
+  - **平靜優先配色與資訊層級**：正常用量（<70%）進度條改為支援明暗外觀動態解析的石墨中性色，70–89% 橙色、≥90% 紅色；百分比以 12pt medium 等寬字為主體，標籤退為次要灰、倒數為三級灰（<1 小時轉橙）。
+  - **時間節奏刻度與詳細 tooltip**：各家 provider 填入 `UsageBucket.windowSeconds`，進度條疊加窗口已過時間刻度（超出節奏自動提高對比）；滑過整列顯示已過／已用比例與絕對重置時刻。
+  - **去重與降噪**：移除 header 重複時間改為僅在有錯時顯示橙色錯誤徽章；同家顯示中項目重置時間差 <60 秒時合併至標題列右側並保留列對齊；面板底部動作列精簡為單列並支援 `⌘R`／`⌘,`／`⌘Q`／`Esc`；無資料改骨架列、錯誤列加警示圖示、`BarView` 補齊 VoiceOver `levelIndicator` 語意。
+  - **注意橫幅**：任一顯示中項目 ≥90% 時在 header 下方呈現紅色提示列（最多前 2 筆，點擊捲動至該來源）。
+  - **選單列動態儀表**：抽離 `MenuBarRenderer`，依用量切換 5 段 `gauge.with.dots.needle.*` 指針與等寬數字標題，無資料時僅顯示半透明圖示。
+  - **偏好設定分組表單**：440pt 寬、對齊 macOS 系統設定卡片樣式，修正選單列區塊重複標題並新增即時選單列預覽；合併「讀取來源」與「顯示項目」為單一卡片（`NSSwitch` 關閉即整塊收起、細項橫向自動換行、Gemini 鑰匙圈說明改 `ⓘ` popover）；版本與檢查更新移至底部置中；重建時保留捲動位置。
+  - **面板拋光**：header 上緣改為明確 16pt（之前貼邊太擠；注意 NSStackView 橫向排列時上下 edgeInsets 會被取成 `min(top, bottom)` 兩邊通用，所以上下留白改用外層 constraint 常數）、標題/狀態列間距、provider 段落與列間距放寬、進度條 7→8pt 藥丸形、底部動作列留白增加。
 
 ### Fixed
 - **Gemini 喚醒／續期重複跳出 macOS 鑰匙圈密碼詢問**：`discoverForApp` 與 400/401 救援原本在關閉 Keychain 讀取時仍會讀取 `gemini/antigravity`，導致系統喚醒或 `agy`／`aisw` 更新 Keychain ACL 後反覆彈窗。現在預設關閉 Keychain 讀取時，只要存在檔案型 `aisw`／`jetski` 帳號就完全不呼叫 macOS Keychain；同時為 `NSWorkspace.didWakeNotification` 加入 3 秒可取消去抖（且跳過測試模式註冊），避免喚醒瞬間搶跑重整。

@@ -63,7 +63,7 @@ enum PanelLayoutSelfTests {
         let resetSample = formatReset(Date().addingTimeInterval(6 * 86400 + 7 * 3600), lang: .zhHant)
         try expect(resetSample.count >= 4, "formatReset 應產出可顯示字串,得 \(resetSample)")
 
-        // 0.2.8 回歸:Gemini 標籤(`Claude/GPT · 5 小時`約 106pt)曾被 74pt 欄寬截成 `...`
+        // 回歸：確保所有語系的 Gemini / Claude 標籤都能完整塞進 barLabelWidth 不被截成 `...`
         try assertBarLabelsFit(fixture)
 
         // 回報案回歸:API 正常回 4 桶，但 enabledBuckets 存著 fallback 時代的舊子集，
@@ -73,6 +73,15 @@ enum PanelLayoutSelfTests {
         try testMultiGeminiLayoutWithBadgesAndSwitch()
         try testGeminiSortOrderActiveThenLowestUsage()
         try testGeminiTransientErrorPreservesBuckets()
+        try testPaceTickMathAndAccessibility()
+        try testSharedResetConsolidation()
+        try testAttentionBannerLayoutAndLines()
+        try testTriLingualNewLocalizationKeys()
+        try testMenuBarGaugeSymbols()
+        try testSettingsScrollPreservation(fixture: fixture)
+        try testThemeWCAGContrastGate()
+        try testBrandAndModelIdentityMapping()
+        try testActivePopoverSurfaceEnforcement()
 
         return [
             "✓ Panel layout full \(Int(full.contentSize.width))×\(Int(full.contentSize.height))",
@@ -80,12 +89,21 @@ enum PanelLayoutSelfTests {
             "✓ Panel shrinks when buckets hidden",
             "✓ Header + refresh button inside bounds",
             "✓ Content width not clipped past panel",
-            "✓ Bar labels fit label column",
+            "✓ Bar labels (+ Gemini model dot) fit label column",
             "✓ Stale bucket subset still shows new buckets",
             "✓ Two Codex account rows layout",
             "✓ Multi-account Gemini badges + switch button fit panelWidth",
             "✓ Gemini sort order (active + lowest usage + nil last)",
             "✓ Gemini transient error preserves existing buckets",
+            "✓ Pace tick math & BarView accessibility",
+            "✓ Shared reset countdown consolidation",
+            "✓ Attention banner placement & <=2 lines across zh-Hant/ja/en",
+            "✓ Tri-lingual UI Refresh & Appearance localization keys",
+            "✓ Menu bar dynamic gauge symbol mapping",
+            "✓ Settings grouped form preserves scroll position on rebuild",
+            "✓ Theme WCAG AA contrast gate (Light #D6D7D9/#E3E4E5 & Dark #232428/#2D2E32)",
+            "✓ Brand & Gemini bucket model identity mapping",
+            "✓ PanelRootView enforces NSVisualEffectView.state = .active",
         ]
     }
 
@@ -103,9 +121,11 @@ enum PanelLayoutSelfTests {
         for lang in [AppLanguage.zhHant, AppLanguage.ja, AppLanguage.en] {
             for key in keys {
                 let s = Loc.tr(key, lang)
-                let w = (s as NSString).size(withAttributes: [.font: font]).width
-                try expect(w <= barLabelWidth,
-                           "標籤欄太窄:[\(lang.rawValue)]「\(s)」需 \(Int(ceil(w)))pt,欄寬僅 \(Int(barLabelWidth))")
+                let textW = (s as NSString).size(withAttributes: [.font: font]).width
+                let dotOverhead: CGFloat = key.hasPrefix("gemini.bucket.") ? (modelDotDiameter + modelDotSpacing) : 0
+                let totalW = textW + dotOverhead
+                try expect(totalW <= barLabelWidth,
+                           "標籤欄太窄:[\(lang.rawValue)]「\(s)」需 \(Int(ceil(totalW)))pt (含圓點 \(Int(ceil(dotOverhead)))pt),欄寬僅 \(Int(barLabelWidth))")
             }
         }
     }
@@ -423,6 +443,371 @@ enum PanelLayoutSelfTests {
                    "非 ProviderError 應設定 error 訊息")
     }
 
+    /// 1) 節奏刻度數學與 BarView accessibility。
+    @MainActor
+    private static func testPaceTickMathAndAccessibility() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+        // 5h 窗、剩 3h → elapsed = 0.4
+        let b5h = UsageBucket(
+            key: "5h", label: "win.5h", usedPercent: 32,
+            resetsAt: now.addingTimeInterval(3 * 3600),
+            defaultOn: true, windowSeconds: 5 * 3600
+        )
+        guard let elapsed = b5h.elapsedFraction(now: now) else {
+            throw Failure(message: "5h 窗應計算出 elapsedFraction")
+        }
+        try expect(abs(elapsed - 0.4) < 0.0001, "5h 剩 3h 應為 0.4，得 \(elapsed)")
+
+        // resetsAt 已過 → 1.0
+        let bExpired = UsageBucket(
+            key: "5h", label: "win.5h", usedPercent: 50,
+            resetsAt: now.addingTimeInterval(-120),
+            defaultOn: true, windowSeconds: 5 * 3600
+        )
+        try expect(bExpired.elapsedFraction(now: now) == 1.0,
+                   "已過期應 clamp 為 1.0，得 \(String(describing: bExpired.elapsedFraction(now: now)))")
+
+        // windowSeconds == nil → nil（不畫）
+        let bUnknown = UsageBucket(
+            key: "custom", label: "Custom", usedPercent: 25,
+            resetsAt: now.addingTimeInterval(3600),
+            defaultOn: true, windowSeconds: nil
+        )
+        try expect(bUnknown.elapsedFraction(now: now) == nil, "未知窗口長度不應猜測 elapsedFraction")
+
+        // BarView accessibility
+        let bar = BarView(frame: NSRect(x: 0, y: 0, width: 80, height: 10))
+        bar.percent = 32
+        bar.elapsedFraction = elapsed
+        bar.setAccessibilityLabel("Claude 5 小時")
+        bar.layoutSubtreeIfNeeded()
+        try expect(bar.isAccessibilityElement(), "BarView 應為 accessibility element")
+        try expect(bar.accessibilityRole() == .levelIndicator, "BarView role 應為 levelIndicator")
+        try expect((bar.accessibilityValue() as? String) == "32%",
+                   "BarView accessibilityValue 應為 32%，得 \(String(describing: bar.accessibilityValue()))")
+
+        // 深淺外觀動態解析回歸測試：確保 <70% 石墨中性色在深色模式下為亮灰而非黑塊
+        let neutral = PanelViewController.barColor(30)
+        var darkLum: CGFloat = 0
+        var lightLum: CGFloat = 1
+        NSAppearance(named: .darkAqua)?.performAsCurrentDrawingAppearance {
+            if let rgb = neutral.usingColorSpace(.sRGB) {
+                darkLum = rgb.redComponent * 0.299 + rgb.greenComponent * 0.587 + rgb.blueComponent * 0.114
+            }
+        }
+        NSAppearance(named: .aqua)?.performAsCurrentDrawingAppearance {
+            if let rgb = neutral.usingColorSpace(.sRGB) {
+                lightLum = rgb.redComponent * 0.299 + rgb.greenComponent * 0.587 + rgb.blueComponent * 0.114
+            }
+        }
+        try expect(darkLum > 0.5, "深色模式下中性 barColor 應為亮灰，得亮度 \(darkLum)")
+        try expect(lightLum < 0.5, "淺色模式下中性 barColor 應為深灰，得亮度 \(lightLum)")
+    }
+
+    /// 2) 倒數合併：同家 4 桶同重置（差 <60s）→ 合併到標題列；有一個不同 → 逐列顯示；單桶不合併。
+    @MainActor
+    private static func testSharedResetConsolidation() throws {
+        let base = Date().addingTimeInterval(2 * 86_400 + 22 * 3600)
+        let same4 = [
+            UsageBucket(key: "week", label: "win.week", usedPercent: 54, resetsAt: base, defaultOn: true),
+            UsageBucket(key: "build", label: "grok.build", usedPercent: 33, resetsAt: base.addingTimeInterval(15), defaultOn: true),
+            UsageBucket(key: "chat", label: "grok.chat", usedPercent: 17, resetsAt: base.addingTimeInterval(30), defaultOn: true),
+            UsageBucket(key: "imagine", label: "grok.imagine", usedPercent: 4, resetsAt: base.addingTimeInterval(45), defaultOn: true),
+        ]
+        try expect(PanelViewController.sharedResetDate(for: same4) != nil,
+                   "同家 4 個 bucket 重置差 <60s 應合併到標題列")
+
+        var diff4 = same4
+        diff4[3].resetsAt = base.addingTimeInterval(3600)
+        try expect(PanelViewController.sharedResetDate(for: diff4) == nil,
+                   "有一個 bucket 重置時間不同時不應合併")
+
+        let single = [same4[0]]
+        try expect(PanelViewController.sharedResetDate(for: single) == nil,
+                   "單一 bucket 不應合併到標題列")
+
+        // 驗證 formatReset(glyph: false) 不含 ↻，且時間小於 10 分鐘時零補齊
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let threeOhThree = formatReset(now.addingTimeInterval(3 * 3600 + 3 * 60 + 10),
+                                       lang: .zhHant, glyph: false, now: now)
+        try expect(threeOhThree == "3h03m", "無符號倒數格式錯誤：得 \(threeOhThree)")
+        let withGlyph = formatReset(now.addingTimeInterval(3 * 3600 + 3 * 60 + 10),
+                                    lang: .zhHant, glyph: true, now: now)
+        try expect(withGlyph == "↻3h03m", "含符號倒數格式錯誤：得 \(withGlyph)")
+    }
+
+    /// 3) 注意橫幅：≥90% 時存在於 header 下方、provider 上方且不超出右緣；全 <90% 時隱藏；ja/en 不超過 2 行。
+    @MainActor
+    private static func testAttentionBannerLayoutAndLines() throws {
+        let store = UsageStore(skipInitialRefresh: true)
+        let fixture = makeFixture()
+        store.replaceResultsForTest(fixture)
+        Prefs.shared.applyTestDisplay(
+            enabledProviders: ProviderID.allCases,
+            buckets: fixture.mapValues { $0.buckets.map(\.key) }
+        )
+
+        let panel = PanelViewController(store: store, openSettings: {})
+        for lang in [AppLanguage.zhHant, AppLanguage.ja, AppLanguage.en] {
+            Prefs.shared.language = lang
+            let probe = panel.probeLayoutForTest()
+            try assertBasicLayout(probe, label: "attention-\(lang.rawValue)")
+            guard let bannerFrame = probe.attentionBannerFrame else {
+                throw Failure(message: "[\(lang.rawValue)] Codex 5h=100% 時應顯示注意橫幅")
+            }
+            // AppKit y↑：header 在最上，橫幅在 header 下方，scrollView（provider 列）在橫幅下方
+            try expect(bannerFrame.maxY <= probe.headerMinY + 0.5,
+                       "[\(lang.rawValue)] 注意橫幅應在 header 之下 bannerMaxY=\(bannerFrame.maxY) headerMinY=\(probe.headerMinY)")
+            try expect(probe.scrollViewFrame.maxY <= bannerFrame.minY + 0.5,
+                       "[\(lang.rawValue)] 注意橫幅應在 provider 列之上 scrollMaxY=\(probe.scrollViewFrame.maxY) bannerMinY=\(bannerFrame.minY)")
+            try expect(bannerFrame.maxX <= probe.panelWidth + 0.5,
+                       "[\(lang.rawValue)] 注意橫幅超出右緣 maxX=\(bannerFrame.maxX) width=\(probe.panelWidth)")
+            // 單行精簡橫幅（~26–30pt），不應膨脹超過 36pt
+            try expect(bannerFrame.height <= 36,
+                       "[\(lang.rawValue)] 注意橫幅應維持單行精簡高度 height=\(bannerFrame.height)")
+        }
+
+        // 多帳號 Gemini：已切走的備用帳號 100% 不觸發頂部橫幅；使用中帳號 100% 才顯示，且不超出寬度
+        let reset = Date().addingTimeInterval(3 * 3600 + 52 * 60)
+        let activeFresh = ProviderUsage(
+            provider: .gemini, accountKey: "active@example.com", accountLabel: "waku35322",
+            buckets: [UsageBucket(key: "partner.week", label: "gemini.bucket.partner.week", usedPercent: 14, resetsAt: reset, defaultOn: true, windowSeconds: 7 * 86_400)],
+            plan: "Antigravity", error: nil, updatedAt: Date(),
+            aiswProfileName: "waku35322", isActiveAccount: true, isLiveAccount: true, geminiSource: .aiswFile
+        )
+        let inactiveFull = ProviderUsage(
+            provider: .gemini, accountKey: "backup@example.com", accountLabel: "wakuwakuteaching",
+            buckets: [UsageBucket(key: "partner.week", label: "gemini.bucket.partner.week", usedPercent: 100, resetsAt: reset, defaultOn: true, windowSeconds: 7 * 86_400)],
+            plan: "Antigravity", error: nil, updatedAt: Date(),
+            aiswProfileName: "wakuwakuteaching", isActiveAccount: false, isLiveAccount: false, geminiSource: .aiswFile
+        )
+        store.replaceResultsForTest([activeFresh, inactiveFull])
+        Prefs.shared.applyTestDisplay(enabledProviders: [.gemini], buckets: [.gemini: ["partner.week"]])
+        let inactiveProbe = panel.probeLayoutForTest()
+        try assertBasicLayout(inactiveProbe, label: "multi-gemini-inactive-full")
+        try expect(inactiveProbe.attentionBannerFrame == nil,
+                   "多帳號 Gemini 僅備用帳號 100% 時不應顯示頂部注意橫幅")
+
+        var activeFull = activeFresh
+        activeFull.accountLabel = "wakuwakuteaching"
+        activeFull.buckets[0].usedPercent = 100
+        store.replaceResultsForTest([activeFull, inactiveFull])
+        Prefs.shared.language = .ja
+        let activeProbe = panel.probeLayoutForTest()
+        try assertBasicLayout(activeProbe, label: "multi-gemini-active-full-ja")
+        try expect(activeProbe.attentionBannerFrame != nil && (activeProbe.attentionBannerFrame?.height ?? 99) <= 36,
+                   "使用中 Gemini 帳號 100% 時應顯示精簡單行橫幅")
+
+        // 全部 <90% 時不顯示橫幅
+        let calm = ProviderUsage(
+            provider: .claude,
+            buckets: [UsageBucket(key: "5h", label: "win.5h", usedPercent: 32,
+                                  resetsAt: Date().addingTimeInterval(7200), defaultOn: true,
+                                  windowSeconds: 5 * 3600)],
+            plan: "Pro", error: nil, updatedAt: Date()
+        )
+        store.replaceResultsForTest([calm])
+        Prefs.shared.applyTestDisplay(enabledProviders: [.claude], buckets: [.claude: ["5h"]])
+        let calmProbe = panel.probeLayoutForTest()
+        try assertBasicLayout(calmProbe, label: "calm-no-banner")
+        try expect(calmProbe.attentionBannerFrame == nil, "全部 <90% 時不應顯示注意橫幅")
+    }
+
+    /// 4) 所有 UI Refresh 新增 Loc key 在三語系下皆有翻譯。
+    @MainActor
+    private static func testTriLingualNewLocalizationKeys() throws {
+        let newKeys = [
+            "banner.exhausted.reset", "banner.exhausted",
+            "banner.high.reset", "banner.high", "banner.more", "banner.status.exhausted",
+            "status.stale",
+            "tip.elapsed", "tip.used", "tip.resetsAt",
+            "date.today", "date.tomorrow",
+            "set.menubar.section", "set.menubar.source", "set.menubar.preview",
+            "set.sourcesAndItems", "set.accounts",
+            "pref.appearance", "pref.appearance.system", "pref.appearance.light", "pref.appearance.dark",
+        ]
+        for lang in [AppLanguage.zhHant, AppLanguage.ja, AppLanguage.en] {
+            for key in newKeys {
+                let value = Loc.tr(key, lang)
+                try expect(!value.isEmpty && value != key,
+                           "[\(lang.rawValue)] 缺少本地化 key：\(key)")
+            }
+        }
+    }
+
+    /// 5) 選單列指針對照表與 SF Symbol 存在性。
+    @MainActor
+    private static func testMenuBarGaugeSymbols() throws {
+        let cases: [(Double?, String)] = [
+            (nil, "gauge.with.dots.needle.0percent"),
+            (0,   "gauge.with.dots.needle.0percent"),
+            (16,  "gauge.with.dots.needle.0percent"),
+            (17,  "gauge.with.dots.needle.33percent"),
+            (49,  "gauge.with.dots.needle.33percent"),
+            (50,  "gauge.with.dots.needle.50percent"),
+            (66,  "gauge.with.dots.needle.50percent"),
+            (67,  "gauge.with.dots.needle.67percent"),
+            (89,  "gauge.with.dots.needle.67percent"),
+            (90,  "gauge.with.dots.needle.100percent"),
+            (100, "gauge.with.dots.needle.100percent"),
+        ]
+        for (pct, expected) in cases {
+            let actual = MenuBarRenderer.symbolName(for: pct)
+            try expect(actual == expected,
+                       "percent=\(String(describing: pct)) 應為 \(expected)，得 \(actual)")
+            try expect(MenuBarRenderer.iconImage(for: pct) != nil,
+                       "無法載入 SF Symbol：\(actual)")
+        }
+        try expect(MenuBarRenderer.attributedTitle(for: nil).string.isEmpty,
+                   "無資料時選單列標題應為空字串（僅圖示）")
+        try expect(MenuBarRenderer.attributedTitle(for: 32).string.hasSuffix("32%"),
+                   "選單列標題應含百分比文字")
+    }
+
+    /// 6) 偏好設定重建時應保留捲動位置（不跳回頂端）且符合新寬度 440。
+    @MainActor
+    private static func testSettingsScrollPreservation(fixture: [ProviderID: ProviderUsage]) throws {
+        let store = UsageStore(skipInitialRefresh: true)
+        store.replaceResultsForTest(fixture)
+        Prefs.shared.applyTestDisplay(
+            enabledProviders: ProviderID.allCases,
+            buckets: fixture.mapValues { $0.buckets.map(\.key) }
+        )
+        Prefs.shared.language = .zhHant
+        let wc = SettingsWindowController(store: store)
+        // 若內容夠長可捲動，驗證捲動位置保留；即使不需捲動（全展開 ≤720），afterY 也應穩定等於 beforeY
+        let res = wc.probeScrollAndRebuildForTest(scrollToY: 80)
+        try expect(abs(res.windowWidth - 440) < 1,
+                   "偏好設定視窗寬度應為 440，得 \(res.windowWidth)")
+        try expect(abs(res.afterY - res.beforeY) < 1,
+                   "偏好設定重建後捲動位置不應跳動 before=\(res.beforeY) after=\(res.afterY)")
+        wc.close()
+    }
+
+    /// 7) WCAG 2.x 對比自動守門：在明/暗外觀下解析 Theme Token，驗算於啟用態底色與微卡片上的對比度。
+    @MainActor
+    private static func testThemeWCAGContrastGate() throws {
+        func resolveSRGB(_ color: NSColor, appearance: NSAppearance) -> (r: Double, g: Double, b: Double, a: Double) {
+            var out: (Double, Double, Double, Double) = (0, 0, 0, 1)
+            appearance.performAsCurrentDrawingAppearance {
+                if let c = color.usingColorSpace(.sRGB) {
+                    out = (Double(c.redComponent), Double(c.greenComponent), Double(c.blueComponent), Double(c.alphaComponent))
+                }
+            }
+            return out
+        }
+        func composite(fg: (r: Double, g: Double, b: Double, a: Double),
+                       bg: (r: Double, g: Double, b: Double, a: Double)) -> (r: Double, g: Double, b: Double, a: Double) {
+            let a = fg.a
+            return (bg.r * (1 - a) + fg.r * a, bg.g * (1 - a) + fg.g * a, bg.b * (1 - a) + fg.b * a, 1.0)
+        }
+        func luminance(_ c: (r: Double, g: Double, b: Double, a: Double)) -> Double {
+            func lin(_ v: Double) -> Double { v <= 0.03928 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+            return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+        }
+        func contrast(_ a: (r: Double, g: Double, b: Double, a: Double),
+                      _ b: (r: Double, g: Double, b: Double, a: Double)) -> Double {
+            let la = luminance(a), lb = luminance(b)
+            return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+        }
+
+        Theme.increaseContrastOverrideForTest = false
+        defer { Theme.increaseContrastOverrideForTest = nil }
+
+        for (name, label) in [(NSAppearance.Name.aqua, "light"), (NSAppearance.Name.darkAqua, "dark")] {
+            guard let app = NSAppearance(named: name) else {
+                throw Failure(message: "無法建立外觀 \(name.rawValue)")
+            }
+            let base = resolveSRGB(Theme.referencePopoverBase, appearance: app)
+            let card = composite(fg: resolveSRGB(Theme.cardFill, appearance: app), bg: base)
+
+            // 文字對比門檻 ≥ 4.5:1（同時驗證面板底與微卡片）
+            for (tName, tColor) in [
+                ("textPrimary", Theme.textPrimary),
+                ("textSecondary", Theme.textSecondary),
+                ("textTertiary", Theme.textTertiary),
+            ] {
+                let fg = resolveSRGB(tColor, appearance: app)
+                let crCard = contrast(fg, card)
+                let crBase = contrast(fg, base)
+                try expect(crCard >= 4.5, "[\(label)] \(tName) on card 對比不足：\(String(format: "%.2f", crCard)) < 4.5")
+                try expect(crBase >= 4.5, "[\(label)] \(tName) on base 對比不足：\(String(format: "%.2f", crBase)) < 4.5")
+            }
+
+            for (tName, tColor) in [
+                ("warningText", Theme.warningText),
+                ("criticalText", Theme.criticalText),
+            ] {
+                let fg = resolveSRGB(tColor, appearance: app)
+                let crCard = contrast(fg, card)
+                try expect(crCard >= 4.5, "[\(label)] \(tName) on card 對比不足：\(String(format: "%.2f", crCard)) < 4.5")
+            }
+
+            // 進度條漸層深端對比門檻 ≥ 3.0:1
+            for (bName, pct) in [("normal", 30.0), ("warning", 78.0), ("critical", 96.0)] {
+                let grad = Theme.barGradient(for: pct)
+                let crStart = contrast(resolveSRGB(grad.start, appearance: app), card)
+                let crEnd = contrast(resolveSRGB(grad.end, appearance: app), card)
+                let best = max(crStart, crEnd)
+                try expect(best >= 3.0, "[\(label)] \(bName) bar on card 對比不足：\(String(format: "%.2f", best)) < 3.0")
+            }
+        }
+
+        // Increase Contrast 模式：textTertiary 升級至 textSecondary、bar 轉單色高對比端
+        Theme.increaseContrastOverrideForTest = true
+        if let lightApp = NSAppearance(named: .aqua) {
+            let t3 = resolveSRGB(Theme.textTertiary, appearance: lightApp)
+            let t2 = resolveSRGB(Theme.textSecondary, appearance: lightApp)
+            try expect(abs(t3.r - t2.r) < 0.001 && abs(t3.g - t2.g) < 0.001,
+                       "Increase Contrast 時 textTertiary 應升級為 textSecondary")
+            let g = Theme.barGradient(for: 30)
+            let gs = resolveSRGB(g.start, appearance: lightApp)
+            let ge = resolveSRGB(g.end, appearance: lightApp)
+            try expect(abs(gs.r - ge.r) < 0.001 && abs(gs.b - ge.b) < 0.001,
+                       "Increase Contrast 時進度條應改單色高對比端")
+        }
+    }
+
+    /// 8) Provider 品牌識別與 Gemini 多模型 bucket key 前綴對照。
+    @MainActor
+    private static func testBrandAndModelIdentityMapping() throws {
+        try expect(Theme.brand(for: .codex) == .codex, "Codex brand 應為 .codex")
+        try expect(Theme.brand(for: .gemini) == .gemini, "Gemini brand 應為 .gemini")
+        try expect(Theme.brand(for: .claude) == .claude, "Claude brand 應為 .claude")
+        try expect(Theme.brand(for: .grok) == .grok && Theme.brand(for: .grokBot) == .grok, "Grok/GrokBot brand 應為 .grok")
+
+        let gWeek = UsageBucket(key: "gemini.week", label: "gemini.bucket.gemini.week", usedPercent: 20, resetsAt: nil)
+        let p5h = UsageBucket(key: "partner.5h", label: "gemini.bucket.partner.5h", usedPercent: 10, resetsAt: nil)
+        let aWeek = UsageBucket(key: "argon.week", label: "gemini.bucket.argon.week", usedPercent: 5, resetsAt: nil)
+        let codex5h = UsageBucket(key: "5h", label: "win.5h", usedPercent: 30, resetsAt: nil)
+
+        try expect(Theme.modelIdentity(for: gWeek, provider: .gemini) == .gemini, "gemini.week 應對應 .gemini")
+        try expect(Theme.modelIdentity(for: p5h, provider: .gemini) == .claude, "partner.5h 應對應 .claude")
+        try expect(Theme.modelIdentity(for: aWeek, provider: .gemini) == .gemini, "argon.week 應對應 .gemini")
+        try expect(Theme.modelIdentity(for: codex5h, provider: .codex) == nil, "Codex 單模型不應顯示圓點")
+        try expect(Theme.modelIdentity(for: codex5h, provider: .claude) == nil, "Claude 單模型不應顯示圓點")
+    }
+
+    /// 9) D2 啟用態鎖定：PanelRootView 掛入視窗後應將外層 NSVisualEffectView.state 設為 .active。
+    @MainActor
+    private static func testActivePopoverSurfaceEnforcement() throws {
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 200),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let vev = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 320, height: 200))
+        vev.state = .followsWindowActiveState
+        let root = PanelRootView(frame: vev.bounds)
+        vev.addSubview(root)
+        win.contentView = vev
+        try expect(vev.state == .active,
+                   "PanelRootView 掛載進視窗後應強制外層 NSVisualEffectView.state = .active，實際 rawValue=\(vev.state.rawValue)")
+        win.orderOut(nil)
+    }
+
     @MainActor
     private static func assertBasicLayout(_ p: PanelLayoutProbe, label: String) throws {
         try expect(abs(p.contentSize.width - panelWidth) < 0.5,
@@ -464,26 +849,28 @@ enum PanelLayoutSelfTests {
     }
 
     private static func makeFixture() -> [ProviderID: ProviderUsage] {
-        let reset = Date().addingTimeInterval(3 * 86400 + 6 * 3600)
-        func buckets(_ items: [(String, String, Double)]) -> [UsageBucket] {
+        let reset5h = Date().addingTimeInterval(3 * 3600 + 3 * 60)
+        let resetWeek = Date().addingTimeInterval(3 * 86400 + 6 * 3600)
+        func buckets(_ items: [(String, String, Double, Date, TimeInterval?)]) -> [UsageBucket] {
             items.map {
-                UsageBucket(key: $0.0, label: $0.1, usedPercent: $0.2, resetsAt: reset, defaultOn: true)
+                UsageBucket(key: $0.0, label: $0.1, usedPercent: $0.2,
+                            resetsAt: $0.3, defaultOn: true, windowSeconds: $0.4)
             }
         }
         return [
             .claude: ProviderUsage(
                 provider: .claude,
                 buckets: buckets([
-                    ("5h", "win.5h", 0),
-                    ("week", "win.week", 2),
-                    ("weekly.fable", "Fable", 3),
+                    ("5h", "win.5h", 32, reset5h, 5 * 3600),
+                    ("week", "win.week", 5, resetWeek, 7 * 86_400),
+                    ("weekly.fable", "Fable", 8, resetWeek, 7 * 86_400),
                 ]),
                 plan: "Pro", error: nil, updatedAt: Date()),
             .codex: ProviderUsage(
                 provider: .codex,
                 buckets: buckets([
-                    ("5h", "win.5h", 100),
-                    ("week", "win.week", 24),
+                    ("5h", "win.5h", 100, reset5h, 5 * 3600),
+                    ("week", "win.week", 24, resetWeek, 7 * 86_400),
                 ]),
                 plan: "Business",
                 planAccessory: "重置 ×2 · 7/26",
@@ -491,28 +878,213 @@ enum PanelLayoutSelfTests {
             .gemini: ProviderUsage(
                 provider: .gemini,
                 buckets: buckets([
-                    ("gemini.week", "gemini.bucket.gemini.week", 20),
-                    ("gemini.5h", "gemini.bucket.gemini.5h", 10),
-                    ("partner.week", "gemini.bucket.partner.week", 40),
-                    ("partner.5h", "gemini.bucket.partner.5h", 30),
+                    ("gemini.week", "gemini.bucket.gemini.week", 20, resetWeek, 7 * 86_400),
+                    ("gemini.5h", "gemini.bucket.gemini.5h", 10, reset5h, 5 * 3600),
+                    ("partner.week", "gemini.bucket.partner.week", 40, resetWeek, 7 * 86_400),
+                    ("partner.5h", "gemini.bucket.partner.5h", 30, reset5h, 5 * 3600),
                 ]),
                 plan: "Antigravity", error: nil, updatedAt: Date()),
             .grok: ProviderUsage(
                 provider: .grok,
                 buckets: buckets([
-                    ("week", "win.week", 26),
-                    ("chat", "grok.chat", 12),
-                    ("build", "grok.build", 9),
-                    ("imagine", "grok.imagine", 4),
+                    ("week", "win.week", 54, resetWeek, 7 * 86_400),
+                    ("chat", "grok.chat", 17, resetWeek, 7 * 86_400),
+                    ("build", "grok.build", 33, resetWeek, 7 * 86_400),
+                    ("imagine", "grok.imagine", 4, resetWeek, 7 * 86_400),
                 ]),
                 plan: "SuperGrok", error: nil, updatedAt: Date()),
             .grokBot: ProviderUsage(
                 provider: .grokBot,
                 buckets: buckets([
-                    ("week", "win.week", 11),
+                    ("week", "win.week", 11, resetWeek, 7 * 86_400),
                 ]),
                 plan: "SuperGrok", error: nil, updatedAt: Date()),
         ]
+    }
+
+    /// 離線渲染預覽圖（明/暗外觀 × 面板/偏好設定，2x Retina PNG），供人工視覺 QA 與截圖更新。
+    @MainActor
+    static func renderPreviews(to directory: URL) throws -> [String] {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.accessory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        let prefsBackup = Prefs.shared.snapshotForTest()
+        let appAppearanceBackup = NSApp.appearance
+        defer {
+            Prefs.shared.restoreForTest(prefsBackup)
+            NSApp.appearance = appAppearanceBackup
+        }
+
+        func captureView(_ view: NSView, appearanceName: NSAppearance.Name, size: NSSize,
+                         backgroundColor: NSColor, cornerRadius: CGFloat, to file: URL) throws {
+            let appearance = NSAppearance(named: appearanceName)
+            NSApp.appearance = appearance
+
+            let win = NSWindow(
+                contentRect: NSRect(origin: .zero, size: size),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            win.appearance = appearance
+            win.isOpaque = false
+            win.backgroundColor = .clear
+
+            let host = NSView(frame: NSRect(origin: .zero, size: size))
+            host.appearance = appearance
+            host.wantsLayer = true
+            appearance?.performAsCurrentDrawingAppearance {
+                host.layer?.backgroundColor = backgroundColor.cgColor
+            }
+            host.layer?.cornerRadius = cornerRadius
+            host.layer?.masksToBounds = true
+
+            view.appearance = appearance
+            view.frame = NSRect(origin: .zero, size: size)
+            host.addSubview(view)
+            win.contentView = host
+            host.layoutSubtreeIfNeeded()
+            func notify(_ v: NSView) {
+                v.viewDidChangeEffectiveAppearance()
+                v.needsLayout = true
+                v.layoutSubtreeIfNeeded()
+                for c in v.subviews { notify(c) }
+            }
+            notify(host)
+
+            let scale: CGFloat = 2
+            let pxW = Int(ceil(size.width * scale))
+            let pxH = Int(ceil(size.height * scale))
+            guard let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: pxW, pixelsHigh: pxH,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+            ) else { throw Failure(message: "無法建立 bitmap") }
+            rep.size = size
+            NSGraphicsContext.saveGraphicsState()
+            if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+                NSGraphicsContext.current = ctx
+                appearance?.performAsCurrentDrawingAppearance {
+                    host.displayIgnoringOpacity(host.bounds, in: ctx)
+                }
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            win.orderOut(nil)
+            guard let png = rep.representation(using: .png, properties: [:]) else {
+                throw Failure(message: "無法編碼 PNG")
+            }
+            try png.write(to: file)
+        }
+
+        let fixture = makeFixture()
+        let store = UsageStore(skipInitialRefresh: true)
+        store.replaceResultsForTest(fixture)
+        Prefs.shared.applyTestDisplay(
+            enabledProviders: [.claude, .codex, .gemini, .grok],
+            buckets: fixture.mapValues { $0.buckets.map(\.key) }
+        )
+        Prefs.shared.language = .zhHant
+
+        var outputs: [String] = []
+
+        // 1) Popover Dark（含 100% 注意橫幅、78% 注意色、節奏刻度、Grok 合併倒數、微卡片）
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        var darkFixture = fixture
+        darkFixture[.claude] = ProviderUsage(
+            provider: .claude,
+            buckets: [
+                UsageBucket(key: "5h", label: "win.5h", usedPercent: 78,
+                            resetsAt: Date().addingTimeInterval(2 * 3600 + 45 * 60),
+                            defaultOn: true, windowSeconds: 5 * 3600),
+                UsageBucket(key: "week", label: "win.week", usedPercent: 22,
+                            resetsAt: Date().addingTimeInterval(3 * 86_400 + 6 * 3600),
+                            defaultOn: true, windowSeconds: 7 * 86_400),
+            ],
+            plan: "Pro", error: nil, updatedAt: Date()
+        )
+        let darkStore = UsageStore(skipInitialRefresh: true)
+        darkStore.replaceResultsForTest(darkFixture)
+        let darkPanel = PanelViewController(store: darkStore, openSettings: {})
+        _ = darkPanel.probeLayoutForTest()
+        let darkURL = directory.appendingPathComponent("popover-dark.png")
+        try captureView(darkPanel.view, appearanceName: .darkAqua, size: darkPanel.preferredContentSize,
+                        backgroundColor: Theme.referencePopoverBase, cornerRadius: 16, to: darkURL)
+        outputs.append(darkURL.path)
+
+        // 2) Popover Light（鎖定啟用態 #D6D7D9 底 ＋ 微卡片 ＋ 多帳號 Gemini 使用中/切換按鈕 ＋ 78%/100% 色階）
+        NSApp.appearance = NSAppearance(named: .aqua)
+        let reset5h = Date().addingTimeInterval(2 * 3600 + 45 * 60)
+        let resetWeek = Date().addingTimeInterval(5 * 86_400 + 9 * 3600)
+        let lightEntries: [ProviderUsage] = [
+            ProviderUsage(
+                provider: .codex, accountKey: "acct-default", accountLabel: "default",
+                buckets: [
+                    UsageBucket(key: "5h", label: "win.5h", usedPercent: 29, resetsAt: reset5h, defaultOn: true, windowSeconds: 5 * 3600),
+                    UsageBucket(key: "week", label: "win.week", usedPercent: 43, resetsAt: resetWeek, defaultOn: true, windowSeconds: 7 * 86_400),
+                ],
+                plan: "Business", planAccessory: "重置 ×2 · 12/13", error: nil, updatedAt: Date()
+            ),
+            ProviderUsage(
+                provider: .gemini, accountKey: "cpn565@example.com", accountLabel: "cpn565",
+                buckets: [
+                    UsageBucket(key: "gemini.week", label: "gemini.bucket.gemini.week", usedPercent: 53, resetsAt: resetWeek, defaultOn: true, windowSeconds: 7 * 86_400),
+                    UsageBucket(key: "gemini.5h", label: "gemini.bucket.gemini.5h", usedPercent: 0, resetsAt: reset5h, defaultOn: true, windowSeconds: 5 * 3600),
+                    UsageBucket(key: "partner.week", label: "gemini.bucket.partner.week", usedPercent: 20, resetsAt: Date().addingTimeInterval(13 * 3600), defaultOn: true, windowSeconds: 7 * 86_400),
+                ],
+                plan: "Antigravity", error: nil, updatedAt: Date(),
+                aiswProfileName: "cpn565", isActiveAccount: true, isLiveAccount: true, geminiSource: .aiswFile
+            ),
+            ProviderUsage(
+                provider: .gemini, accountKey: "waketeach29@example.com", accountLabel: "waketeach29",
+                buckets: [
+                    UsageBucket(key: "gemini.week", label: "gemini.bucket.gemini.week", usedPercent: 78, resetsAt: resetWeek, defaultOn: true, windowSeconds: 7 * 86_400),
+                    UsageBucket(key: "partner.week", label: "gemini.bucket.partner.week", usedPercent: 100, resetsAt: reset5h, defaultOn: true, windowSeconds: 7 * 86_400),
+                ],
+                plan: "Antigravity", error: nil, updatedAt: Date(),
+                aiswProfileName: "waketeach29", isActiveAccount: false, isLiveAccount: false, geminiSource: .aiswFile
+            ),
+        ]
+        let calmStore = UsageStore(skipInitialRefresh: true)
+        calmStore.replaceResultsForTest(lightEntries)
+        Prefs.shared.applyTestDisplay(
+            enabledProviders: [.codex, .gemini],
+            buckets: [.codex: ["5h", "week"], .gemini: ["gemini.week", "gemini.5h", "partner.week"]]
+        )
+        let lightPanel = PanelViewController(store: calmStore, openSettings: {})
+        lightPanel.aiswInstalledOverrideForTest = true
+        _ = lightPanel.probeLayoutForTest()
+        let lightURL = directory.appendingPathComponent("popover-light.png")
+        try captureView(lightPanel.view, appearanceName: .aqua, size: lightPanel.preferredContentSize,
+                        backgroundColor: Theme.referencePopoverBase, cornerRadius: 16, to: lightURL)
+        outputs.append(lightURL.path)
+        // 還原預設 4 provider 供下方 Settings 預覽使用
+        Prefs.shared.applyTestDisplay(
+            enabledProviders: [.claude, .codex, .gemini, .grok],
+            buckets: fixture.mapValues { $0.buckets.map(\.key) }
+        )
+
+        // 3) Settings Dark & Light（直接在該外觀下建立視窗，保留真實 NSWindow 讓 AppKit 控件正確套用深淺色）
+        for (appName, fileName, bg) in [
+            (NSAppearance.Name.darkAqua, "settings-dark.png", NSColor(calibratedWhite: 0.15, alpha: 1.0)),
+            (NSAppearance.Name.aqua,     "settings-light.png", NSColor(calibratedWhite: 0.95, alpha: 1.0)),
+        ] {
+            let appearance = NSAppearance(named: appName)
+            NSApp.appearance = appearance
+            let wc = SettingsWindowController(store: store)
+            if let win = wc.window, let cv = win.contentView {
+                win.appearance = appearance
+                cv.appearance = appearance
+                let sz = win.contentLayoutRect.size
+                let url = directory.appendingPathComponent(fileName)
+                try captureView(cv, appearanceName: appName, size: sz,
+                                backgroundColor: bg, cornerRadius: 10, to: url)
+                outputs.append(url.path)
+            }
+            wc.close()
+        }
+
+        return outputs
     }
 
     private static func expect(_ condition: Bool, _ message: String) throws {
@@ -532,4 +1104,6 @@ struct PanelLayoutProbe {
     var refreshMinY: CGFloat
     var rightmostContentX: CGFloat
     var panelWidth: CGFloat
+    var attentionBannerFrame: NSRect?
+    var scrollViewFrame: NSRect
 }

@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>AI Usage Meter — Confirmed v2 Spec Mockup (2026-12-03)</title>
+<style>
+  :root { --mono: "SF Mono", ui-monospace, Menlo, monospace; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, "SF Pro Text", "Hiragino Sans", "PingFang TC", sans-serif;
+    background: #0D0E11; color: #F3F4F6; padding: 26px 32px 28px;
+    -webkit-font-smoothing: antialiased;
+  }
+  .stage { display: flex; gap: 36px; align-items: flex-start; }
+  .col { display: flex; flex-direction: column; gap: 10px; align-items: center; }
+  .caption { font: 600 12px -apple-system; color: #E5E7EB; background: rgba(255,255,255,.10);
+    padding: 5px 11px; border-radius: 6px; letter-spacing: .2px; align-self: flex-start; }
+
+  /* ───────── Confirmed Theme Tokens (D1=A, D2=Active NSPopover, D5=Subtle Cards, D6=#D6D7D9) ───────── */
+  .light {
+    --base: #D6D7D9;
+    --card: rgba(255,255,255,.32);          /* 合成約 #E3E4E5：稍微分開、不用太明顯 */
+    --card-border: rgba(255,255,255,.38);
+    --active-bg: rgba(31,157,58,.035);
+    --active-border: rgba(31,157,58,.22);
+    --panel-border: rgba(255,255,255,.45);
+    --sep: rgba(0,0,0,.08);
+    --t1: #16171A; --t2: #464951; --t3: #555962;
+    --track: rgba(0,0,0,.085); --tick: rgba(0,0,0,.42); --tick-over: rgba(0,0,0,.82);
+    --ok-a: #0F766E; --ok-b: #0369A1;
+    --warn-a: #D97706; --warn-b: #C2410C; --warn-t: #9A3412;
+    --crit-a: #E03131; --crit-b: #B91C1C; --crit-t: #B91C1C; --crit-glow: rgba(201,42,42,.24);
+    --codex: #0D9470; --codex-b: #10B981;
+    --gem-a: #3B82F6; --gem-b: #7C5CE6;
+    --claude: #C25E3C;
+    --green: #1A8732; --accent: #0A66E6;
+    --shadow: 0 20px 48px rgba(0,0,0,.50), 0 1px 3px rgba(0,0,0,.28);
+  }
+  .dark {
+    --base: #232428;
+    --card: rgba(255,255,255,.045);         /* 合成約 #2D2E32：低調微卡片 */
+    --card-border: rgba(255,255,255,.045);
+    --active-bg: rgba(50,215,75,.04);
+    --active-border: rgba(50,215,75,.24);
+    --panel-border: rgba(255,255,255,.11);
+    --sep: rgba(255,255,255,.08);
+    --t1: #F3F4F6; --t2: #B4B8C2; --t3: #989DA8;
+    --track: rgba(255,255,255,.10); --tick: rgba(255,255,255,.55); --tick-over: rgba(255,255,255,.92);
+    --ok-a: #2DD4BF; --ok-b: #38BDF8;
+    --warn-a: #FBBF24; --warn-b: #FB923C; --warn-t: #FBBF24;
+    --crit-a: #FF7A6B; --crit-b: #FF5247; --crit-t: #FF6B5E; --crit-glow: rgba(255,82,71,.38);
+    --codex: #10A37F; --codex-b: #34D399;
+    --gem-a: #4796E3; --gem-b: #9177C7;
+    --claude: #D97757;
+    --green: #32D74B; --accent: #529DFF;
+    --shadow: 0 20px 52px rgba(0,0,0,.62), 0 1px 3px rgba(0,0,0,.40);
+  }
+
+  /* ───────── Native NSPopover Shell + Arrow ───────── */
+  .popover-wrap { position: relative; padding-top: 11px; filter: drop-shadow(0 18px 34px rgba(0,0,0,.52)); }
+  .arrow {
+    position: absolute; top: 1px; left: 50%; transform: translateX(-50%);
+    width: 24px; height: 12px; background: var(--base);
+    clip-path: polygon(50% 0%, 0% 100%, 100% 100%);
+    z-index: 2;
+  }
+  .panel {
+    position: relative; width: 320px; background: var(--base);
+    border-radius: 18px; border: 1px solid var(--panel-border);
+    color: var(--t1); overflow: hidden;
+  }
+
+  .header { display: flex; align-items: center; gap: 9px; padding: 14px 14px 11px; }
+  .app-tile { width: 25px; height: 25px; border-radius: 6.5px; flex: none;
+    background: linear-gradient(135deg, var(--ok-a), var(--ok-b) 62%, var(--gem-b));
+    display: grid; place-items: center; box-shadow: inset 0 0 0 .5px rgba(255,255,255,.28); }
+  .title { font: 600 13px -apple-system; letter-spacing: .1px; }
+  .status { font-size: 10.5px; color: var(--t2); margin-top: 1px; }
+  .spacer { flex: 1; }
+  .icon-btn { width: 24px; height: 24px; border-radius: 6px; display: grid; place-items: center; color: var(--t2); }
+
+  .list { padding: 0 10px 2px; display: flex; flex-direction: column; gap: 7px; }
+  .card {
+    background: var(--card); border: 1px solid var(--card-border);
+    border-radius: 10px; padding: 9px 11px 9px;
+  }
+  .card.active {
+    background: linear-gradient(180deg, var(--active-bg), var(--card) 75%);
+    border-color: var(--active-border);
+  }
+  .card-head { display: flex; align-items: center; gap: 6px; margin-bottom: 7px; }
+  .ptile { width: 16px; height: 16px; border-radius: 4.5px; display: grid; place-items: center; flex: none; color: #fff; }
+  .ptile.codex { background: linear-gradient(135deg, var(--codex-b), var(--codex)); }
+  .ptile.gemini { background: linear-gradient(135deg, var(--gem-a), var(--gem-b)); }
+  .pname { font: 600 13px -apple-system; white-space: nowrap; }
+  .pname .dim { color: var(--t3); font-weight: 500; }
+  .badge { font: 500 10px -apple-system; padding: 1.5px 5.5px; border-radius: 4.5px; white-space: nowrap;
+    color: var(--t2); background: color-mix(in srgb, var(--t1) 7%, transparent); }
+  .badge.plan-codex { color: var(--codex); background: color-mix(in srgb, var(--codex) 14%, transparent); }
+  .dark .badge.plan-codex { color: var(--codex-b); background: color-mix(in srgb, var(--codex) 18%, transparent); }
+  .badge.live { color: var(--green); background: color-mix(in srgb, var(--green) 14%, transparent);
+    display: inline-flex; align-items: center; gap: 4px; }
+  .badge.live::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--green); }
+  .pill { font: 500 10px -apple-system; padding: 2px 8px; border-radius: 5.5px; color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 9%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent); white-space: nowrap; }
+
+  .row { display: grid; grid-template-columns: 84px 1fr 38px 46px; align-items: center; column-gap: 7px; height: 19px; }
+  .lbl { font-size: 11px; color: var(--t2); display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+  .dot { width: 5.5px; height: 5.5px; border-radius: 50%; flex: none; }
+  .dot.gemini { background: linear-gradient(135deg, var(--gem-a), var(--gem-b)); }
+  .dot.claude { background: var(--claude); }
+  .bar { position: relative; height: 10px; }
+  .track { position: absolute; left: 0; right: 0; top: 2px; height: 6px; border-radius: 3px; background: var(--track); }
+  .fill { position: absolute; left: 0; top: 2px; height: 6px; border-radius: 3px; min-width: 6px; }
+  .fill.zero { display: none; }
+  .ok   { background: linear-gradient(90deg, var(--ok-a), var(--ok-b)); }
+  .warn { background: linear-gradient(90deg, var(--warn-a), var(--warn-b)); }
+  .crit { background: linear-gradient(90deg, var(--crit-a), var(--crit-b)); box-shadow: 0 0 7px var(--crit-glow); }
+  .tick { position: absolute; top: 0; width: 2px; height: 10px; border-radius: 1px; background: var(--tick); margin-left: -1px; }
+  .tick.over { background: var(--tick-over); }
+  .pct { font: 500 12px var(--mono); text-align: right; font-variant-numeric: tabular-nums; letter-spacing: -.3px; }
+  .pct.w { color: var(--warn-t); font-weight: 600; }
+  .pct.c { color: var(--crit-t); font-weight: 650; }
+  .rst { font: 400 10.5px var(--mono); color: var(--t3); text-align: right; letter-spacing: -.3px; }
+
+  .sep { height: 1px; background: var(--sep); margin: 8px 14px 0; }
+  .footer { display: flex; align-items: center; padding: 6px 10px 8px; font-size: 12px; color: var(--t2); }
+  .footer kbd { font: 10.5px -apple-system; color: var(--t3); margin-left: 5px; }
+  .footer .f { padding: 4px 6px; border-radius: 6px; }
+
+  .swatches { width: 320px; display: flex; gap: 6px; padding: 7px 11px; border-radius: 9px; background: var(--base);
+    border: 1px solid var(--panel-border); align-items: center; font: 500 10px -apple-system; color: var(--t2); }
+  .sw { width: 38px; height: 7px; border-radius: 3.5px; }
+</style>
+</head>
+<body>
+<div class="stage" id="stage"></div>
+<script>
+const gauge = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round"><path d="M4.5 17a8.5 8.5 0 1 1 15 0"/><path d="M12 13.5l4-4.5"/><circle cx="12" cy="14" r="1.2" fill="#fff" stroke="none"/></svg>`;
+const refresh = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>`;
+const codexGlyph = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 7l-5 5 5 5M16 7l5 5-5 5"/></svg>`;
+const gemGlyph = `<svg width="10" height="10" viewBox="0 0 24 24" fill="#fff"><path d="M12 1c.6 5.8 5.2 10.4 11 11-5.8.6-10.4 5.2-11 11-.6-5.8-5.2-10.4-11-11C6.8 11.4 11.4 6.8 12 1z"/></svg>`;
+
+const data = [
+  { p:'codex', name:'Codex', acct:'デフォルト', badges:[['Plus','plan-codex'],['重置 ×2 · 12/13','']],
+    rows:[['codex','5時間',0,0.0,'4h59m'],['codex','週間',25,0.12,'6d4h']] },
+  { p:'codex', name:'Codex', acct:'work', badges:[['Business','plan-codex'],['重置 ×2 · 12/13','']],
+    rows:[['codex','5時間',29,0.61,'1h56m'],['codex','週間',43,0.14,'6d0h']] },
+  { p:'gemini', name:'Gemini', acct:'cpn565', active:true, badges:[['使用中','live']],
+    rows:[['gemini','Gemini 週間',53,0.23,'5d9h'],['gemini','Gemini 5時間',0,0,'4h58m'],['claude','Claude 週間',20,0.92,'12h55m']] },
+  { p:'gemini', name:'Gemini', acct:'waketeach29', sw:true,
+    rows:[['gemini','Gemini 週間',14,0.15,'5d22h'],['gemini','Gemini 5時間',0,0,'4h59m'],['claude','Claude 週間',100,0.99,'2h20m']] },
+  { p:'gemini', name:'Gemini', acct:'waku35322', sw:true,
+    rows:[['gemini','Gemini 週間',78,0.14,'5d23h'],['gemini','Gemini 5時間',0,0.1,'4h26m'],['claude','Claude 週間',19,0.02,'6d21h']] },
+];
+
+function fillClass(pct) { return pct >= 90 ? 'crit' : pct >= 70 ? 'warn' : 'ok'; }
+function panel(theme) {
+  const cards = data.map(c => {
+    const badges = (c.badges||[]).map(([t,k]) => `<span class="badge ${k}">${t}</span>`).join('');
+    const sw = c.sw ? `<span class="spacer"></span><span class="pill">切替</span>` : '';
+    const rows = c.rows.map(([m,l,pct,el,rst]) => {
+      const over = pct/100 > el;
+      const pc = pct >= 90 ? 'c' : pct >= 70 ? 'w' : '';
+      const showDot = c.p === 'gemini';
+      return `<div class="row">
+        <div class="lbl">${showDot ? `<span class="dot ${m}"></span>` : ''}${l}</div>
+        <div class="bar"><div class="track"></div>
+          <div class="fill ${fillClass(pct)} ${pct===0?'zero':''}" style="width:${pct}%"></div>
+          <div class="tick ${over?'over':''}" style="left:${Math.max(el*100,0.8)}%"></div></div>
+        <div class="pct ${pc}">${pct}%</div><div class="rst">${rst}</div></div>`;
+    }).join('');
+    return `<div class="card ${c.active?'active':''}">
+      <div class="card-head"><span class="ptile ${c.p}">${c.p==='codex'?codexGlyph:gemGlyph}</span>
+        <span class="pname">${c.name} <span class="dim">·</span> <span>${c.acct}</span></span>${badges}${sw}</div>
+      ${rows}</div>`;
+  }).join('');
+  return `<div class="popover-wrap ${theme}"><div class="arrow"></div><div class="panel">
+    <div class="header"><div class="app-tile">${gauge}</div>
+      <div><div class="title">AI 使用量</div><div class="status">11:59 に更新 · 次回 12:29</div></div>
+      <span class="spacer"></span><span class="icon-btn">${refresh}</span></div>
+    <div class="list">${cards}</div>
+    <div class="sep"></div>
+    <div class="footer"><span class="f">環境設定…<kbd>⌘,</kbd></span><span class="spacer"></span><span class="f">終了<kbd>⌘Q</kbd></span></div>
+  </div></div>
+  <div class="swatches ${theme}">
+    <span class="sw ok"></span><span class="sw warn"></span><span class="sw crit"></span>
+    <span>&lt;70% · 70–89% · ≥90%</span></div>`;
+}
+const cols = [
+  ['定案 · 淺色（鎖定啟用態 #D6D7D9 ＋ 微卡片）', 'light'],
+  ['定案 · 深色（跟隨系統切換 ＋ 微卡片）', 'dark'],
+];
+document.getElementById('stage').innerHTML = cols.map(([cap,t]) =>
+  `<div class="col"><span class="caption">${cap}</span>${panel(t)}</div>`).join('');
+</script>
+</body>
+</html>

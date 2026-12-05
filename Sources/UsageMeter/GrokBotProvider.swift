@@ -113,7 +113,8 @@ enum GrokBotProvider {
                 label: "win.week",
                 usedPercent: clampPercent(percent),
                 resetsAt: resetsAt,
-                defaultOn: true
+                defaultOn: true,
+                windowSeconds: 7 * 86_400
             )],
             plan: plan,
             error: nil,

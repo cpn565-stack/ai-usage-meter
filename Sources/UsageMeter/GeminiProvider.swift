@@ -1639,9 +1639,17 @@ enum GeminiProvider {
         case "partner.week": labelKey = "gemini.bucket.partner.week"
         default:             labelKey = key
         }
+        let windowSeconds: TimeInterval?
+        if key.hasSuffix(".5h") {
+            windowSeconds = 5 * 3600
+        } else if key.hasSuffix(".week") {
+            windowSeconds = 7 * 86_400
+        } else {
+            windowSeconds = nil
+        }
         // 預設全開：兩池 × 兩窗都是使用者會在意的
         return UsageBucket(key: key, label: labelKey, usedPercent: usedPercent,
-                           resetsAt: resetsAt, defaultOn: true)
+                           resetsAt: resetsAt, defaultOn: true, windowSeconds: windowSeconds)
     }
 
     private static func number(_ value: Any?) -> Double? {
