@@ -311,6 +311,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             col.addArrangedSubview(sortRow)
             sortRow.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true
 
+            let compactCb = NSButton(
+                checkboxWithTitle: Loc.tr("gemini.compact.idle", lang),
+                target: self,
+                action: #selector(geminiCompactIdleToggled)
+            )
+            compactCb.font = .systemFont(ofSize: 12)
+            compactCb.state = Prefs.shared.compactIdleGeminiCards ? .on : .off
+            compactCb.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            col.addArrangedSubview(compactCb)
+
             let keyringRow = buildGeminiKeyringRow()
             col.addArrangedSubview(keyringRow)
             keyringRow.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true
@@ -600,6 +610,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     /// 選單列「窗口」只在鎖定單一來源（含單一帳號）時出現。
     private func menuWindowUsage() -> ProviderUsage? {
         let mp = Prefs.shared.menuProvider
+        if mp == UsageStore.activeGeminiMenuID {
+            return store.activeGeminiUsage()
+        }
         if mp.hasPrefix("codex:") || mp.hasPrefix("gemini:") {
             return store.usage(slotID: mp)
         }
@@ -738,6 +751,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         guard sender.indexOfSelectedItem >= 0,
               sender.indexOfSelectedItem < GeminiSortOrder.allCases.count else { return }
         Prefs.shared.geminiSortOrder = GeminiSortOrder.allCases[sender.indexOfSelectedItem]
+    }
+    @objc private func geminiCompactIdleToggled(_ sender: NSButton) {
+        Prefs.shared.compactIdleGeminiCards = (sender.state == .on)
     }
     @objc private func geminiKeyringToggled(_ sender: NSButton) {
         Prefs.shared.readAiswKeyringProfiles = (sender.state == .on)

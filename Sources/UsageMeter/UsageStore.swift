@@ -17,6 +17,8 @@ func fetchProvider(_ p: ProviderID) async throws -> ProviderUsage {
 
 @MainActor
 final class UsageStore: ObservableObject {
+    static let activeGeminiMenuID = "gemini:__active__"
+
     let isFixture: Bool
     /// 以 slotID 為鍵（單帳號是 provider rawValue；多帳號是 `codex:<id>` / `gemini:<email>`）。
     @Published var results: [String: ProviderUsage] = [:]
@@ -38,6 +40,8 @@ final class UsageStore: ObservableObject {
 
     private var timer: Timer?
     private var aiswWatcher: AiswWatcher?
+    private var grokBotWatcher: GrokBotStoreWatcher?
+    private var codexWatcher: CodexStoreWatcher?
     private var wakeObserver: NSObjectProtocol?
     private var wakeTask: Task<Void, Never>?
     private var resetRefreshTask: Task<Void, Never>?
@@ -81,10 +85,28 @@ final class UsageStore: ObservableObject {
                 Task { @MainActor in await self?.syncGeminiFromDisk() }
             }
             aiswWatcher = watcher
+            let grokWatcher = GrokBotStoreWatcher { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, Prefs.shared.isProviderEnabled(.grokBot) else { return }
+                    await self.refresh(.grokBot)
+                }
+            }
+            grokBotWatcher = grokWatcher
+            let cdxWatcher = CodexStoreWatcher { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, Prefs.shared.isProviderEnabled(.codex) else { return }
+                    await self.refresh(.codex)
+                }
+            }
+            codexWatcher = cdxWatcher
             Task { [weak self] in
                 guard let self else { return }
                 await self.credentialPreparation?.value
-                await Task.detached(priority: .utility) { watcher.start() }.value
+                await Task.detached(priority: .utility) {
+                    watcher.start()
+                    grokWatcher.start()
+                    cdxWatcher.start()
+                }.value
                 await self.refreshAll()
             }
 
@@ -123,6 +145,8 @@ final class UsageStore: ObservableObject {
         credentialPreparation?.cancel()
         codexDiscoveryTask?.cancel()
         aiswWatcher?.stop()
+        grokBotWatcher?.stop()
+        codexWatcher?.stop()
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
         }
@@ -399,6 +423,9 @@ final class UsageStore: ObservableObject {
 
     private func refreshSingleSlot(_ p: ProviderID, epoch: Int) async {
         let slot = p.rawValue
+        if p == .grokBot, let gw = grokBotWatcher {
+            Task.detached(priority: .utility) { gw.reconcile() }
+        }
         if let until = backoffUntil[slot], Date() < until { return }
         do {
             let fetch = dependencies.singleFetch
@@ -499,6 +526,10 @@ final class UsageStore: ObservableObject {
     private func refreshCodex(epoch: Int) async {
         let discovery = await discoverCodex(force: true)
         guard accepts(.codex, epoch: epoch) else { return }
+        let discoveredHomes = discovery.accounts.map(\.homePath) + discovery.skipped.map(\.homePath)
+        if let cw = codexWatcher {
+            await BlockingDiscovery.run { cw.syncKnownHomes(discoveredHomes, recordCurrentAsBaseline: false) }
+        }
         let paths = Dictionary(uniqueKeysWithValues: discovery.accounts.map {
             (CodexProvider.placeholder($0).slotID, $0.authPath)
         })
@@ -580,6 +611,9 @@ final class UsageStore: ObservableObject {
                     }
                 }
             }
+        }
+        if let cw = codexWatcher {
+            await BlockingDiscovery.run { cw.syncKnownHomes(discoveredHomes, recordCurrentAsBaseline: true) }
         }
     }
 
@@ -994,6 +1028,34 @@ final class UsageStore: ObservableObject {
         results[slotID]
     }
 
+    var activeWatcherFDCountForTest: Int {
+        (aiswWatcher?.watchedPathCountForTest ?? 0)
+            + (grokBotWatcher?.watchedPathCountForTest ?? 0)
+            + (codexWatcher?.watchedPathCountForTest ?? 0)
+    }
+
+    /// 解析目前「使用中」的已啟用 Gemini 帳號：
+    /// 1) `isActiveAccount`（或符合 `geminiDiscovery` 之 active accountKey）
+    /// 2) `isLiveAccount`
+    /// 3) `orderedUsages()` 第一筆已啟用 Gemini 項目
+    func activeGeminiUsage() -> ProviderUsage? {
+        guard Prefs.shared.isProviderEnabled(.gemini) else { return nil }
+        let slots = usages(for: .gemini).filter { usage in
+            usage.accountKey.isEmpty || Prefs.shared.isGeminiAccountEnabled(usage.accountKey)
+        }
+        guard !slots.isEmpty else { return nil }
+        let discoveryActiveKey = geminiDiscovery.accounts.first(where: \.isActive)?.accountKey
+        if let active = slots.first(where: {
+            $0.isActiveAccount || (!$0.accountKey.isEmpty && $0.accountKey == discoveryActiveKey)
+        }) {
+            return active
+        }
+        if let live = slots.first(where: \.isLiveAccount) {
+            return live
+        }
+        return slots[0]
+    }
+
     struct MenuSource {
         var id: String
         var title: String
@@ -1009,8 +1071,14 @@ final class UsageStore: ObservableObject {
                     return Prefs.shared.isGeminiAccountEnabled(usage.accountKey)
                 }
                 if slots.count <= 1 {
+                    if p == .gemini && Prefs.shared.menuProvider == Self.activeGeminiMenuID {
+                        out.append(MenuSource(id: Self.activeGeminiMenuID, title: Loc.tr("menu.gemini.active", lang)))
+                    }
                     out.append(MenuSource(id: p.rawValue, title: p.displayName))
                 } else {
+                    if p == .gemini {
+                        out.append(MenuSource(id: Self.activeGeminiMenuID, title: Loc.tr("menu.gemini.active", lang)))
+                    }
                     let maxKey = p == .codex ? "menu.codex.max" : "menu.gemini.max"
                     out.append(MenuSource(id: p.rawValue, title: Loc.tr(maxKey, lang)))
                     for usage in slots {
@@ -1032,10 +1100,19 @@ final class UsageStore: ObservableObject {
         let prefs = Prefs.shared
         if prefs.menuProvider == "all" {
             return orderedUsages()
-                .filter { Prefs.shared.isProviderEnabled($0.provider) }
+                .filter { isUsageIncludedInMenuAll($0) }
                 .flatMap { enabledBuckets(for: $0) }
                 .map(\.usedPercent)
                 .max()
+        } else if prefs.menuProvider == Self.activeGeminiMenuID {
+            guard let usage = activeGeminiUsage() else { return nil }
+            let buckets = enabledBuckets(for: usage)
+            if !prefs.menuBucketKey.isEmpty,
+               let bucket = buckets.first(where: { $0.key == prefs.menuBucketKey }) {
+                return bucket.usedPercent
+            } else {
+                return buckets.map(\.usedPercent).max()
+            }
         } else if prefs.menuProvider.hasPrefix("codex:") || prefs.menuProvider.hasPrefix("gemini:"),
                   let usage = results[prefs.menuProvider] {
             if !prefs.menuBucketKey.isEmpty,
@@ -1091,11 +1168,36 @@ final class UsageStore: ObservableObject {
     }
 
     private func isUsageIncludedInMenuAll(_ usage: ProviderUsage) -> Bool {
-        Prefs.shared.isProviderEnabled(usage.provider)
+        guard Prefs.shared.isProviderEnabled(usage.provider) else { return false }
+        if usage.provider == .codex, !usage.accountKey.isEmpty,
+           !Prefs.shared.isCodexAccountEnabled(usage.accountKey) {
+            return false
+        }
+        if usage.provider == .gemini {
+            if !usage.accountKey.isEmpty, !Prefs.shared.isGeminiAccountEnabled(usage.accountKey) {
+                return false
+            }
+            let geminiSlots = usages(for: .gemini).filter {
+                $0.accountKey.isEmpty || Prefs.shared.isGeminiAccountEnabled($0.accountKey)
+            }
+            if geminiSlots.count > 1 {
+                let activeKey = geminiDiscovery.accounts.first(where: \.isActive)?.accountKey
+                let hasPrimary = geminiSlots.contains {
+                    $0.isActiveAccount || $0.isLiveAccount || (!$0.accountKey.isEmpty && $0.accountKey == activeKey)
+                }
+                if hasPrimary {
+                    return usage.isActiveAccount || usage.isLiveAccount || (!usage.accountKey.isEmpty && usage.accountKey == activeKey)
+                }
+            }
+        }
+        return true
     }
 
     private func menuTargetUsage(for mp: String) -> ProviderUsage? {
-        results[mp]
+        if mp == Self.activeGeminiMenuID {
+            return activeGeminiUsage()
+        }
+        return results[mp]
     }
 
     private func bucketDrivesMenuBar(_ bucket: UsageBucket, usage: ProviderUsage) -> Bool {

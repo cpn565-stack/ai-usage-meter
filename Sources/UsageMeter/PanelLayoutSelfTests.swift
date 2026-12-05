@@ -82,6 +82,8 @@ enum PanelLayoutSelfTests {
         try testThemeWCAGContrastGate()
         try testBrandAndModelIdentityMapping()
         try testActivePopoverSurfaceEnforcement()
+        try testActiveGeminiMenuBarAndAllAlignment()
+        try testCompactBackupGeminiCardsLayout()
 
         return [
             "✓ Panel layout full \(Int(full.contentSize.width))×\(Int(full.contentSize.height))",
@@ -98,12 +100,14 @@ enum PanelLayoutSelfTests {
             "✓ Pace tick math & BarView accessibility",
             "✓ Shared reset countdown consolidation",
             "✓ Attention banner placement & <=2 lines across zh-Hant/ja/en",
-            "✓ Tri-lingual UI Refresh & Appearance localization keys",
+            "✓ N12: Tri-lingual UI Refresh, Appearance & v0.3.0 localization keys",
             "✓ Menu bar dynamic gauge symbol mapping",
             "✓ Settings grouped form preserves scroll position on rebuild",
             "✓ Theme WCAG AA contrast gate (Light #D6D7D9/#E3E4E5 & Dark #232428/#2D2E32)",
             "✓ Brand & Gemini bucket model identity mapping",
             "✓ PanelRootView enforces NSVisualEffectView.state = .active",
+            "✓ N01 & N02: Menu bar gemini:__active__ tracking, window fallback & 'all' primary alignment",
+            "✓ N03: Compact backup Gemini cards layout, 100% critical red text & <=320pt bounds",
         ]
     }
 
@@ -626,6 +630,7 @@ enum PanelLayoutSelfTests {
             "set.menubar.section", "set.menubar.source", "set.menubar.preview",
             "set.sourcesAndItems", "set.accounts",
             "pref.appearance", "pref.appearance.system", "pref.appearance.light", "pref.appearance.dark",
+            "menu.gemini.active", "gemini.compact.idle",
             "notify.maintenance.title", "notify.maintenance.body",
         ]
         for lang in [AppLanguage.zhHant, AppLanguage.ja, AppLanguage.en] {
@@ -810,6 +815,243 @@ enum PanelLayoutSelfTests {
         try expect(vev.state == .active,
                    "PanelRootView 掛載進視窗後應強制外層 NSVisualEffectView.state = .active，實際 rawValue=\(vev.state.rawValue)")
         win.orderOut(nil)
+    }
+
+    @MainActor
+    private static func findTextFields(in view: NSView) -> [NSTextField] {
+        var out: [NSTextField] = []
+        if let tf = view as? NSTextField { out.append(tf) }
+        for sub in view.subviews { out.append(contentsOf: findTextFields(in: sub)) }
+        return out
+    }
+
+    @MainActor
+    private static func findButtons(in view: NSView) -> [NSButton] {
+        var out: [NSButton] = []
+        if let btn = view as? NSButton { out.append(btn) }
+        for sub in view.subviews { out.append(contentsOf: findButtons(in: sub)) }
+        return out
+    }
+
+    /// N01 & N02：選單列動態跟隨使用中 Gemini 帳號（`gemini:__active__`）與 `all` 主力口徑對齊。
+    @MainActor
+    private static func testActiveGeminiMenuBarAndAllAlignment() throws {
+        let prefs = Prefs.shared
+        let reset = Date().addingTimeInterval(3600)
+        func makeGemini(key: String, label: String, gem5h: Double, partner5h: Double,
+                        active: Bool, live: Bool = false) -> ProviderUsage {
+            ProviderUsage(
+                provider: .gemini,
+                accountKey: key,
+                accountLabel: label,
+                accountEmail: key,
+                buckets: [
+                    UsageBucket(key: "gemini.5h", label: "gemini.bucket.gemini.5h", usedPercent: gem5h, resetsAt: reset, defaultOn: true),
+                    UsageBucket(key: "partner.5h", label: "gemini.bucket.partner.5h", usedPercent: partner5h, resetsAt: reset, defaultOn: true),
+                ],
+                plan: "Antigravity",
+                error: nil,
+                updatedAt: Date(),
+                aiswProfileName: label,
+                isActiveAccount: active,
+                isLiveAccount: live,
+                geminiSource: .aiswFile
+            )
+        }
+
+        let acctA = makeGemini(key: "a@example.com", label: "acctA", gem5h: 100, partner5h: 100, active: false)
+        let acctB = makeGemini(key: "b@example.com", label: "acctB", gem5h: 14, partner5h: 8, active: true, live: true)
+        let acctC = makeGemini(key: "c@example.com", label: "acctC", gem5h: 5, partner5h: 2, active: false)
+        let claude = ProviderUsage(
+            provider: .claude,
+            buckets: [UsageBucket(key: "5h", label: "win.5h", usedPercent: 30, resetsAt: reset, defaultOn: true)],
+            plan: "Pro", error: nil, updatedAt: Date()
+        )
+
+        let store = UsageStore(skipInitialRefresh: true)
+        store.replaceResultsForTest([acctA, acctB, acctC, claude])
+        prefs.applyTestDisplay(
+            enabledProviders: [.gemini, .claude],
+            buckets: [.gemini: ["gemini.5h", "partner.5h"], .claude: ["5h"]]
+        )
+        prefs.language = .zhHant
+
+        // menuSources 包含 gemini:__active__、gemini、以及各帳號
+        let sourceIDs = store.menuSources(lang: .zhHant).map(\.id)
+        try expect(sourceIDs.contains(UsageStore.activeGeminiMenuID) && sourceIDs.contains("gemini"),
+                   "menuSources 應同時包含 gemini:__active__ 與 gemini：\(sourceIDs)")
+
+        // N01(a): gemini:__active__ 指向 B(14%)，指定窗口回 8%，缺桶安全回退 14% 且不清空 menuBucketKey
+        prefs.menuProvider = UsageStore.activeGeminiMenuID
+        prefs.menuBucketKey = ""
+        try expect(store.menuBarPercent == 14, "N01 gemini:__active__ 最高應為 B=14%，得 \(String(describing: store.menuBarPercent))")
+
+        prefs.menuBucketKey = "partner.5h"
+        try expect(store.menuBarPercent == 8, "N01 gemini:__active__ 指定 partner.5h 應為 8%，得 \(String(describing: store.menuBarPercent))")
+
+        prefs.menuBucketKey = "argon.week"
+        PerfMetrics.resetForTest()
+        for _ in 0..<50 { _ = store.menuBarPercent }
+        try expect(store.menuBarPercent == 14, "N01 缺桶時應安全回退 B 最高 14%，得 \(String(describing: store.menuBarPercent))")
+        try expect(prefs.menuBucketKey == "argon.week", "N01 缺桶時不得洗掉 menuBucketKey")
+        try expect(PerfMetrics.snapshot()["prefsWrite", default: 0] == 0, "N01 menuBarPercent 必須維持純讀取")
+
+        // SettingsWindowController 在 gemini:__active__ 下應顯示「窗口」下拉列
+        let wc = SettingsWindowController(store: store)
+        defer { wc.close() }
+        if let cv = wc.window?.contentView {
+            let labels = findTextFields(in: cv).map(\.stringValue)
+            try expect(labels.contains(Loc.tr("menu.window", .zhHant)),
+                       "N01 gemini:__active__ 時偏好設定應顯示「窗口」選單")
+        }
+
+        // N01(b): menuProvider = "all" 不被已切走的 A=100% 卡死（與 Claude=30% 取 max 得 30%；停用 Claude 得 14%）
+        prefs.menuProvider = "all"
+        prefs.menuBucketKey = ""
+        try expect(store.menuBarPercent == 30, "N01 'all' 應為 max(B=14%, Claude=30%)=30%，不被備用 A=100% 卡死，得 \(String(describing: store.menuBarPercent))")
+        prefs.setProvider(.claude, enabled: false)
+        try expect(store.menuBarPercent == 14, "N01 僅啟用 Gemini 時 'all' 應回傳使用中 B=14%，得 \(String(describing: store.menuBarPercent))")
+        prefs.setProvider(.claude, enabled: true)
+
+        // N01(c): menuProvider = "gemini" 維持全池最高 100%
+        prefs.menuProvider = "gemini"
+        try expect(store.menuBarPercent == 100, "N01 'gemini' 應維持全池最高 100%，得 \(String(describing: store.menuBarPercent))")
+
+        // N02(a): aisw 切換使 C(5%) 變為 isActiveAccount = true -> gemini:__active__ 自動更新為 5%
+        prefs.menuProvider = UsageStore.activeGeminiMenuID
+        prefs.menuBucketKey = ""
+        var bInactive = acctB; bInactive.isActiveAccount = false; bInactive.isLiveAccount = false
+        var cActive = acctC; cActive.isActiveAccount = true; cActive.isLiveAccount = true
+        store.replaceResultsForTest([acctA, bInactive, cActive, claude])
+        try expect(store.menuBarPercent == 5, "N02 切換至 C 後 gemini:__active__ 應自動變為 5%，得 \(String(describing: store.menuBarPercent))")
+
+        // 停用非當前帳號 A 不應重置 gemini:__active__；停用整個 Gemini 才退回 all
+        prefs.setGeminiAccount("a@example.com", enabled: false)
+        try expect(prefs.menuProvider == UsageStore.activeGeminiMenuID, "停用單一 Gemini 帳號不應洗掉 gemini:__active__")
+        prefs.setGeminiAccount("a@example.com", enabled: true)
+
+        // 單帳號相容：停用 A、B 只剩 C 時，gemini:__active__ 仍指向 C(5%) 且保留於 menuSources
+        prefs.setGeminiAccount("a@example.com", enabled: false)
+        prefs.setGeminiAccount("b@example.com", enabled: false)
+        try expect(store.menuBarPercent == 5, "單帳號狀態下 gemini:__active__ 應指向唯一啟用帳號 C=5%")
+        try expect(store.menuSources(lang: .zhHant).map(\.id).contains(UsageStore.activeGeminiMenuID),
+                   "單帳號但已選中 gemini:__active__ 時應保留於 menuSources 相容")
+        prefs.setGeminiAccount("a@example.com", enabled: true)
+        prefs.setGeminiAccount("b@example.com", enabled: true)
+
+        // N02(b): 全部 Gemini 皆無 active/live 標記時安全回退（不回 nil）
+        var cPlain = cActive; cPlain.isActiveAccount = false; cPlain.isLiveAccount = false
+        store.replaceResultsForTest([acctA, bInactive, cPlain])
+        prefs.applyTestDisplay(enabledProviders: [.gemini], buckets: [.gemini: ["gemini.5h", "partner.5h"]])
+        prefs.geminiSortOrder = .activeThenName
+        prefs.menuProvider = UsageStore.activeGeminiMenuID
+        // activeThenName 首筆為 acctA (100%)
+        try expect(store.menuBarPercent == 100, "N02 全無 active/live 時 gemini:__active__ 應回退排序首筆 acctA=100%，得 \(String(describing: store.menuBarPercent))")
+        prefs.menuProvider = "all"
+        try expect(store.menuBarPercent == 100, "N02 全無 active/live 時 'all' 應全數納入回傳 100%，得 \(String(describing: store.menuBarPercent))")
+    }
+
+    /// N03：開啟 `compactIdleGeminiCards = true` 時，使用中與有錯誤備用卡維持展開，
+    /// 無錯誤備用卡收折為單行微卡片，100% 備用卡紅字顯示且不超出 320pt。
+    @MainActor
+    private static func testCompactBackupGeminiCardsLayout() throws {
+        let prefs = Prefs.shared
+        let reset = Date().addingTimeInterval(3600)
+        func fourBuckets(_ maxPct: Double) -> [UsageBucket] {
+            [
+                UsageBucket(key: "gemini.week", label: "gemini.bucket.gemini.week", usedPercent: max(0, maxPct - 10), resetsAt: reset, defaultOn: true),
+                UsageBucket(key: "gemini.5h", label: "gemini.bucket.gemini.5h", usedPercent: maxPct, resetsAt: reset, defaultOn: true),
+                UsageBucket(key: "partner.week", label: "gemini.bucket.partner.week", usedPercent: min(100, maxPct / 2), resetsAt: reset, defaultOn: true),
+                UsageBucket(key: "partner.5h", label: "gemini.bucket.partner.5h", usedPercent: 0, resetsAt: reset, defaultOn: true),
+            ]
+        }
+
+        let activeAcct = ProviderUsage(
+            provider: .gemini, accountKey: "active@example.com", accountLabel: "active-work",
+            accountEmail: "active@example.com", buckets: fourBuckets(32), plan: "Antigravity",
+            error: nil, updatedAt: Date(), aiswProfileName: "active-work",
+            isActiveAccount: true, isLiveAccount: true, geminiSource: .aiswFile
+        )
+        let erroredBackup = ProviderUsage(
+            provider: .gemini, accountKey: "err@example.com", accountLabel: "backup-err",
+            accountEmail: "err@example.com", buckets: fourBuckets(20), plan: "Antigravity",
+            error: "HTTP 503", updatedAt: Date(), aiswProfileName: "backup-err",
+            isActiveAccount: false, isLiveAccount: false, geminiSource: .aiswFile
+        )
+        let backupZero = ProviderUsage(
+            provider: .gemini, accountKey: "zero@example.com", accountLabel: "backup-zero",
+            accountEmail: "zero@example.com", buckets: fourBuckets(0), plan: "Antigravity",
+            error: nil, updatedAt: Date(), aiswProfileName: "backup-zero",
+            isActiveAccount: false, isLiveAccount: false, geminiSource: .aiswFile
+        )
+        let backupMid = ProviderUsage(
+            provider: .gemini, accountKey: "mid@example.com", accountLabel: "waku35322-longprofile",
+            accountEmail: "mid@example.com", buckets: fourBuckets(14), plan: "Antigravity",
+            error: nil, updatedAt: Date(), aiswProfileName: "waku35322-longprofile",
+            isActiveAccount: false, isLiveAccount: false, geminiSource: .aiswFile
+        )
+        let backupFull = ProviderUsage(
+            provider: .gemini, accountKey: "full@example.com", accountLabel: "backup-exhausted",
+            accountEmail: "full@example.com", buckets: fourBuckets(100), plan: "Antigravity",
+            error: nil, updatedAt: Date(), aiswProfileName: "backup-exhausted",
+            isActiveAccount: false, isLiveAccount: false, geminiSource: .aiswFile
+        )
+
+        let store = UsageStore(skipInitialRefresh: true)
+        store.replaceResultsForTest([activeAcct, erroredBackup, backupZero, backupMid, backupFull])
+        let panel = PanelViewController(store: store, openSettings: {})
+        panel.aiswInstalledOverrideForTest = true
+        panel.setScreenContentBudget(1200)
+
+        prefs.applyTestDisplay(
+            enabledProviders: [.gemini],
+            buckets: [.gemini: ["gemini.week", "gemini.5h", "partner.week", "partner.5h"]],
+            compactIdleGeminiCards: false
+        )
+        prefs.language = .zhHant
+        let expandedProbe = panel.probeLayoutForTest()
+
+        prefs.compactIdleGeminiCards = true
+        for lang in [AppLanguage.zhHant, AppLanguage.ja, AppLanguage.en] {
+            prefs.language = lang
+            let compactProbe = panel.probeLayoutForTest()
+            try assertBasicLayout(compactProbe, label: "compact-gemini-\(lang.rawValue)")
+            try expect(compactProbe.rightmostContentX <= compactProbe.panelWidth,
+                       "N03 [\(lang.rawValue)] 緊湊卡片超出 panelWidth: maxX=\(compactProbe.rightmostContentX)")
+            try expect(!panel.isSlotCompactForTest(activeAcct.slotID), "N03 使用中帳號不得收折")
+            try expect(!panel.isSlotCompactForTest(erroredBackup.slotID), "N03 有錯誤備用帳號不得收折")
+            try expect(panel.isSlotCompactForTest(backupZero.slotID)
+                       && panel.isSlotCompactForTest(backupMid.slotID)
+                       && panel.isSlotCompactForTest(backupFull.slotID),
+                       "N03 三張無錯誤備用帳號皆應收折為緊湊卡片")
+            if lang == .zhHant {
+                let savedHeight = expandedProbe.contentSize.height - compactProbe.contentSize.height
+                try expect(savedHeight >= 150,
+                           "N03 收折 3 張 4 桶備用卡後面板總高應顯著下降 >=150pt，實際 expanded=\(expandedProbe.contentSize.height) compact=\(compactProbe.contentSize.height)")
+            }
+        }
+
+        // 驗證單張緊湊卡片高度顯著低於完整卡，且 100% 備用卡紅字顯示 + [切換] 按鈕可見不裁切
+        guard let activeCard = panel.cardForPerformanceTest(slot: activeAcct.slotID),
+              let fullBackupCard = panel.cardForPerformanceTest(slot: backupFull.slotID) else {
+            throw Failure(message: "N03 找不到 active 或 100% 備用卡片視圖")
+        }
+        try expect(fullBackupCard.fittingSize.height <= 42 && activeCard.fittingSize.height >= 90,
+                   "N03 緊湊卡高度(\(fullBackupCard.fittingSize.height))應顯著低於完整卡(\(activeCard.fittingSize.height))")
+
+        let labelsInFullBackup = findTextFields(in: fullBackupCard)
+        guard let pctField = labelsInFullBackup.first(where: { $0.stringValue == "100%" }) else {
+            throw Failure(message: "N03 100% 緊湊備用卡未顯示 100% 標籤")
+        }
+        try expect(pctField.textColor == Theme.criticalText, "N03 100% 緊湊備用卡應以 Theme.criticalText 紅字著色")
+        let buttonsInFullBackup = findButtons(in: fullBackupCard)
+        try expect(buttonsInFullBackup.count == 1, "N03 緊湊備用卡應保留 [切換] 按鈕")
+
+        // 正在切換中的目標卡片不得收折
+        store.switchingGeminiProfile = "backup-zero"
+        _ = panel.probeLayoutForTest()
+        try expect(!panel.isSlotCompactForTest(backupZero.slotID), "N03 正在切換中的目標備用卡不應收折")
+        store.switchingGeminiProfile = nil
     }
 
     @MainActor

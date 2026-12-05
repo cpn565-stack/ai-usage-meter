@@ -7,6 +7,7 @@ private let headerHorizontalPad: CGFloat = 14
 private let cardOuterPad: CGFloat = 10
 private let cardInnerHPad: CGFloat = 11
 private let cardInnerVPad: CGFloat = 9
+private let compactCardInnerVPad: CGFloat = 6
 /// Header 上下留白：用外層 constraint 常數（不要用 NSStackView.cross-axis edgeInsets——
 /// 實測它會被取成 min(top, bottom) 兩邊通用，非對稱設定直接失效）。
 private let headerTopPad: CGFloat = 14
@@ -63,6 +64,8 @@ final class PanelViewController: NSViewController {
         var mismatch: Bool
         var switching: String?
         var showAccessory: Bool
+        var compact: Bool
+        var collapsible: Bool
     }
     private struct CardBinding {
         let structure: CardStructure
@@ -70,6 +73,7 @@ final class PanelViewController: NSViewController {
         let update: ([UsageBucket], Date) -> Void
     }
     private var cardBindings: [String: CardBinding] = [:]
+    private var expandedCompactSlots = Set<String>()
     private var lastAttention: AttentionInfo?
     private var switchBanner: NSView?
     private var switchBannerText: String?
@@ -355,6 +359,19 @@ final class PanelViewController: NSViewController {
 
     func cardForPerformanceTest(slot: String) -> NSView? { rowViewsBySlot[slot] }
 
+    func isSlotCompactForTest(_ slotID: String) -> Bool {
+        cardBindings[slotID]?.structure.compact == true
+    }
+
+    private func toggleCompactSlot(_ slotID: String) {
+        if expandedCompactSlots.contains(slotID) {
+            expandedCompactSlots.remove(slotID)
+        } else {
+            expandedCompactSlots.insert(slotID)
+        }
+        rebuild()
+    }
+
     private func rebuild(now: Date = Date()) {
         guard isViewLoaded else { return }
         let perfID = PerfMetrics.begin("PanelRender")
@@ -466,22 +483,42 @@ final class PanelViewController: NSViewController {
             metadata.buckets = []
             metadata.updatedAt = nil
             let isGemini = usage.provider == .gemini
+            if isGemini && (usage.isActiveAccount || usage.isLiveAccount) {
+                expandedCompactSlots.remove(usage.slotID)
+            }
+            let isThisSwitching = isGemini
+                && store.switchingGeminiProfile != nil
+                && store.switchingGeminiProfile == usage.aiswProfileName
+            let canCompactGemini = Prefs.shared.compactIdleGeminiCards
+                && isGemini
+                && multiGemini
+                && !usage.isActiveAccount
+                && !usage.isLiveAccount
+                && usage.error == nil
+                && !entry.shown.isEmpty
+                && !isThisSwitching
+            let isCompact = canCompactGemini && !expandedCompactSlots.contains(usage.slotID)
             let structure = CardStructure(usage: metadata,
                 bucketKeys: entry.shown.map(\.key), bucketLabels: entry.shown.map(\.label),
-                sharedReset: Self.sharedResetDate(for: entry.shown) != nil,
+                sharedReset: isCompact ? false : (Self.sharedResetDate(for: entry.shown) != nil),
                 multi: isGemini ? multiGemini : (usage.provider == .codex && multiCodex),
                 language: language, contrast: contrast,
                 aisw: isGemini && isAiswAvailable,
                 mismatch: isGemini && store.geminiDiscovery.liveMismatch,
                 switching: isGemini ? store.switchingGeminiProfile : nil,
-                showAccessory: shouldShowPlanAccessory(usage))
+                showAccessory: shouldShowPlanAccessory(usage),
+                compact: isCompact,
+                collapsible: canCompactGemini)
             let binding: CardBinding
             if let previous = cardBindings[usage.slotID], previous.structure == structure {
                 binding = previous
                 previous.update(entry.shown, now)
             } else {
-                let built = makeProviderCard(usage, shown: entry.shown,
-                    multiCodex: multiCodex, multiGemini: multiGemini, now: now)
+                let built = isCompact
+                    ? makeCompactGeminiCard(usage, shown: entry.shown, now: now)
+                    : makeProviderCard(usage, shown: entry.shown,
+                        multiCodex: multiCodex, multiGemini: multiGemini,
+                        collapsibleBackup: canCompactGemini, now: now)
                 binding = CardBinding(structure: structure, view: built.view, update: built.update)
                 PerfMetrics.count("cardCreate")
                 layoutDirty = true
@@ -838,8 +875,172 @@ final class PanelViewController: NSViewController {
         return box
     }
 
+    static func compactCardTooltip(usage: ProviderUsage, buckets: [UsageBucket], lang: AppLanguage, now: Date) -> String {
+        var lines: [String] = []
+        if let email = usage.accountEmail, !email.isEmpty {
+            lines.append(email)
+        } else {
+            lines.append(usage.rowTitle(multiCodex: false, multiGemini: true, lang: lang))
+        }
+        for b in buckets {
+            let label = Loc.tr(b.label, lang)
+            let pct = "\(Int(b.usedPercent.rounded()))%"
+            let reset = formatReset(b.resetsAt, lang: lang, glyph: true, now: now)
+            lines.append(reset.isEmpty ? "\(label): \(pct)" : "\(label): \(pct) (\(reset))")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private func makeChevronIndicator(symbolName: String) -> NSImageView {
+        let iconView = NSImageView()
+        let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
+        let cfg = NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
+        iconView.image = img?.withSymbolConfiguration(cfg) ?? img
+        iconView.contentTintColor = Theme.textSecondary
+        iconView.setContentHuggingPriority(.required, for: .horizontal)
+        iconView.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return iconView
+    }
+
+    private func makeGeminiActionPillButton(for usage: ProviderUsage) -> PillButton? {
+        guard usage.provider == .gemini,
+              isAiswAvailable,
+              let profile = usage.aiswProfileName, !profile.isEmpty else {
+            return nil
+        }
+        let showSync = usage.isActiveAccount && store.geminiDiscovery.liveMismatch
+        let showSwitch = !usage.isActiveAccount
+        guard showSwitch || showSync else { return nil }
+
+        let isThisSwitching = (store.switchingGeminiProfile == profile)
+        let btn: PillButton
+        if isThisSwitching {
+            btn = PillButton(
+                title: Loc.tr("gemini.action.switching", lang),
+                textColor: Theme.textSecondary,
+                normalBg: Theme.neutralBadgeBg,
+                hoverBg: Theme.neutralBadgeBg,
+                borderColor: nil,
+                target: self,
+                action: #selector(switchGeminiTapped)
+            )
+        } else if showSync {
+            btn = PillButton(
+                title: Loc.tr("gemini.action.sync", lang),
+                textColor: Theme.errorText,
+                normalBg: Theme.errorBg,
+                hoverBg: Theme.errorHoverBg,
+                borderColor: Theme.errorBorder,
+                target: self,
+                action: #selector(switchGeminiTapped)
+            )
+            btn.toolTip = Loc.tr("gemini.mismatch.tooltip", lang)
+        } else {
+            btn = PillButton(
+                title: Loc.tr("gemini.action.switch", lang),
+                textColor: Theme.switchAccent,
+                normalBg: Theme.switchNormalBg,
+                hoverBg: Theme.switchHoverBg,
+                borderColor: Theme.switchBorder,
+                target: self,
+                action: #selector(switchGeminiTapped)
+            )
+        }
+        btn.identifier = NSUserInterfaceItemIdentifier(profile)
+        btn.isEnabled = (store.switchingGeminiProfile == nil)
+        return btn
+    }
+
+    private func makeCompactGeminiCard(_ usage: ProviderUsage, shown: [UsageBucket], now: Date)
+        -> (view: NSView, update: ([UsageBucket], Date) -> Void) {
+        let cardLanguage = lang
+        let slotID = usage.slotID
+        let tile = ProviderTileView(brand: .gemini)
+
+        let shortLabel = usage.localizedAccountLabel(lang)
+        let displayTitle = shortLabel.isEmpty
+            ? usage.rowTitle(multiCodex: false, multiGemini: true, lang: lang)
+            : shortLabel
+        let name = makeStyledProviderTitle(displayTitle)
+        name.maximumNumberOfLines = 1
+        name.cell?.truncatesLastVisibleLine = true
+        name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        name.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+
+        let maxPct = shown.map(\.usedPercent).max() ?? 0
+        let pctText = "\(Int(maxPct.rounded()))%"
+        let pctWeight: NSFont.Weight = maxPct >= 70 ? .semibold : .medium
+        let pctLbl = makeLabel(pctText, size: 12, weight: pctWeight,
+                               color: Self.percentColor(maxPct), mono: true)
+        pctLbl.alignment = .right
+        pctLbl.setContentHuggingPriority(.required, for: .horizontal)
+        pctLbl.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let chevron = makeChevronIndicator(symbolName: "chevron.right")
+
+        var rowViews: [NSView] = [tile, name, spacer, pctLbl, chevron]
+        if let btn = makeGeminiActionPillButton(for: usage) {
+            rowViews.append(btn)
+        }
+
+        let head = NSStackView(views: rowViews)
+        head.orientation = .horizontal
+        head.spacing = 5.5
+        head.alignment = .centerY
+        head.translatesAutoresizingMaskIntoConstraints = false
+        head.heightAnchor.constraint(greaterThanOrEqualToConstant: 20).isActive = true
+
+        let initialTip = Self.compactCardTooltip(usage: usage, buckets: shown, lang: lang, now: now)
+        name.toolTip = initialTip
+        pctLbl.toolTip = initialTip
+
+        let toggleSurface = CompactToggleSurfaceView { [weak self] in
+            self?.toggleCompactSlot(slotID)
+        }
+        toggleSurface.translatesAutoresizingMaskIntoConstraints = false
+        toggleSurface.toolTip = initialTip
+        toggleSurface.addSubview(head)
+
+        let card = AccountCardView(style: .normal)
+        card.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(toggleSurface)
+
+        NSLayoutConstraint.activate([
+            toggleSurface.topAnchor.constraint(equalTo: card.topAnchor),
+            toggleSurface.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+            toggleSurface.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            toggleSurface.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+
+            head.topAnchor.constraint(equalTo: toggleSurface.topAnchor, constant: compactCardInnerVPad),
+            head.bottomAnchor.constraint(equalTo: toggleSurface.bottomAnchor, constant: -compactCardInnerVPad),
+            head.leadingAnchor.constraint(equalTo: toggleSurface.leadingAnchor, constant: cardInnerHPad),
+            head.trailingAnchor.constraint(equalTo: toggleSurface.trailingAnchor, constant: -cardInnerHPad),
+        ])
+
+        return (card, { buckets, date in
+            let newMax = buckets.map(\.usedPercent).max() ?? 0
+            let newPctText = "\(Int(newMax.rounded()))%"
+            if pctLbl.stringValue != newPctText { pctLbl.stringValue = newPctText }
+            let newFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: newMax >= 70 ? .semibold : .medium)
+            if pctLbl.font != newFont { pctLbl.font = newFont }
+            let newColor = Self.percentColor(newMax)
+            if pctLbl.textColor != newColor { pctLbl.textColor = newColor }
+            let newTip = Self.compactCardTooltip(usage: usage, buckets: buckets, lang: cardLanguage, now: date)
+            if toggleSurface.toolTip != newTip {
+                toggleSurface.toolTip = newTip
+                name.toolTip = newTip
+                pctLbl.toolTip = newTip
+            }
+        })
+    }
+
     private func makeProviderCard(_ usage: ProviderUsage, shown: [UsageBucket],
-                                  multiCodex: Bool, multiGemini: Bool, now: Date)
+                                  multiCodex: Bool, multiGemini: Bool,
+                                  collapsibleBackup: Bool = false, now: Date)
         -> (view: NSView, update: ([UsageBucket], Date) -> Void) {
         var bucketUpdates: [String: (UsageBucket, Date) -> Void] = [:]
         var sharedResetLabel: NSTextField?
@@ -920,59 +1121,41 @@ final class PanelViewController: NSViewController {
             sharedResetLabel = resetLbl
         }
 
-        if usage.provider == .gemini,
-           isAiswAvailable,
-           let profile = usage.aiswProfileName, !profile.isEmpty {
-            let showSync = usage.isActiveAccount && store.geminiDiscovery.liveMismatch
-            let showSwitch = !usage.isActiveAccount
-            if showSwitch || showSync {
-                let isThisSwitching = (store.switchingGeminiProfile == profile)
-                let btn: PillButton
-                if isThisSwitching {
-                    btn = PillButton(
-                        title: Loc.tr("gemini.action.switching", lang),
-                        textColor: Theme.textSecondary,
-                        normalBg: Theme.neutralBadgeBg,
-                        hoverBg: Theme.neutralBadgeBg,
-                        borderColor: nil,
-                        target: self,
-                        action: #selector(switchGeminiTapped)
-                    )
-                } else if showSync {
-                    btn = PillButton(
-                        title: Loc.tr("gemini.action.sync", lang),
-                        textColor: Theme.errorText,
-                        normalBg: Theme.errorBg,
-                        hoverBg: Theme.errorHoverBg,
-                        borderColor: Theme.errorBorder,
-                        target: self,
-                        action: #selector(switchGeminiTapped)
-                    )
-                    btn.toolTip = Loc.tr("gemini.mismatch.tooltip", lang)
-                } else {
-                    btn = PillButton(
-                        title: Loc.tr("gemini.action.switch", lang),
-                        textColor: Theme.switchAccent,
-                        normalBg: Theme.switchNormalBg,
-                        hoverBg: Theme.switchHoverBg,
-                        borderColor: Theme.switchBorder,
-                        target: self,
-                        action: #selector(switchGeminiTapped)
-                    )
-                }
-                btn.identifier = NSUserInterfaceItemIdentifier(profile)
-                btn.isEnabled = (store.switchingGeminiProfile == nil)
-                head.addArrangedSubview(btn)
-            }
+        if collapsibleBackup {
+            head.addArrangedSubview(makeChevronIndicator(symbolName: "chevron.down"))
         }
 
-        let col = NSStackView(views: [head])
+        if let btn = makeGeminiActionPillButton(for: usage) {
+            head.addArrangedSubview(btn)
+        }
+
+        let headItem: NSView
+        if collapsibleBackup {
+            let slotID = usage.slotID
+            let wrap = CompactToggleSurfaceView { [weak self] in
+                self?.toggleCompactSlot(slotID)
+            }
+            wrap.translatesAutoresizingMaskIntoConstraints = false
+            head.translatesAutoresizingMaskIntoConstraints = false
+            wrap.addSubview(head)
+            NSLayoutConstraint.activate([
+                head.topAnchor.constraint(equalTo: wrap.topAnchor),
+                head.bottomAnchor.constraint(equalTo: wrap.bottomAnchor),
+                head.leadingAnchor.constraint(equalTo: wrap.leadingAnchor),
+                head.trailingAnchor.constraint(equalTo: wrap.trailingAnchor),
+            ])
+            headItem = wrap
+        } else {
+            headItem = head
+        }
+
+        let col = NSStackView(views: [headItem])
         col.orientation = .vertical
         col.alignment = .leading
         col.spacing = 4
-        col.setCustomSpacing(7, after: head)
+        col.setCustomSpacing(7, after: headItem)
         col.translatesAutoresizingMaskIntoConstraints = false
-        head.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true
+        headItem.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true
 
         if let e = usage.error {
             let errRow = makeErrorRow(e)
@@ -1365,6 +1548,44 @@ final class PanelRootView: NSView {
             return true
         }
         return super.performKeyEquivalent(with: event)
+    }
+}
+
+/// 緊湊備用卡片／手動展開標題列點擊容器：攔截標題與留白點擊以切換展開／收合，
+/// 但放行所有 `NSButton`（如 `[切換]` `PillButton`）維持獨立按鈕事件。
+final class CompactToggleSurfaceView: NSView {
+    private let onToggle: () -> Void
+
+    init(onToggle: @escaping () -> Void) {
+        self.onToggle = onToggle
+        super.init(frame: .zero)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        guard let hit else { return nil }
+        var cur: NSView? = hit
+        while let v = cur, v !== self {
+            if v is NSButton { return hit }
+            cur = v.superview
+        }
+        return self
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        // 接收 mouseDown 以確保後續 mouseUp 送達此視圖
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onToggle()
+        }
+    }
+
+    func performToggleForTest() {
+        onToggle()
     }
 }
 

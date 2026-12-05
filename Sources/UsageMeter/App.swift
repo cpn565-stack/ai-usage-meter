@@ -75,6 +75,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         store.$results
             .sink { [weak self] _ in self?.scheduleTitle() }
             .store(in: &cancellables)
+        store.$geminiDiscovery
+            .sink { [weak self] _ in self?.scheduleTitle() }
+            .store(in: &cancellables)
         Prefs.shared.objectWillChange
             .sink { [weak self] _ in self?.scheduleTitle() }
             .store(in: &cancellables)

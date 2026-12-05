@@ -109,6 +109,10 @@ final class Prefs: ObservableObject {
     @Published var appearanceMode: AppearanceMode {
         didSet { d.set(appearanceMode.rawValue, forKey: "appearanceMode") }
     }
+    /// 多帳號 Gemini 時是否將非使用中且無錯誤的備用帳號精簡收折為單行微卡片（預設關閉）。
+    @Published var compactIdleGeminiCards: Bool {
+        didSet { d.set(compactIdleGeminiCards, forKey: "compactIdleGeminiCards") }
+    }
 
     private init() {
         // Self-test processes must not write the installed app's preference domain.
@@ -145,6 +149,7 @@ final class Prefs: ObservableObject {
         geminiSortOrder = GeminiSortOrder(rawValue: d.string(forKey: "geminiSortOrder") ?? "") ?? .activeThenName
         readAiswKeyringProfiles = d.bool(forKey: "readAiswKeyringProfiles")
         appearanceMode = AppearanceMode(rawValue: d.string(forKey: "appearanceMode") ?? "") ?? .system
+        compactIdleGeminiCards = d.bool(forKey: "compactIdleGeminiCards")
     }
 
     func isProviderEnabled(_ provider: ProviderID) -> Bool {
@@ -189,7 +194,7 @@ final class Prefs: ObservableObject {
         var set = Set(disabledGeminiAccounts)
         if isEnabled { set.remove(accountKey) } else { set.insert(accountKey) }
         disabledGeminiAccounts = Array(set).sorted()
-        if !isEnabled, menuProvider == "gemini:\(accountKey)" {
+        if !isEnabled, menuProvider != UsageStore.activeGeminiMenuID, menuProvider == "gemini:\(accountKey)" {
             menuProvider = "all"
             menuBucketKey = ""
         }
@@ -280,6 +285,7 @@ final class Prefs: ObservableObject {
         var geminiSortOrder: GeminiSortOrder
         var readAiswKeyringProfiles: Bool
         var appearanceMode: AppearanceMode
+        var compactIdleGeminiCards: Bool
     }
 
     func snapshotForTest() -> Snapshot {
@@ -292,7 +298,8 @@ final class Prefs: ObservableObject {
                  disabledGeminiAccounts: disabledGeminiAccounts,
                  geminiSortOrder: geminiSortOrder,
                  readAiswKeyringProfiles: readAiswKeyringProfiles,
-                 appearanceMode: appearanceMode)
+                 appearanceMode: appearanceMode,
+                 compactIdleGeminiCards: compactIdleGeminiCards)
     }
 
     func restoreForTest(_ s: Snapshot) {
@@ -309,6 +316,7 @@ final class Prefs: ObservableObject {
         geminiSortOrder = s.geminiSortOrder
         readAiswKeyringProfiles = s.readAiswKeyringProfiles
         appearanceMode = s.appearanceMode
+        compactIdleGeminiCards = s.compactIdleGeminiCards
     }
 
     /// 測試用:啟用全部 provider,並覆寫各家顯示的 bucket keys。
@@ -316,11 +324,13 @@ final class Prefs: ObservableObject {
     func applyTestDisplay(enabledProviders: [ProviderID], buckets: [ProviderID: [String]],
                           seen: [ProviderID: [String]]? = nil,
                           geminiSortOrder: GeminiSortOrder = .activeThenName,
-                          readAiswKeyringProfiles: Bool = false) {
+                          readAiswKeyringProfiles: Bool = false,
+                          compactIdleGeminiCards: Bool = false) {
         disabledCodexAccounts = []
         disabledGeminiAccounts = []
         self.geminiSortOrder = geminiSortOrder
         self.readAiswKeyringProfiles = readAiswKeyringProfiles
+        self.compactIdleGeminiCards = compactIdleGeminiCards
         disabledProviders = ProviderID.allCases
             .filter { !enabledProviders.contains($0) }
             .map(\.rawValue)

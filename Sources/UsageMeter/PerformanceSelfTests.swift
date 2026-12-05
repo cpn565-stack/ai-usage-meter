@@ -28,6 +28,8 @@ enum PerformanceSelfTests {
         try await testRefresh()
         try await testResetBoundaryWakeup()
         try await testCodexParallelAndShortCircuit()
+        try testCompactCardInteractionAndInPlaceUpdate()
+        try await testLocalStoreWatchersAndFiltering()
         return [
             "✓ Performance: pure preferences, empty/partial fallback and explicit schema migration",
             "✓ Performance: screen geometry, fixed attention budget and adaptive height",
@@ -35,6 +37,8 @@ enum PerformanceSelfTests {
             "✓ Performance: offline parallel fetches, bounded permits, Codex errors and disabled-generation rejection",
             "✓ N07 & N08: Timer.tolerance, resetsAt + 5s single-provider wakeup, manual/grokBot/backoff/60s anti-loop guards",
             "✓ N09 & N10: Codex dual-endpoint async let parallelism, reset-credits short-circuit, backfill and 401 single-refresh retry",
+            "✓ N04: Compact Gemini card click expand/collapse, PillButton hitTest isolation & 50x 0-rebuild value updates",
+            "✓ N05 & N06: LocalStoreWatcher Grok Bot reload, Codex auth.json fingerprint filter, $HOME/fixture guards & FD cleanup",
         ]
     }
 
@@ -605,5 +609,316 @@ enum PerformanceSelfTests {
                    "N10 expected 1 refreshAndPersist and 2 usage calls, got refreshes=\(refreshes) usageCalls=\(totalUsageCalls)")
         try expect(res401.buckets.first?.usedPercent == 34 && res401.planAccessory?.contains("3") == true,
                    "N10 401 retry did not recover usage + reset badge: \(res401)")
+    }
+
+    @MainActor private static func collectTextFields(_ view: NSView) -> [NSTextField] {
+        var out: [NSTextField] = []
+        if let tf = view as? NSTextField { out.append(tf) }
+        for c in view.subviews { out.append(contentsOf: collectTextFields(c)) }
+        return out
+    }
+
+    @MainActor private static func collectButtons(_ view: NSView) -> [NSButton] {
+        var out: [NSButton] = []
+        if let btn = view as? NSButton { out.append(btn) }
+        for c in view.subviews { out.append(contentsOf: collectButtons(c)) }
+        return out
+    }
+
+    @MainActor private static func testCompactCardInteractionAndInPlaceUpdate() throws {
+        let prefs = Prefs.shared
+        let clock = Date()
+        let reset = clock.addingTimeInterval(3600)
+        func geminiSlot(key: String, label: String, pct: Double, active: Bool) -> ProviderUsage {
+            ProviderUsage(
+                provider: .gemini,
+                accountKey: key,
+                accountLabel: label,
+                accountEmail: key,
+                buckets: [
+                    UsageBucket(key: "gemini.5h", label: "gemini.bucket.gemini.5h", usedPercent: pct, resetsAt: reset, defaultOn: true),
+                    UsageBucket(key: "gemini.week", label: "gemini.bucket.gemini.week", usedPercent: max(0, pct - 5), resetsAt: reset, defaultOn: true),
+                    UsageBucket(key: "partner.5h", label: "gemini.bucket.partner.5h", usedPercent: 0, resetsAt: reset, defaultOn: true),
+                ],
+                plan: "Antigravity",
+                error: nil,
+                updatedAt: clock,
+                aiswProfileName: label,
+                isActiveAccount: active,
+                isLiveAccount: active,
+                geminiSource: .aiswFile
+            )
+        }
+
+        let active = geminiSlot(key: "active@example.com", label: "active_p", pct: 24, active: true)
+        var backup1 = geminiSlot(key: "b1@example.com", label: "backup_1", pct: 12, active: false)
+        let backup2 = geminiSlot(key: "b2@example.com", label: "backup_2", pct: 8, active: false)
+
+        prefs.applyTestDisplay(
+            enabledProviders: [.gemini],
+            buckets: [.gemini: ["gemini.5h", "gemini.week", "partner.5h"]],
+            compactIdleGeminiCards: true
+        )
+        prefs.language = .zhHant
+
+        let store = UsageStore(skipInitialRefresh: true)
+        store.replaceResultsForTest([active, backup1, backup2])
+        let panel = PanelViewController(store: store, openSettings: {})
+        panel.aiswInstalledOverrideForTest = true
+        panel.setScreenContentBudget(1200)
+        panel.renderForPerformanceTest(now: clock)
+        panel.view.layoutSubtreeIfNeeded()
+
+        let compactHeight = panel.preferredContentSize.height
+        try expect(panel.isSlotCompactForTest(backup1.slotID) && panel.isSlotCompactForTest(backup2.slotID),
+                   "N04 backup1 & backup2 should start compact")
+
+        guard let card1 = panel.cardForPerformanceTest(slot: backup1.slotID),
+              let cardSuper = card1.superview,
+              let switchBtn = collectButtons(card1).first,
+              let titleField = collectTextFields(card1).first(where: { $0.stringValue.contains("backup_1") }) else {
+            throw Failure(message: "N04 compact card subviews missing")
+        }
+
+        // 1) 點擊 [切換] PillButton 必須命中按鈕本身，絕不誤觸展開
+        let btnPtInSuper = switchBtn.convert(NSPoint(x: switchBtn.bounds.midX, y: switchBtn.bounds.midY), to: cardSuper)
+        let hitOnBtn = card1.hitTest(btnPtInSuper)
+        try expect(hitOnBtn === switchBtn && !(hitOnBtn is CompactToggleSurfaceView),
+                   "N04 clicking [切換] PillButton must hit NSButton directly, got \(String(describing: hitOnBtn))")
+        try expect(panel.isSlotCompactForTest(backup1.slotID), "N04 [切換] hitTest must keep card compact")
+
+        // 2) 點擊標題區域命中 CompactToggleSurfaceView -> 單張展開且面板高度增加
+        let titlePtInSuper = titleField.convert(NSPoint(x: titleField.bounds.midX, y: titleField.bounds.midY), to: cardSuper)
+        guard let expandSurface = card1.hitTest(titlePtInSuper) as? CompactToggleSurfaceView else {
+            throw Failure(message: "N04 title click did not hit CompactToggleSurfaceView")
+        }
+        expandSurface.performToggleForTest()
+        panel.view.layoutSubtreeIfNeeded()
+        let expandedHeight = panel.preferredContentSize.height
+        try expect(!panel.isSlotCompactForTest(backup1.slotID) && panel.isSlotCompactForTest(backup2.slotID),
+                   "N04 clicking backup1 title should expand only backup1")
+        try expect(expandedHeight > compactHeight + 35,
+                   "N04 expanding backup1 should increase panel height (\(compactHeight) -> \(expandedHeight))")
+
+        // 3) 展開態下點擊標題列再收合（且展開態 [切換] 仍獨立不攔截）
+        guard let expandedCard1 = panel.cardForPerformanceTest(slot: backup1.slotID),
+              let expCardSuper = expandedCard1.superview,
+              let expSwitchBtn = collectButtons(expandedCard1).first,
+              let expTitleField = collectTextFields(expandedCard1).first(where: { $0.stringValue.contains("backup_1") }) else {
+            throw Failure(message: "N04 expanded card subviews missing")
+        }
+        let expBtnPt = expSwitchBtn.convert(NSPoint(x: expSwitchBtn.bounds.midX, y: expSwitchBtn.bounds.midY), to: expCardSuper)
+        try expect(expandedCard1.hitTest(expBtnPt) === expSwitchBtn,
+                   "N04 expanded card [切換] button must still receive direct hitTest")
+        let expTitlePt = expTitleField.convert(NSPoint(x: expTitleField.bounds.midX, y: expTitleField.bounds.midY), to: expCardSuper)
+        guard let collapseSurface = expandedCard1.hitTest(expTitlePt) as? CompactToggleSurfaceView else {
+            throw Failure(message: "N04 expanded header click did not hit CompactToggleSurfaceView")
+        }
+        collapseSurface.performToggleForTest()
+        panel.view.layoutSubtreeIfNeeded()
+        try expect(panel.isSlotCompactForTest(backup1.slotID), "N04 second header click should collapse backup1")
+        try expect(abs(panel.preferredContentSize.height - compactHeight) < 1,
+                   "N04 collapsing backup1 should restore compact height")
+
+        // 4) 緊湊態下連續更新 bucket 百分比 50 次 -> cardCreate == 0, panelLayout == 0, 原地更新文字與紅字語意色
+        guard let reCollapsedCard = panel.cardForPerformanceTest(slot: backup1.slotID) else {
+            throw Failure(message: "N04 re-collapsed card missing")
+        }
+        PerfMetrics.resetForTest()
+        for step in 1...50 {
+            backup1.buckets[0].usedPercent = Double(step * 2) // 2% ... 100%
+            store.replaceResultsForTest([active, backup1, backup2])
+            panel.renderForPerformanceTest(now: clock)
+        }
+        let snap = PerfMetrics.snapshot()
+        try expect(snap["cardCreate", default: 0] == 0 &&
+                   snap["barCreate", default: 0] == 0 &&
+                   snap["panelLayout", default: 0] == 0 &&
+                   snap["panelResize", default: 0] == 0,
+                   "N04 50x compact value updates caused structural work: \(snap)")
+        try expect(panel.cardForPerformanceTest(slot: backup1.slotID) === reCollapsedCard,
+                   "N04 compact card view identity must remain stable across 50 value updates")
+        let updatedPctField = collectTextFields(reCollapsedCard).first { $0.stringValue == "100%" }
+        try expect(updatedPctField != nil && updatedPctField?.textColor == Theme.criticalText,
+                   "N04 compact card should update in-place to 100% with criticalText color")
+    }
+
+    private actor AsyncSignal {
+        private var count = 0
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        func signal() {
+            count += 1
+            let current = waiters
+            waiters.removeAll()
+            for w in current { w.resume() }
+        }
+
+        func waitForAtLeast(_ target: Int) async {
+            if count >= target { return }
+            await withCheckedContinuation { cont in
+                if count >= target {
+                    cont.resume()
+                } else {
+                    waiters.append(cont)
+                }
+            }
+        }
+
+        func currentCount() -> Int { count }
+    }
+
+    @MainActor private static func testLocalStoreWatchersAndFiltering() async throws {
+        // Guardrail: skipInitialRefresh == true must start 0 watchers, and $HOME / "/" must be rejected
+        let fixtureStore = UsageStore(skipInitialRefresh: true)
+        try expect(fixtureStore.activeWatcherFDCountForTest == 0, "N05 fixture UsageStore must start 0 watchers")
+        try expect(!DirectoryWatcher.isSafeWatchPath(NSHomeDirectory()), "N05 $HOME root must be forbidden")
+        try expect(!DirectoryWatcher.isSafeWatchPath("/"), "N05 '/' root must be forbidden")
+        try expect(!DirectoryWatcher.isSafeWatchPath(NSTemporaryDirectory()), "N05 temp root must be forbidden")
+
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory.appendingPathComponent("um-localwatch-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        // ── N05: Grok Bot sand-client-persistence watcher (including parent fallback -> child mount + debounce) ──
+        let grokParent = tmpRoot.appendingPathComponent("Library/Application Support/Grok Bot", isDirectory: true)
+        let grokPersistence = grokParent.appendingPathComponent("sand-client-persistence", isDirectory: true)
+        try fm.createDirectory(at: grokParent, withIntermediateDirectories: true)
+
+        func writeGrokBlob(percent: Double, readAt: Double) throws {
+            let key = "sand.client.slice.account.grok%7Cuser1.weekly-usage.cache"
+            let file = grokPersistence.appendingPathComponent(GrokBotProvider.encodePersistenceKey(key) + ".blob")
+            let json = """
+            {"schemaVersion":2,"value":{"kind":"present","reading":{"usage":{"percentUsed":\(percent),"nextResetMs":1893456000000,"grokPlanLabel":"SuperGrok"},"readAtMs":\(readAt)}}}
+            """
+            try Data(json.utf8).write(to: file, options: .atomic)
+        }
+
+        let prefs = Prefs.shared
+        prefs.applyTestDisplay(enabledProviders: [.grokBot, .codex], buckets: [.grokBot: ["week"], .codex: ["5h"]])
+
+        let grokDone = AsyncSignal()
+        let grokFetchCounter = ProviderCallTracker()
+        var grokDeps = UsageStoreDependencies.offline
+        let persistencePath = grokPersistence.path
+        grokDeps.singleFetch = { p in
+            await grokFetchCounter.recordFetch(p)
+            return try GrokBotProvider.load(directory: persistencePath)
+        }
+        let grokStore = UsageStore(skipInitialRefresh: true, dependencies: grokDeps)
+        let grokWatcher = GrokBotStoreWatcher(
+            persistenceDirectory: grokPersistence.path,
+            homeDirectory: tmpRoot.path,
+            debounceSeconds: 0.12,
+            onChange: {
+                Task { @MainActor in
+                    await grokStore.refresh(.grokBot)
+                    await grokDone.signal()
+                }
+            }
+        )
+        grokWatcher.start()
+        defer { grokWatcher.stop() }
+        try expect(grokWatcher.watchedPathCountForTest == 1, "N05 should watch parent Grok Bot dir before persistence dir exists")
+
+        // Create sand-client-persistence & write burst of 2 cache blobs -> debounced to 1 reload with 64%
+        try fm.createDirectory(at: grokPersistence, withIntermediateDirectories: true)
+        try writeGrokBlob(percent: 18, readAt: 100)
+        try writeGrokBlob(percent: 64, readAt: 200)
+
+        await grokDone.waitForAtLeast(1)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let (grokCounts, _) = await grokFetchCounter.snapshot()
+        try expect(grokCounts[.grokBot] == 1, "N05 burst should debounce into 1 .grokBot reload, got \(grokCounts)")
+        try expect(grokStore.usage(slotID: "grokBot")?.buckets.first?.usedPercent == 64,
+                   "N05 Grok Bot percent should update to 64%, got \(String(describing: grokStore.usage(slotID: "grokBot")))")
+        try expect(grokWatcher.watchedPathsForTest == [grokPersistence.standardizedFileURL.path],
+                   "N05 watcher should auto-switch to sand-client-persistence subdir: \(grokWatcher.watchedPathsForTest)")
+        grokWatcher.stop()
+        try expect(grokWatcher.watchedPathCountForTest == 0, "N05 grokWatcher.stop() must close watched FDs")
+
+        // ── N06: Codex .codex watcher ignores history.jsonl, fires once on auth.json change, cleans up all FDs ──
+        let baselineFDs = (try? fm.contentsOfDirectory(atPath: "/dev/fd").count) ?? -1
+        let fakeHome = tmpRoot.appendingPathComponent("codex-home", isDirectory: true)
+        let dotCodex = fakeHome.appendingPathComponent(".codex", isDirectory: true)
+        try fm.createDirectory(at: dotCodex, withIntermediateDirectories: true)
+
+        let jwt1 = try makeCodexJWT(expOffset: 7200, accountId: "acct_n06")
+        let jwt2 = try makeCodexJWT(expOffset: 10800, accountId: "acct_n06")
+        func writeCodexAuthFile(token: String, stamp: String) throws {
+            let root: [String: Any] = [
+                "last_refresh": stamp,
+                "tokens": [
+                    "access_token": token,
+                    "refresh_token": "rt_n06",
+                    "account_id": "acct_n06"
+                ]
+            ]
+            try JSONSerialization.data(withJSONObject: root).write(to: dotCodex.appendingPathComponent("auth.json"), options: .atomic)
+        }
+        try writeCodexAuthFile(token: jwt1, stamp: "2026-12-06T00:00:00Z")
+
+        let codexEvents = AsyncSignal()
+        let codexAPICounter = ProviderCallTracker()
+        let fakeHomePath = fakeHome.path
+        var codexDeps = UsageStoreDependencies.offline
+        codexDeps.codexDiscovery = { CodexProvider.discover(homeDirectory: fakeHomePath) }
+        codexDeps.codexFetch = { acct, _ in
+            await codexAPICounter.recordFetch(.codex)
+            return ProviderUsage(
+                provider: .codex, accountKey: acct.accountId, accountLabel: acct.homeLabel,
+                buckets: [UsageBucket(key: "5h", label: "win.5h", usedPercent: 27, resetsAt: nil)],
+                plan: "Plus", error: nil, updatedAt: Date()
+            )
+        }
+        let codexStore = UsageStore(skipInitialRefresh: true, dependencies: codexDeps)
+        var storePublishes = 0
+        let pubSub = codexStore.$results.dropFirst().sink { _ in storePublishes += 1 }
+        defer { withExtendedLifetime(pubSub) {} }
+
+        let codexWatcher = CodexStoreWatcher(
+            homeDirectory: fakeHome.path,
+            debounceSeconds: 0.12,
+            onAuthChange: {
+                Task { @MainActor in
+                    await codexStore.refresh(.codex)
+                    await codexEvents.signal()
+                }
+            }
+        )
+        codexWatcher.start()
+        defer { codexWatcher.stop() }
+
+        try expect(codexWatcher.watchedPathsForTest == [dotCodex.standardizedFileURL.path],
+                   "N06 CodexStoreWatcher must watch .codex and never watch fakeHome root: \(codexWatcher.watchedPathsForTest)")
+
+        // Step 1: Write unrelated history.jsonl & session.log -> 0 API calls, 0 state publishes
+        try Data(#"{"cmd":"help"}"#.utf8).write(to: dotCodex.appendingPathComponent("history.jsonl"))
+        try Data("log line\n".utf8).write(to: dotCodex.appendingPathComponent("session.log"))
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let (countsAfterNoise, _) = await codexAPICounter.snapshot()
+        let eventsAfterNoise = await codexEvents.currentCount()
+        try expect(eventsAfterNoise == 0 && countsAfterNoise[.codex, default: 0] == 0 && storePublishes == 0,
+                   "N06 unrelated history.jsonl write must trigger 0 Codex refreshes/publishes, got events=\(eventsAfterNoise) counts=\(countsAfterNoise) publishes=\(storePublishes)")
+
+        // Step 2: Modify auth.json -> debounces into 1 Codex refresh
+        try writeCodexAuthFile(token: jwt2, stamp: "2026-12-06T01:00:00Z")
+        await codexEvents.waitForAtLeast(1)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let (countsAfterAuth, _) = await codexAPICounter.snapshot()
+        try expect(countsAfterAuth[.codex] == 1,
+                   "N06 modifying auth.json should trigger exactly 1 Codex refresh, got \(countsAfterAuth)")
+        try expect(codexStore.usage(slotID: "codex:acct_n06")?.buckets.first?.usedPercent == 27,
+                   "N06 Codex slot should update after auth.json change")
+
+        // Step 3: stop() releases all FDs cleanly
+        codexWatcher.stop()
+        try expect(codexWatcher.watchedPathCountForTest == 0, "N06 codexWatcher.stop() must clear all watched paths")
+        let afterFDs = (try? fm.contentsOfDirectory(atPath: "/dev/fd").count) ?? -1
+        if baselineFDs > 0 && afterFDs > 0 {
+            try expect(afterFDs <= baselineFDs + 1,
+                       "N06 FD leak after CodexStoreWatcher.stop(): baseline=\(baselineFDs), after=\(afterFDs)")
+        }
     }
 }
