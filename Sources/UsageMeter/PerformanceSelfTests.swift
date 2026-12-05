@@ -26,11 +26,15 @@ enum PerformanceSelfTests {
         try testHeight()
         try await testRendering()
         try await testRefresh()
+        try await testResetBoundaryWakeup()
+        try await testCodexParallelAndShortCircuit()
         return [
             "✓ Performance: pure preferences, empty/partial fallback and explicit schema migration",
             "✓ Performance: screen geometry, fixed attention budget and adaptive height",
             "✓ Performance: hidden render gate, coalescing, stable card/bar/layer identity and value updates",
-            "✓ Performance: offline parallel fetches, bounded permits, Codex errors and disabled-generation rejection"
+            "✓ Performance: offline parallel fetches, bounded permits, Codex errors and disabled-generation rejection",
+            "✓ N07 & N08: Timer.tolerance, resetsAt + 5s single-provider wakeup, manual/grokBot/backoff/60s anti-loop guards",
+            "✓ N09 & N10: Codex dual-endpoint async let parallelism, reset-credits short-circuit, backfill and 401 single-refresh retry",
         ]
     }
 
@@ -185,7 +189,7 @@ enum PerformanceSelfTests {
         deps.codexDiscovery = { CodexDiscovery(accounts: [codex], skipped: []) }
         deps.geminiDiscovery = { _ in GeminiDiscovery(accounts: [gemini], skipped: []) }
         deps.singleFetch = { try await probe.fetch($0) }
-        deps.codexFetch = { account in
+        deps.codexFetch = { account, _ in
             var usage = try await probe.fetch(.codex)
             usage.accountKey = account.accountId
             return usage
@@ -213,7 +217,7 @@ enum PerformanceSelfTests {
 
         // Exercise the real Codex refresh code with a non-ProviderError result.
         var failureDeps = deps
-        failureDeps.codexFetch = { _ in throw URLError(.timedOut) }
+        failureDeps.codexFetch = { _, _ in throw URLError(.timedOut) }
         let failureStore = UsageStore(skipInitialRefresh: true, dependencies: failureDeps)
         let old = ProviderUsage(provider: .codex, accountKey: codex.accountId, accountLabel: "fixture", buckets: [bucket("5h", 42)], plan: "Business", planAccessory: "×2", error: nil, updatedAt: Date())
         failureStore.replaceResultsForTest([old])
@@ -251,5 +255,355 @@ enum PerformanceSelfTests {
         generationStore.providerSettingsChanged(.claude)
         await job.value
         try expect(generationStore.usage(slotID: "claude")?.buckets.isEmpty == true, "disabled provider was resurrected")
+    }
+
+    private actor ProviderCallTracker {
+        var counts: [ProviderID: Int] = [:]
+        var sleepTargets: [Date] = []
+        func recordFetch(_ p: ProviderID) { counts[p, default: 0] += 1 }
+        func recordSleep(_ d: Date) { sleepTargets.append(d) }
+        func snapshot() -> ([ProviderID: Int], [Date]) { (counts, sleepTargets) }
+    }
+
+    private actor EndpointOverlapProbe {
+        var active = 0
+        var peak = 0
+        var usageCalls = 0
+        var resetCalls = 0
+        var refreshCalls = 0
+
+        func enterUsage() -> Int {
+            active += 1
+            peak = max(peak, active)
+            usageCalls += 1
+            return usageCalls
+        }
+        func exit() { active -= 1 }
+        func enterReset() -> Int {
+            active += 1
+            peak = max(peak, active)
+            resetCalls += 1
+            return resetCalls
+        }
+        func recordRefresh() -> Int {
+            refreshCalls += 1
+            return refreshCalls
+        }
+    }
+
+    private static func makeCodexJWT(expOffset: TimeInterval, accountId: String = "acct_codex") throws -> String {
+        func b64url(_ data: Data) -> String {
+            data.base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+        }
+        let header = try JSONSerialization.data(withJSONObject: ["alg": "RS256", "typ": "JWT"])
+        let payloadObj: [String: Any] = [
+            "exp": Int(Date().addingTimeInterval(expOffset).timeIntervalSince1970),
+            "https://api.openai.com/auth": ["chatgpt_account_id": accountId]
+        ]
+        let payload = try JSONSerialization.data(withJSONObject: payloadObj)
+        return "\(b64url(header)).\(b64url(payload)).sig"
+    }
+
+    @MainActor private static func testResetBoundaryWakeup() async throws {
+        let prefs = Prefs.shared
+        try expect(UsageStore.timerTolerance(for: 600) == 60, "10m tolerance should be 60s")
+        try expect(UsageStore.timerTolerance(for: 1800) == 180, "30m tolerance should be 180s")
+        try expect(UsageStore.timerTolerance(for: 60) == 15, "min tolerance should clamp to 15s")
+
+        let tolStore = UsageStore(skipInitialRefresh: true)
+        defer { tolStore.applyPollIntervalForTest(.manual) }
+        tolStore.applyPollIntervalForTest(.tenMin)
+        try expect(tolStore.timerToleranceForTest == 60, "scheduled 10m Timer.tolerance mismatch")
+        tolStore.applyPollIntervalForTest(.thirtyMin)
+        try expect(tolStore.timerToleranceForTest == 180, "scheduled 30m Timer.tolerance mismatch")
+        tolStore.applyPollIntervalForTest(.manual)
+        try expect(tolStore.timerToleranceForTest == nil, "manual mode must have nil timer")
+
+        // N07: thirtyMin interval + high-usage bucket at now + 20s -> candidate is (provider, resetsAt + 5s)
+        // and firing refreshes ONLY that single provider.
+        let baseNow = Date(timeIntervalSince1970: 1_800_000_000)
+        let tracker = ProviderCallTracker()
+        var deps = UsageStoreDependencies.offline
+        deps.now = { baseNow }
+        deps.sleepUntil = { target in
+            await tracker.recordSleep(target)
+            if target > baseNow.addingTimeInterval(30) {
+                try await Task.sleep(nanoseconds: 5_000_000_000)
+            }
+        }
+        deps.singleFetch = { p in
+            await tracker.recordFetch(p)
+            return ProviderUsage(
+                provider: p,
+                buckets: [UsageBucket(key: "5h", label: "win.5h", usedPercent: 0, resetsAt: baseNow.addingTimeInterval(5 * 3600))],
+                plan: "Pro", error: nil, updatedAt: baseNow.addingTimeInterval(25)
+            )
+        }
+        deps.codexDiscovery = {
+            CodexDiscovery(accounts: [CodexAccount(accountId: "c1", email: nil, planHint: nil, homePath: "/fixture", homeLabel: "default", isDefault: true, lastRefresh: .distantPast)], skipped: [])
+        }
+        deps.codexFetch = { acct, _ in
+            await tracker.recordFetch(.codex)
+            return ProviderUsage(provider: .codex, accountKey: acct.accountId, buckets: [], plan: nil, error: nil, updatedAt: baseNow)
+        }
+        deps.geminiDiscovery = { _ in
+            GeminiDiscovery(accounts: [GeminiAccount(accountKey: "g1", email: nil, profileName: "g1", displayLabel: "g1", aiswProfileName: nil, source: .aiswFile, secretPath: "/fixture", isActive: true, isLiveActive: false, secretModified: .distantPast)], skipped: [])
+        }
+        deps.geminiFetch = { _, _ in
+            await tracker.recordFetch(.gemini)
+            return ProviderUsage(provider: .gemini, accountKey: "g1", buckets: [], plan: nil, error: nil, updatedAt: baseNow)
+        }
+
+        prefs.applyTestDisplay(enabledProviders: ProviderID.allCases, buckets: [
+            .claude: ["5h"], .codex: ["5h"], .gemini: ["5h"], .grok: ["week"], .grokBot: ["week"]
+        ])
+        prefs.pollInterval = .thirtyMin
+        prefs.menuProvider = "all"
+        prefs.menuBucketKey = ""
+
+        let store = UsageStore(skipInitialRefresh: true, dependencies: deps)
+        let claudeSoon = ProviderUsage(
+            provider: .claude,
+            buckets: [UsageBucket(key: "5h", label: "win.5h", usedPercent: 95, resetsAt: baseNow.addingTimeInterval(20))],
+            plan: "Pro", error: nil, updatedAt: baseNow
+        )
+        let grokLater = ProviderUsage(
+            provider: .grok,
+            buckets: [UsageBucket(key: "week", label: "win.week", usedPercent: 80, resetsAt: baseNow.addingTimeInterval(600))],
+            plan: "SuperGrok", error: nil, updatedAt: baseNow
+        )
+        let grokBotSoon = ProviderUsage(
+            provider: .grokBot,
+            buckets: [UsageBucket(key: "week", label: "win.week", usedPercent: 99, resetsAt: baseNow.addingTimeInterval(5))],
+            plan: "SuperGrok", error: nil, updatedAt: baseNow
+        )
+        store.replaceResultsForTest([claudeSoon, grokLater, grokBotSoon])
+        store.lastRefresh = baseNow
+
+        let cand = store.nextResetWakeupCandidate(now: baseNow)
+        try expect(cand?.provider == .claude && cand?.fireDate == baseNow.addingTimeInterval(25),
+                   "N07 candidate should pick .claude at resetsAt+5s (ignoring earlier .grokBot), got \(String(describing: cand))")
+
+        // Execute wakeup task and verify ONLY .claude is refreshed (and next wakeup chains to .grok at +605s without firing yet)
+        store.allowResetWakeupInFixtureForTest = true
+        store.scheduleNextResetWakeupIfNeeded(now: baseNow)
+        await store.awaitResetRefreshTaskForTest()
+        let (counts, sleeps) = await tracker.snapshot()
+        try expect(sleeps.first == baseNow.addingTimeInterval(25), "N07 sleep target mismatch: \(sleeps)")
+        try expect(counts == [.claude: 1], "N07 wakeup must refresh only .claude, got \(counts)")
+        try expect(store.usage(slotID: "claude")?.buckets.first?.usedPercent == 0, "N07 .claude should update to 0% after wakeup")
+        store.allowResetWakeupInFixtureForTest = false
+        store.scheduleNextResetWakeupIfNeeded(now: baseNow)
+
+        // N08: guard boundaries (manual, grokBot-only, backoffUntil, routine nextRefresh, 60s anti-loop cooldown)
+        let guardStore = UsageStore(skipInitialRefresh: true, dependencies: deps)
+        guardStore.replaceResultsForTest([claudeSoon, grokBotSoon])
+        guardStore.lastRefresh = baseNow
+
+        prefs.pollInterval = .manual
+        try expect(guardStore.nextResetWakeupCandidate(now: baseNow) == nil, "N08 manual mode must never schedule reset wakeup")
+        prefs.pollInterval = .thirtyMin
+
+        // Only grokBot has high usage -> nil
+        guardStore.replaceResultsForTest([grokBotSoon])
+        guardStore.lastRefresh = baseNow
+        try expect(guardStore.nextResetWakeupCandidate(now: baseNow) == nil, "N08 .grokBot must be excluded from reset wakeup")
+
+        // Backoff active on claude -> nil
+        guardStore.replaceResultsForTest([claudeSoon])
+        guardStore.lastRefresh = baseNow
+        guardStore.setBackoffForTest(slot: "claude", until: baseNow.addingTimeInterval(120))
+        try expect(guardStore.nextResetWakeupCandidate(now: baseNow) == nil, "N08 slot inside backoffUntil must not schedule")
+        guardStore.setBackoffForTest(slot: "claude", until: nil)
+
+        // Routine nextRefresh arrives before fireDate -> nil
+        let claudeFar = ProviderUsage(
+            provider: .claude,
+            buckets: [UsageBucket(key: "5h", label: "win.5h", usedPercent: 95, resetsAt: baseNow.addingTimeInterval(1900))],
+            plan: "Pro", error: nil, updatedAt: baseNow
+        )
+        guardStore.replaceResultsForTest([claudeFar])
+        guardStore.lastRefresh = baseNow
+        try expect(guardStore.nextResetWakeupCandidate(now: baseNow) == nil, "N08 should skip when routine nextRefresh arrives first")
+
+        // 60s cooldown anti-loop protection:
+        // 1) Stale un-advanced resetsAt <= now -> nil
+        guardStore.replaceResultsForTest([claudeSoon])
+        guardStore.lastRefresh = baseNow
+        let afterReset = baseNow.addingTimeInterval(25)
+        try expect(guardStore.nextResetWakeupCandidate(now: afterReset) == nil, "N08 past/unadvanced resetsAt must not reschedule")
+        // 2) Slightly-ahead resetsAt right after a recent trigger (10s ago) -> pushed to lastTriggered + 60s
+        let lastTrig = baseNow.addingTimeInterval(-10)
+        guardStore.recordResetTriggerForTest(provider: .claude, at: lastTrig)
+        let throttled = guardStore.nextResetWakeupCandidate(now: baseNow)
+        try expect(throttled?.provider == .claude && throttled?.fireDate == lastTrig.addingTimeInterval(60),
+                   "N08 60s cooldown should push fireDate to lastTriggered+60s, got \(String(describing: throttled))")
+    }
+
+    @MainActor private static func findCheckbox(in view: NSView, title: String) -> NSButton? {
+        if let btn = view as? NSButton, btn.title == title { return btn }
+        for sub in view.subviews {
+            if let found = findCheckbox(in: sub, title: title) { return found }
+        }
+        return nil
+    }
+
+    @MainActor private static func testCodexParallelAndShortCircuit() async throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("um-codex-opt05-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let validJWT = try makeCodexJWT(expOffset: 7200)
+        let refreshedJWT = try makeCodexJWT(expOffset: 10800)
+        let authURL = tmpDir.appendingPathComponent("auth.json")
+        let seedAuth: [String: Any] = [
+            "tokens": [
+                "access_token": validJWT,
+                "refresh_token": "rt_initial",
+                "account_id": "acct_codex"
+            ]
+        ]
+        try JSONSerialization.data(withJSONObject: seedAuth).write(to: authURL)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: authURL.path)
+
+        let account = CodexAccount(
+            accountId: "acct_codex",
+            email: "codex@example.com",
+            planHint: "team",
+            homePath: tmpDir.path,
+            homeLabel: "default",
+            isDefault: true,
+            lastRefresh: Date()
+        )
+        let usageBody = Data("""
+        {
+          "plan_type": "team",
+          "rate_limit": {
+            "primary_window": {"used_percent": 34, "limit_window_seconds": 18000, "reset_at": 1800018000}
+          }
+        }
+        """.utf8)
+        let creditsBody = Data("""
+        {
+          "available_count": 3,
+          "credits": [
+            {"status": "available", "expires_at": "2026-12-20T00:00:00Z"}
+          ]
+        }
+        """.utf8)
+
+        // N09(a): includeResetCredits = true -> parallel overlap == 2, total duration < 150ms, badge present
+        let probeTrue = EndpointOverlapProbe()
+        let t0 = Date()
+        let resTrue = try await CodexProvider.fetch(
+            account: account,
+            includeResetCredits: true,
+            usageCaller: { _, _ in
+                _ = await probeTrue.enterUsage()
+                defer { Task { await probeTrue.exit() } }
+                try await Task.sleep(nanoseconds: 80_000_000)
+                return (200, usageBody)
+            },
+            resetCreditsCaller: { _, _ in
+                _ = await probeTrue.enterReset()
+                defer { Task { await probeTrue.exit() } }
+                try await Task.sleep(nanoseconds: 80_000_000)
+                return (200, creditsBody)
+            }
+        )
+        let elapsedTrue = Date().timeIntervalSince(t0)
+        let peakTrue = await probeTrue.peak
+        let resetCallsTrue = await probeTrue.resetCalls
+        try expect(peakTrue == 2, "N09 expected peak overlap == 2 for parallel Codex endpoints, got \(peakTrue)")
+        try expect(elapsedTrue < 0.155, "N09 parallel Codex fetch took \(String(format: "%.3f", elapsedTrue))s (expected < 0.155s)")
+        try expect(resetCallsTrue == 1 && resTrue.planAccessory?.contains("3") == true,
+                   "N09 reset credits badge missing: \(String(describing: resTrue.planAccessory))")
+
+        // N09(b): includeResetCredits = false -> resetCreditsCaller called 0 times, planAccessory == nil
+        let probeFalse = EndpointOverlapProbe()
+        let resFalse = try await CodexProvider.fetch(
+            account: account,
+            includeResetCredits: false,
+            usageCaller: { _, _ in
+                _ = await probeFalse.enterUsage()
+                return (200, usageBody)
+            },
+            resetCreditsCaller: { _, _ in
+                _ = await probeFalse.enterReset()
+                return (200, creditsBody)
+            }
+        )
+        let resetCallsFalse = await probeFalse.resetCalls
+        try expect(resetCallsFalse == 0 && resFalse.planAccessory == nil,
+                   "N09 short-circuit failed: resetCalls=\(resetCallsFalse), accessory=\(String(describing: resFalse.planAccessory))")
+
+        // Settings backfill when toggling showCodexResetCredits false -> true while planAccessory == nil
+        let prefs = Prefs.shared
+        prefs.applyTestDisplay(enabledProviders: [.codex], buckets: [.codex: ["5h"]])
+        prefs.language = .en
+        prefs.showCodexResetCredits = false
+        let backfillProbe = EndpointOverlapProbe()
+        var backfillDeps = UsageStoreDependencies.offline
+        backfillDeps.codexDiscovery = { CodexDiscovery(accounts: [account], skipped: []) }
+        backfillDeps.codexFetch = { acct, inc in
+            if inc { _ = await backfillProbe.enterReset() }
+            return ProviderUsage(
+                provider: .codex, accountKey: acct.accountId, accountLabel: acct.homeLabel,
+                buckets: [UsageBucket(key: "5h", label: "win.5h", usedPercent: 34, resetsAt: nil)],
+                plan: "Business", planAccessory: inc ? "×3 · 12/20" : nil, error: nil, updatedAt: Date()
+            )
+        }
+        let backfillStore = UsageStore(skipInitialRefresh: true, dependencies: backfillDeps)
+        await backfillStore.refresh(.codex)
+        try expect(backfillStore.usage(slotID: "codex:acct_codex")?.planAccessory == nil, "initial accessory should be nil")
+        let wc = SettingsWindowController(store: backfillStore)
+        defer { wc.close() }
+        guard let cv = wc.window?.contentView,
+              let cb = findCheckbox(in: cv, title: Loc.tr("codex.reset.show", .en)) else {
+            throw Failure(message: "codex.reset.show checkbox not found in SettingsWindowController")
+        }
+        cb.performClick(nil)
+        await backfillStore.awaitSettingsRefreshForTest(.codex)
+        try expect(prefs.showCodexResetCredits == true, "checkbox click should set showCodexResetCredits = true")
+        try expect(backfillStore.usage(slotID: "codex:acct_codex")?.planAccessory == "×3 · 12/20",
+                   "toggling showCodexResetCredits true should backfill planAccessory")
+
+        // N10: First callUsage returns 401 -> 1 refreshAndPersist -> retry returns both usage & reset badge
+        let probe401 = EndpointOverlapProbe()
+        let res401 = try await CodexProvider.fetch(
+            account: account,
+            includeResetCredits: true,
+            usageCaller: { tok, _ in
+                let callNum = await probe401.enterUsage()
+                if callNum == 1 { return (401, Data()) }
+                if tok != refreshedJWT { throw Failure(message: "retry must use refreshed token") }
+                return (200, usageBody)
+            },
+            resetCreditsCaller: { tok, _ in
+                let callNum = await probe401.enterReset()
+                if callNum == 1 { return (401, Data()) }
+                if tok != refreshedJWT { throw Failure(message: "reset retry must use refreshed token") }
+                return (200, creditsBody)
+            },
+            postToken: { _, _, _ in
+                _ = await probe401.recordRefresh()
+                let resp: [String: Any] = [
+                    "access_token": refreshedJWT,
+                    "refresh_token": "rt_rotated",
+                    "expires_in": 7200
+                ]
+                return (200, try JSONSerialization.data(withJSONObject: resp))
+            }
+        )
+        let refreshes = await probe401.refreshCalls
+        let totalUsageCalls = await probe401.usageCalls
+        try expect(refreshes == 1 && totalUsageCalls == 2,
+                   "N10 expected 1 refreshAndPersist and 2 usage calls, got refreshes=\(refreshes) usageCalls=\(totalUsageCalls)")
+        try expect(res401.buckets.first?.usedPercent == 34 && res401.planAccessory?.contains("3") == true,
+                   "N10 401 retry did not recover usage + reset badge: \(res401)")
     }
 }

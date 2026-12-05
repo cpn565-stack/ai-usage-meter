@@ -152,7 +152,8 @@ if CommandLine.arguments.contains("--once") {
         }
         for p in ProviderID.allCases {
             if p == .codex {
-                let usages = await CodexProvider.fetchAll()
+                let showCodexReset = await MainActor.run { Prefs.shared.showCodexResetCredits }
+                let usages = await CodexProvider.fetchAll(includeResetCredits: showCodexReset)
                 let multi = usages.filter { !$0.accountKey.isEmpty }.count > 1
                 for u in usages { await printUsage(u, multiCodex: multi) }
             } else if p == .gemini {

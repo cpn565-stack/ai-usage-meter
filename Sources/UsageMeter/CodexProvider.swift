@@ -34,7 +34,8 @@ enum CodexProvider {
         return (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
     }
 
-    typealias TokenRequester = (_ url: String, _ headers: [String: String], _ body: [String: Any]) async throws -> (Int, Data)
+    typealias TokenRequester = @Sendable (_ url: String, _ headers: [String: String], _ body: [String: Any]) async throws -> (Int, Data)
+    typealias EndpointCaller = @Sendable (_ token: String, _ accountId: String) async throws -> (Int, Data)
 
     /// 解 JWT 的 exp(秒)，相容整數與浮點型別。
     static func jwtExpiry(_ token: String) -> Date? {
@@ -282,10 +283,10 @@ enum CodexProvider {
         try await Net.get(resetCreditsURL, headers: apiHeaders(token, accountId))
     }
 
-    static func fetch() async throws -> ProviderUsage {
+    static func fetch(includeResetCredits: Bool = true) async throws -> ProviderUsage {
         let accounts = await BlockingDiscovery.run { discoverAccounts() }
         if let account = accounts.first(where: \.isDefault) ?? accounts.first {
-            return try await fetch(account: account)
+            return try await fetch(account: account, includeResetCredits: includeResetCredits)
         }
         return try await fetch(account: CodexAccount(
             accountId: "",
@@ -295,10 +296,10 @@ enum CodexProvider {
             homeLabel: "default",
             isDefault: true,
             lastRefresh: .distantPast
-        ))
+        ), includeResetCredits: includeResetCredits)
     }
 
-    static func fetchAll(accounts: [CodexAccount]? = nil) async -> [ProviderUsage] {
+    static func fetchAll(accounts: [CodexAccount]? = nil, includeResetCredits: Bool = true) async -> [ProviderUsage] {
         let list = accounts ?? discoverAccounts()
         if list.isEmpty {
             var empty = ProviderUsage.empty(.codex)
@@ -310,7 +311,7 @@ enum CodexProvider {
             for (index, account) in list.enumerated() {
                 group.addTask {
                     do {
-                        return (index, try await fetch(account: account))
+                        return (index, try await fetch(account: account, includeResetCredits: includeResetCredits))
                     } catch let error as ProviderError {
                         return (index, failed(account: account, message: error.errorDescription ?? "\(error)"))
                     } catch {
@@ -324,7 +325,13 @@ enum CodexProvider {
         }
     }
 
-    static func fetch(account: CodexAccount) async throws -> ProviderUsage {
+    static func fetch(
+        account: CodexAccount,
+        includeResetCredits: Bool = true,
+        usageCaller: @escaping EndpointCaller = { token, accountId in try await callUsage(token, accountId) },
+        resetCreditsCaller: @escaping EndpointCaller = { token, accountId in try await callResetCredits(token, accountId) },
+        postToken: @escaping TokenRequester = { url, headers, body in try await Net.postJSON(url, headers: headers, body: body) }
+    ) async throws -> ProviderUsage {
         let path = account.authPath
         var auth = try await BlockingDiscovery.runThrowing { try loadAuth(path: path) }
         var token = (auth.tokens["access_token"] as? String) ?? ""
@@ -332,14 +339,39 @@ enum CodexProvider {
             ?? account.accountId
         let expired = token.isEmpty || (jwtExpiry(token).map { $0 <= Date().addingTimeInterval(300) } ?? true)
         if expired {   // 快過期 → 主動續期(Codex.app 沒幫忙時)
-            (token, auth) = try await refreshAndPersist(auth, path: path)
+            (token, auth) = try await refreshAndPersist(auth, path: path, postToken: postToken)
         }
 
-        var (code, body) = try await callUsage(token, accountId)
-        if code == 401 {   // token 意外失效 → 續期一次重試
-            (token, auth) = try await refreshAndPersist(auth, path: path)
-            (code, body) = try await callUsage(token, accountId)
+        let code: Int
+        let body: Data
+        var resetResponse: (Int, Data)? = nil
+
+        if includeResetCredits {
+            let initialToken = token
+            async let usageCall = usageCaller(initialToken, accountId)
+            async let resetCall: (Int, Data)? = try? resetCreditsCaller(initialToken, accountId)
+            let firstUsage = try await usageCall
+            let firstReset = await resetCall
+            if firstUsage.0 == 401 {   // token 意外失效 → 續期一次後再次並行重試
+                (token, auth) = try await refreshAndPersist(auth, path: path, postToken: postToken)
+                let refreshedToken = token
+                async let retryUsage = usageCaller(refreshedToken, accountId)
+                async let retryReset: (Int, Data)? = try? resetCreditsCaller(refreshedToken, accountId)
+                (code, body) = try await retryUsage
+                resetResponse = await retryReset
+            } else {
+                (code, body) = firstUsage
+                resetResponse = firstReset
+            }
+        } else {
+            var singleUsage = try await usageCaller(token, accountId)
+            if singleUsage.0 == 401 {
+                (token, auth) = try await refreshAndPersist(auth, path: path, postToken: postToken)
+                singleUsage = try await usageCaller(token, accountId)
+            }
+            (code, body) = singleUsage
         }
+
         if code == 429 { throw ProviderError.rateLimited }
         if code == 401 { throw ProviderError.tokenExpired }
         guard code == 200 else { throw ProviderError.http(code) }
@@ -352,12 +384,14 @@ enum CodexProvider {
             usage.plan = displayPlan(account.planHint)
         }
 
-        // 手動重置：獨立端點有到期日；失敗時仍保留 usage 內的 available_count（無日期）
-        if let (rc, rbody) = try? await callResetCredits(token, accountId), rc == 200 {
-            let info = parseResetCredits(rbody)
-            usage.planAccessory = formatResetAccessory(count: info.count, earliest: info.earliest)
-        } else if usage.planAccessory == nil {
-            // parseUsageResponse 可能已從 usage JSON 填了 count-only accessory
+        if includeResetCredits {
+            // 手動重置：獨立端點有到期日；失敗或非 200 時仍保留 usage 內的 available_count（若有）
+            if let (rc, rbody) = resetResponse, rc == 200 {
+                let info = parseResetCredits(rbody)
+                usage.planAccessory = formatResetAccessory(count: info.count, earliest: info.earliest)
+            }
+        } else {
+            usage.planAccessory = nil
         }
 
         return usage

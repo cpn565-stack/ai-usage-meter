@@ -6,7 +6,9 @@ import AppKit
 func fetchProvider(_ p: ProviderID) async throws -> ProviderUsage {
     switch p {
     case .claude: return try await ClaudeProvider.fetch()
-    case .codex:  return try await CodexProvider.fetch()
+    case .codex:
+        let includeReset = await MainActor.run { Prefs.shared.showCodexResetCredits }
+        return try await CodexProvider.fetch(includeResetCredits: includeReset)
     case .gemini: return try await GeminiProvider.fetch()
     case .grok:    return try await GrokProvider.fetch()
     case .grokBot: return try await GrokBotProvider.fetch()
@@ -38,6 +40,11 @@ final class UsageStore: ObservableObject {
     private var aiswWatcher: AiswWatcher?
     private var wakeObserver: NSObjectProtocol?
     private var wakeTask: Task<Void, Never>?
+    private var resetRefreshTask: Task<Void, Never>?
+    private var scheduledResetTarget: (provider: ProviderID, fireDate: Date)?
+    private var lastResetTriggeredAt: [ProviderID: Date] = [:]
+    private var settingsRefreshTasks: [ProviderID: Task<Void, Never>] = [:]
+    var allowResetWakeupInFixtureForTest = false
     private var backoffUntil: [String: Date] = [:]
     private var backoffStep: [String: TimeInterval] = [:]
     private var inFlightProviders = Set<ProviderID>()
@@ -95,12 +102,24 @@ final class UsageStore: ObservableObject {
             Prefs.shared.$pollInterval
                 .sink { [weak self] iv in self?.reschedule(iv) }
                 .store(in: &cancellables)
+            Prefs.shared.$menuProvider
+                .sink { [weak self] _ in
+                    Task { @MainActor [weak self] in self?.scheduleNextResetWakeupIfNeeded() }
+                }
+                .store(in: &cancellables)
+            Prefs.shared.$menuBucketKey
+                .sink { [weak self] _ in
+                    Task { @MainActor [weak self] in self?.scheduleNextResetWakeupIfNeeded() }
+                }
+                .store(in: &cancellables)
         }
     }
 
     deinit {
         timer?.invalidate()
         wakeTask?.cancel()
+        resetRefreshTask?.cancel()
+        for task in settingsRefreshTasks.values { task.cancel() }
         credentialPreparation?.cancel()
         codexDiscoveryTask?.cancel()
         aiswWatcher?.stop()
@@ -199,13 +218,26 @@ final class UsageStore: ObservableObject {
         if aiswAvailable != available { aiswAvailable = available }
     }
 
+    static func timerTolerance(for seconds: TimeInterval) -> TimeInterval {
+        min(max(seconds * 0.1, 15), 180)
+    }
+
+    var timerToleranceForTest: TimeInterval? { timer?.tolerance }
+
+    func applyPollIntervalForTest(_ iv: PollInterval) {
+        reschedule(iv)
+    }
+
     private func reschedule(_ iv: PollInterval) {
         timer?.invalidate()
         timer = nil
+        defer { scheduleNextResetWakeupIfNeeded(pollIntervalOverride: iv) }
         guard let secs = iv.seconds else { return }   // 手動:不排程
-        timer = Timer.scheduledTimer(withTimeInterval: secs, repeats: true) { [weak self] _ in
+        let t = Timer.scheduledTimer(withTimeInterval: secs, repeats: true) { [weak self] _ in
             Task { await self?.refreshAll() }
         }
+        t.tolerance = Self.timerTolerance(for: secs)
+        timer = t
     }
 
     func refreshAll() async {
@@ -223,6 +255,7 @@ final class UsageStore: ObservableObject {
                 roundAttempts.values.allSatisfy { $0.total > 0 && $0.total == $0.transportFailures }
             lastRefresh = Date()
             isRefreshing = false
+            scheduleNextResetWakeupIfNeeded()
             let waiters = roundWaiters
             roundWaiters.removeAll()
             for waiter in waiters { waiter.resume() }
@@ -245,10 +278,20 @@ final class UsageStore: ObservableObject {
         providerEpoch[p, default: 0] += 1
         if !Prefs.shared.isProviderEnabled(p) {
             pendingProviderRefresh.remove(p)
+            settingsRefreshTasks[p]?.cancel()
+            settingsRefreshTasks[p] = nil
             disableProvider(p)
         } else {
-            Task { await refresh(p) }
+            scheduleNextResetWakeupIfNeeded()
+            settingsRefreshTasks[p] = Task { [weak self] in
+                await self?.refresh(p)
+            }
         }
+    }
+
+    func awaitSettingsRefreshForTest(_ p: ProviderID) async {
+        let task = settingsRefreshTasks[p]
+        await task?.value
     }
 
     private func epoch(for p: ProviderID) -> Int { providerEpoch[p, default: 0] }
@@ -492,6 +535,7 @@ final class UsageStore: ObservableObject {
         }
         commitResults(next)
 
+        let includeReset = Prefs.shared.showCodexResetCredits
         await withTaskGroup(of: (String, ProviderUsage, Result<ProviderUsage, Error>).self) { group in
             for account in wanted {
                 let slot = CodexProvider.placeholder(account).slotID
@@ -503,7 +547,7 @@ final class UsageStore: ObservableObject {
                         let usage = try await providerGate.run {
                             try await globalGate.run {
                                 guard await self.accepts(.codex, epoch: epoch) else { throw CancellationError() }
-                                return try await fetch(account)
+                                return try await fetch(account, includeReset)
                             }
                         }
                         return (slot, CodexProvider.placeholder(account), .success(usage))
@@ -805,6 +849,10 @@ final class UsageStore: ObservableObject {
             backoffUntil[p.rawValue] = nil
             backoffStep[p.rawValue] = nil
         }
+        if scheduledResetTarget?.provider == p {
+            cancelResetWakeup()
+        }
+        scheduleNextResetWakeupIfNeeded()
     }
 
     private func applyFailure(slot: String, provider: ProviderID, existing: ProviderUsage, error: ProviderError) {
@@ -833,6 +881,7 @@ final class UsageStore: ObservableObject {
         }
         results = next
         PerfMetrics.count("resultsCommit")
+        scheduleNextResetWakeupIfNeeded()
     }
 
     private func commitResult(_ usage: ProviderUsage?, slot: String) {
@@ -1018,6 +1067,146 @@ final class UsageStore: ObservableObject {
     var nextRefresh: Date? {
         guard let secs = Prefs.shared.pollInterval.seconds, let last = lastRefresh else { return nil }
         return last.addingTimeInterval(secs)
+    }
+
+    // MARK: - Reset-Boundary Wakeup (OPT-04)
+
+    func setBackoffForTest(slot: String, until: Date?) {
+        backoffUntil[slot] = until
+    }
+
+    func recordResetTriggerForTest(provider: ProviderID, at date: Date) {
+        lastResetTriggeredAt[provider] = date
+    }
+
+    func awaitResetRefreshTaskForTest() async {
+        let task = resetRefreshTask
+        await task?.value
+    }
+
+    private func cancelResetWakeup() {
+        resetRefreshTask?.cancel()
+        resetRefreshTask = nil
+        scheduledResetTarget = nil
+    }
+
+    private func isUsageIncludedInMenuAll(_ usage: ProviderUsage) -> Bool {
+        Prefs.shared.isProviderEnabled(usage.provider)
+    }
+
+    private func menuTargetUsage(for mp: String) -> ProviderUsage? {
+        results[mp]
+    }
+
+    private func bucketDrivesMenuBar(_ bucket: UsageBucket, usage: ProviderUsage) -> Bool {
+        guard bucket.usedPercent > 0 else { return false }
+        let prefs = Prefs.shared
+        let mp = prefs.menuProvider
+        if mp == "all" {
+            guard isUsageIncludedInMenuAll(usage), let maxPct = menuBarPercent else { return false }
+            return bucket.usedPercent == maxPct
+        } else if mp.hasPrefix("codex:") || mp.hasPrefix("gemini:") {
+            guard let target = menuTargetUsage(for: mp), target.slotID == usage.slotID else { return false }
+            let enabled = enabledBuckets(for: target)
+            if !prefs.menuBucketKey.isEmpty, enabled.contains(where: { $0.key == prefs.menuBucketKey }) {
+                return bucket.key == prefs.menuBucketKey
+            }
+            guard let maxPct = enabled.map(\.usedPercent).max() else { return false }
+            return bucket.usedPercent == maxPct
+        } else if let p = ProviderID(rawValue: mp), usage.provider == p {
+            let allBuckets = enabledBuckets(p)
+            let multi = (p == .codex && visibleCodexCount > 1) || (p == .gemini && visibleGeminiCount > 1)
+            if !multi, !prefs.menuBucketKey.isEmpty, allBuckets.contains(where: { $0.key == prefs.menuBucketKey }) {
+                return bucket.key == prefs.menuBucketKey
+            }
+            guard let maxPct = allBuckets.map(\.usedPercent).max() else { return false }
+            return bucket.usedPercent == maxPct
+        }
+        return false
+    }
+
+    func nextResetWakeupCandidate(now: Date? = nil, pollIntervalOverride: PollInterval? = nil) -> (provider: ProviderID, fireDate: Date)? {
+        let currentNow = now ?? dependencies.now()
+        let interval = pollIntervalOverride ?? Prefs.shared.pollInterval
+        guard interval != .manual else { return nil }
+
+        var earliestByProvider: [ProviderID: Date] = [:]
+        for (slot, usage) in results {
+            let p = usage.provider
+            guard p != .grokBot, Prefs.shared.isProviderEnabled(p) else { continue }
+            if p == .codex, !usage.accountKey.isEmpty, !Prefs.shared.isCodexAccountEnabled(usage.accountKey) { continue }
+            if p == .gemini, !usage.accountKey.isEmpty, !Prefs.shared.isGeminiAccountEnabled(usage.accountKey) { continue }
+            if let until = backoffUntil[slot], until > currentNow { continue }
+
+            let buckets = enabledBuckets(for: usage)
+            for b in buckets {
+                guard let resetsAt = b.resetsAt, resetsAt > currentNow else { continue }
+                guard b.usedPercent >= 50 || bucketDrivesMenuBar(b, usage: usage) else { continue }
+                var fireDate = resetsAt.addingTimeInterval(5.0)
+                if let lastTriggered = lastResetTriggeredAt[p], currentNow.timeIntervalSince(lastTriggered) < 60 {
+                    fireDate = max(fireDate, lastTriggered.addingTimeInterval(60.0))
+                }
+                if let cur = earliestByProvider[p] {
+                    if fireDate < cur { earliestByProvider[p] = fireDate }
+                } else {
+                    earliestByProvider[p] = fireDate
+                }
+            }
+        }
+
+        guard let best = earliestByProvider.min(by: { a, b in
+            if a.value != b.value { return a.value < b.value }
+            return a.key.rawValue < b.key.rawValue
+        }) else {
+            return nil
+        }
+
+        if let secs = interval.seconds, let last = lastRefresh {
+            let routineNext = last.addingTimeInterval(secs)
+            if routineNext > currentNow && best.value >= routineNext {
+                return nil
+            }
+        }
+        return (provider: best.key, fireDate: best.value)
+    }
+
+    func scheduleNextResetWakeupIfNeeded(now: Date? = nil, pollIntervalOverride: PollInterval? = nil) {
+        let interval = pollIntervalOverride ?? Prefs.shared.pollInterval
+        if (isFixture && !allowResetWakeupInFixtureForTest) || interval == .manual {
+            cancelResetWakeup()
+            return
+        }
+        let currentNow = now ?? dependencies.now()
+        guard let candidate = nextResetWakeupCandidate(now: currentNow, pollIntervalOverride: interval) else {
+            cancelResetWakeup()
+            return
+        }
+        if let existing = scheduledResetTarget,
+           resetRefreshTask != nil,
+           existing.provider == candidate.provider,
+           abs(existing.fireDate.timeIntervalSince(candidate.fireDate)) < 1.0 {
+            return
+        }
+        cancelResetWakeup()
+        scheduledResetTarget = candidate
+        let sleepOp = dependencies.sleepUntil
+        let nowOp = dependencies.now
+        resetRefreshTask = Task { @MainActor [weak self] in
+            do {
+                try await sleepOp(candidate.fireDate)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.scheduledResetTarget = nil
+            self.resetRefreshTask = nil
+            guard (!self.isFixture || self.allowResetWakeupInFixtureForTest),
+                  Prefs.shared.pollInterval != .manual,
+                  Prefs.shared.isProviderEnabled(candidate.provider) else { return }
+            self.lastResetTriggeredAt[candidate.provider] = nowOp()
+            await self.refresh(candidate.provider)
+            self.scheduleNextResetWakeupIfNeeded()
+        }
     }
 
     func activeErrorUsages() -> [ProviderUsage] {

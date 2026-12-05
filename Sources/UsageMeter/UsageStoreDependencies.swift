@@ -8,8 +8,15 @@ struct UsageStoreDependencies {
     var aiswAvailable: @Sendable () -> Bool
     var credentialAbsent: @Sendable (String) -> Bool
     var singleFetch: @Sendable (ProviderID) async throws -> ProviderUsage
-    var codexFetch: @Sendable (CodexAccount) async throws -> ProviderUsage
+    var codexFetch: @Sendable (CodexAccount, Bool) async throws -> ProviderUsage
     var geminiFetch: @Sendable (GeminiAccount, Bool) async throws -> ProviderUsage
+    var now: @Sendable () -> Date = { Date() }
+    var sleepUntil: @Sendable (Date) async throws -> Void = { fireDate in
+        let delay = fireDate.timeIntervalSinceNow
+        if delay > 0 {
+            try await Task.sleep(nanoseconds: UInt64((delay * 1_000_000_000).rounded()))
+        }
+    }
 
     static var live: Self {
         Self(codexDiscovery: { CodexProvider.discover() },
@@ -28,7 +35,7 @@ struct UsageStoreDependencies {
                  }
              },
              singleFetch: { try await fetchProvider($0) },
-             codexFetch: { try await CodexProvider.fetch(account: $0) },
+             codexFetch: { try await CodexProvider.fetch(account: $0, includeResetCredits: $1) },
              geminiFetch: { try await GeminiProvider.fetch(account: $0, allowLiveKeychainRescue: $1) })
     }
 
@@ -38,7 +45,7 @@ struct UsageStoreDependencies {
              aiswAvailable: { false },
              credentialAbsent: { _ in false },
              singleFetch: { _ in throw URLError(.notConnectedToInternet) },
-             codexFetch: { _ in throw URLError(.notConnectedToInternet) },
+             codexFetch: { _, _ in throw URLError(.notConnectedToInternet) },
              geminiFetch: { _, _ in throw URLError(.notConnectedToInternet) })
     }
 }

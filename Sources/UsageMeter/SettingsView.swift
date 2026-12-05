@@ -744,7 +744,19 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         store.providerSettingsChanged(.gemini)
     }
     @objc private func codexResetShowToggled(_ sender: NSButton) {
-        Prefs.shared.showCodexResetCredits = (sender.state == .on)
+        let wasShown = Prefs.shared.showCodexResetCredits
+        let nowShown = (sender.state == .on)
+        Prefs.shared.showCodexResetCredits = nowShown
+        if !wasShown && nowShown, Prefs.shared.isProviderEnabled(.codex) {
+            let needsBackfill = store.usages(for: .codex).contains { usage in
+                (usage.accountKey.isEmpty || Prefs.shared.isCodexAccountEnabled(usage.accountKey))
+                    && usage.error == nil
+                    && usage.planAccessory == nil
+            }
+            if needsBackfill {
+                store.providerSettingsChanged(.codex)
+            }
+        }
     }
 }
 
