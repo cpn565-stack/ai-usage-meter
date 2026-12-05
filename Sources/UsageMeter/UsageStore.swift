@@ -24,6 +24,12 @@ final class UsageStore: ObservableObject {
     @Published var geminiDiscovery = GeminiDiscovery(accounts: [], skipped: [])
     @Published var switchingGeminiProfile: String? = nil
     @Published var geminiSwitchError: String? = nil
+    @Published private(set) var aiswAvailable = false
+    private var credentialPreparation: Task<Void, Never>?
+    private var codexDiscoveryTask: Task<CodexDiscovery, Never>?
+    private var lastCodexDiscovery: Date?
+    private var lastAiswCheck: Date?
+    private var lastOpenSync: Date?
 
     private var timer: Timer?
     private var aiswWatcher: AiswWatcher?
@@ -39,14 +45,19 @@ final class UsageStore: ObservableObject {
     init(skipInitialRefresh: Bool = false) {
         for p in ProviderID.allCases { results[p.rawValue] = .empty(p) }
         if !skipInitialRefresh {
-            seedCodexPlaceholders()
-            seedGeminiPlaceholders()
+            credentialPreparation = Task.detached(priority: .utility) {
+                AtomicSecureFile.convergeUserCredentialPermissions()
+            }
             let watcher = AiswWatcher { [weak self] in
                 Task { @MainActor in await self?.syncGeminiFromDisk() }
             }
-            watcher.start()
             aiswWatcher = watcher
-            Task { await refreshAll() }
+            Task { [weak self] in
+                guard let self else { return }
+                await self.credentialPreparation?.value
+                await Task.detached(priority: .utility) { watcher.start() }.value
+                await self.refreshAll()
+            }
 
             // 電腦喚醒時去抖 3 秒再重抓（等網路與 agy/aisw 就緒；睡眠期間 token 可能過期）。
             wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -68,6 +79,8 @@ final class UsageStore: ObservableObject {
     deinit {
         timer?.invalidate()
         wakeTask?.cancel()
+        credentialPreparation?.cancel()
+        codexDiscoveryTask?.cancel()
         aiswWatcher?.stop()
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
@@ -114,16 +127,44 @@ final class UsageStore: ObservableObject {
             await refreshAll()
             return
         }
-        // 資料還新，但磁碟上的 aisw / Antigravity / CODEX_HOME 可能剛有異動：做增量同步。
-        if Prefs.shared.isProviderEnabled(.gemini) {
-            await syncGeminiFromDisk()
-        }
+        // Keep freshness independent of filesystem discovery cost.
+        let now = Date()
+        guard lastOpenSync.map({ now.timeIntervalSince($0) >= 30 }) ?? true else { return }
+        lastOpenSync = now
+        await updateAiswAvailability(force: false)
+        if Prefs.shared.isProviderEnabled(.gemini) { await syncGeminiFromDisk() }
         if Prefs.shared.isProviderEnabled(.codex) {
-            let codexIDs = Set(CodexProvider.discover().accounts.map(\.accountId))
-            if codexIDs != Set(codexDiscovery.accounts.map(\.accountId)) {
-                await refresh(.codex)
-            }
+            let previous = codexDiscovery
+            let discovery = await discoverCodex(force: false)
+            if discovery != previous { await refresh(.codex) }
         }
+    }
+
+    private func discoverCodex(force: Bool) async -> CodexDiscovery {
+        await credentialPreparation?.value
+        if let task = codexDiscoveryTask { return await task.value }
+        if !force, let last = lastCodexDiscovery, Date().timeIntervalSince(last) < 30 {
+            return codexDiscovery
+        }
+        let task = Task.detached(priority: .utility) {
+            let id = PerfMetrics.begin("Discovery")
+            defer { PerfMetrics.end("Discovery", id) }
+            PerfMetrics.count("codexDiscovery")
+            return CodexProvider.discover()
+        }
+        codexDiscoveryTask = task
+        let discovery = await task.value
+        codexDiscoveryTask = nil
+        lastCodexDiscovery = Date()
+        if Prefs.shared.isProviderEnabled(.codex), codexDiscovery != discovery { codexDiscovery = discovery }
+        return discovery
+    }
+
+    private func updateAiswAvailability(force: Bool) async {
+        if !force, let last = lastAiswCheck, Date().timeIntervalSince(last) < 60 { return }
+        lastAiswCheck = Date()
+        let available = await Task.detached(priority: .utility) { GeminiProvider.isAiswInstalled() }.value
+        if aiswAvailable != available { aiswAvailable = available }
     }
 
     private func reschedule(_ iv: PollInterval) {
@@ -141,6 +182,8 @@ final class UsageStore: ObservableObject {
         defer { PerfMetrics.end("RefreshRound", perfID) }
         isRefreshing = true
         geminiSwitchError = nil
+        await credentialPreparation?.value
+        await updateAiswAvailability(force: true)
         for p in ProviderID.allCases {
             if Prefs.shared.isProviderEnabled(p) {
                 await refresh(p)
@@ -159,6 +202,8 @@ final class UsageStore: ObservableObject {
         defer { inFlightProviders.remove(p) }
         let perfID = PerfMetrics.begin("ProviderRefresh")
         defer { PerfMetrics.end("ProviderRefresh", perfID) }
+        await credentialPreparation?.value
+        guard Prefs.shared.isProviderEnabled(p), !Task.isCancelled else { return }
 
         if p == .codex {
             await refreshCodex()
@@ -178,6 +223,8 @@ final class UsageStore: ObservableObject {
     /// 透過 `aisw use antigravity <profile>` 一鍵切換 Antigravity 帳號，成功後立即做磁碟增量同步。
     func switchGeminiProfile(_ profileName: String) async {
         guard switchingGeminiProfile == nil else { return }
+        await credentialPreparation?.value
+        guard switchingGeminiProfile == nil else { return }
         switchingGeminiProfile = profileName
         geminiSwitchError = nil
         defer { switchingGeminiProfile = nil }
@@ -193,6 +240,8 @@ final class UsageStore: ObservableObject {
     /// 僅 metadata 變動（isActive / isLiveActive / displayLabel / aiswProfileName）時就地更新、零網路呼叫；
     /// 新增帳號或憑證有異動時才清除其 backoff 並單獨抓取。
     func syncGeminiFromDisk() async {
+        guard Prefs.shared.isProviderEnabled(.gemini) else { return }
+        await credentialPreparation?.value
         guard Prefs.shared.isProviderEnabled(.gemini) else { return }
         if inFlightProviders.contains(.gemini) {
             pendingGeminiDiskSync = true
@@ -225,8 +274,8 @@ final class UsageStore: ObservableObject {
     }
 
     private func refreshCodex() async {
-        let discovery = CodexProvider.discover()
-        codexDiscovery = discovery
+        let discovery = await discoverCodex(force: true)
+        guard Prefs.shared.isProviderEnabled(.codex), !Task.isCancelled else { return }
         let wanted = discovery.accounts.filter { Prefs.shared.isCodexAccountEnabled($0.accountId) }
         let wantedIDs = Set(wanted.map(\.accountId))
 
@@ -303,7 +352,7 @@ final class UsageStore: ObservableObject {
         let discovery = await Task.detached(priority: .utility) {
             GeminiProvider.discoverForApp(includeSystemKeyring: includeKeyring)
         }.value
-        geminiDiscovery = discovery
+        if geminiDiscovery != discovery { geminiDiscovery = discovery }
         let wanted = discovery.accounts.filter { Prefs.shared.isGeminiAccountEnabled($0.accountKey) }
         let wantedIDs = Set(wanted.map(\.accountKey))
 
@@ -361,7 +410,7 @@ final class UsageStore: ObservableObject {
                 backoffUntil[key] = nil
                 backoffStep[key] = nil
             }
-            geminiDiscovery = discovery
+            if geminiDiscovery != discovery { geminiDiscovery = discovery }
             if hadAccounts {
                 await refreshSingleSlot(.gemini)
             }
@@ -425,7 +474,7 @@ final class UsageStore: ObservableObject {
             }
         }
 
-        geminiDiscovery = discovery
+        if geminiDiscovery != discovery { geminiDiscovery = discovery }
         if !toFetch.isEmpty {
             await fetchGeminiAccounts(toFetch, respectBackoff: false)
         }
@@ -506,38 +555,6 @@ final class UsageStore: ObservableObject {
         usage.isActiveAccount = account.isActive
         usage.isLiveAccount = account.isLiveActive
         usage.geminiSource = account.source
-    }
-
-    private func seedCodexPlaceholders() {
-        guard Prefs.shared.isProviderEnabled(.codex) else { return }
-        let discovery = CodexProvider.discover()
-        codexDiscovery = discovery
-        let wanted = discovery.accounts.filter { Prefs.shared.isCodexAccountEnabled($0.accountId) }
-        guard !wanted.isEmpty else { return }
-        results.removeValue(forKey: ProviderID.codex.rawValue)
-        for account in wanted {
-            let usage = CodexProvider.placeholder(account)
-            commitResult(usage, slot: usage.slotID)
-        }
-    }
-
-    private func seedGeminiPlaceholders() {
-        guard Prefs.shared.isProviderEnabled(.gemini) else { return }
-        // 純讀檔建立初始佔位列（不碰 Keychain，避免在 @MainActor 啟動時被系統授權對話框卡死）；
-        // 隨後的 refreshAll() 會在 Task.detached 透過 discoverForApp 依設定決定是否讀取 Keychain。
-        let discovery = GeminiProvider.discover(
-            aiswHomeOverride: ProcessInfo.processInfo.environment["AISW_HOME"],
-            includeLiveKeychain: false,
-            includeSystemKeyring: false
-        )
-        geminiDiscovery = discovery
-        let wanted = discovery.accounts.filter { Prefs.shared.isGeminiAccountEnabled($0.accountKey) }
-        guard !wanted.isEmpty else { return }
-        results.removeValue(forKey: ProviderID.gemini.rawValue)
-        for account in wanted {
-            let usage = GeminiProvider.placeholder(account)
-            commitResult(usage, slot: usage.slotID)
-        }
     }
 
     private func disableProvider(_ p: ProviderID) {

@@ -27,6 +27,11 @@ final class PanelViewController: NSViewController {
     private let store: UsageStore
     private let openSettings: () -> Void
     private var cancellables = Set<AnyCancellable>()
+    private var presentationVisible = false
+    private var hasRendered = false
+    private var renderDirty = true
+    private var pendingRender: Task<Void, Never>?
+    private var renderGeneration = 0
 
     private let appTile = AppTileView()
     private let titleLabel = NSTextField(labelWithString: "")
@@ -52,7 +57,7 @@ final class PanelViewController: NSViewController {
     var aiswInstalledOverrideForTest: Bool? = nil
 
     private var lang: AppLanguage { Prefs.shared.language }
-    private var isAiswAvailable: Bool { aiswInstalledOverrideForTest ?? GeminiProvider.isAiswInstalled() }
+    private var isAiswAvailable: Bool { aiswInstalledOverrideForTest ?? store.aiswAvailable }
 
     init(store: UsageStore, openSettings: @escaping () -> Void) {
         self.store = store
@@ -182,7 +187,7 @@ final class PanelViewController: NSViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        let refresh: () -> Void = { [weak self] in Task { @MainActor in self?.rebuild() } }
+        let refresh: () -> Void = { [weak self] in self?.scheduleRender() }
         store.$results.sink { _ in refresh() }.store(in: &cancellables)
         store.$isRefreshing.sink { _ in refresh() }.store(in: &cancellables)
         store.$lastRefresh.sink { _ in refresh() }.store(in: &cancellables)
@@ -190,18 +195,60 @@ final class PanelViewController: NSViewController {
         store.$switchingGeminiProfile.sink { _ in refresh() }.store(in: &cancellables)
         store.$geminiSwitchError.sink { _ in refresh() }.store(in: &cancellables)
         store.$geminiDiscovery.sink { _ in refresh() }.store(in: &cancellables)
+        store.$aiswAvailable.sink { _ in refresh() }.store(in: &cancellables)
         Prefs.shared.objectWillChange.sink { _ in refresh() }.store(in: &cancellables)
         NSWorkspace.shared.notificationCenter
             .publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)
+            .receive(on: RunLoop.main)
             .sink { _ in refresh() }
             .store(in: &cancellables)
+    }
+
+    private func scheduleRender() {
+        renderDirty = true
+        PerfMetrics.count("panelNotification")
+        guard presentationVisible, pendingRender == nil else { return }
+        let generation = renderGeneration
+        pendingRender = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return }
+            guard let self, self.presentationVisible, self.renderGeneration == generation else { return }
+            self.pendingRender = nil
+            if self.renderDirty { self.rebuild() }
+        }
+    }
+
+    /// Called before show; an existing rendered tree is immediately reusable.
+    func prepareForOpen() {
+        _ = view
+        presentationVisible = true
+        if !hasRendered { rebuild() }
     }
 
     override func viewWillAppear() {
         super.viewWillAppear()
         PerfMetrics.event("PopoverWillAppear")
+        prepareForOpen()
         enforceActivePopoverSurface()
-        rebuild()
+    }
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        PerfMetrics.event("PopoverDidAppear")
+        // Recompute time-derived presentation and consume latest dirty data.
+        scheduleRender()
+    }
+
+    func presentationDidClose() {
+        presentationVisible = false
+        renderGeneration += 1
+        pendingRender?.cancel()
+        pendingRender = nil
+        renderDirty = true
+    }
+
+    override func viewDidDisappear() {
+        super.viewDidDisappear()
+        presentationDidClose()
     }
 
     /// 強制外層 NSPopoverFrame（NSVisualEffectView）維持 active 狀態，避免未啟用時掉入暗灰材質。
@@ -261,6 +308,8 @@ final class PanelViewController: NSViewController {
         let perfID = PerfMetrics.begin("PanelRender")
         defer { PerfMetrics.end("PanelRender", perfID) }
         PerfMetrics.count("panelRender")
+        renderDirty = false
+        hasRendered = true
         let now = Date()
         titleLabel.stringValue = Loc.tr("app.title", lang)
         titleLabel.textColor = Theme.textPrimary
@@ -1107,7 +1156,7 @@ final class PanelRootView: NSView {
         var cur: NSView? = superview
         while let v = cur {
             if let vev = v as? NSVisualEffectView {
-                vev.state = .active
+                if vev.state != .active { vev.state = .active }
             }
             cur = v.superview
         }

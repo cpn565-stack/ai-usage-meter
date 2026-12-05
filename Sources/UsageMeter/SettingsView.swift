@@ -17,6 +17,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let docView = SettingsFlippedView()
     private let contentStack = NSStackView()
     private var rebuilding = false
+    private var renderDirty = true
+    private var pendingRender: Task<Void, Never>?
     private var hasSizedInitially = false
     private var infoPopover: NSPopover?
 
@@ -38,15 +40,39 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         setupScroll()
         rebuild()
 
-        let refresh: () -> Void = { [weak self] in Task { @MainActor in self?.rebuild() } }
+        let refresh: () -> Void = { [weak self] in self?.scheduleRender() }
         store.$results.sink { _ in refresh() }.store(in: &cancellables)
         store.$geminiDiscovery.sink { _ in refresh() }.store(in: &cancellables)
+        store.$codexDiscovery.sink { _ in refresh() }.store(in: &cancellables)
         Prefs.shared.objectWillChange.sink { _ in refresh() }.store(in: &cancellables)
     }
     required init?(coder: NSCoder) { fatalError() }
 
     func applyAppearance() {
-        window?.appearance = Theme.resolvedAppearance(for: Prefs.shared.appearanceMode)
+        let resolved = Theme.resolvedAppearance(for: Prefs.shared.appearanceMode)
+        if window?.appearance?.name != resolved?.name { window?.appearance = resolved }
+    }
+
+    private func scheduleRender() {
+        renderDirty = true
+        guard window?.isVisible == true, pendingRender == nil else { return }
+        pendingRender = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return }
+            guard let self else { return }
+            self.pendingRender = nil
+            guard self.window?.isVisible == true, self.renderDirty else { return }
+            self.rebuild()
+        }
+    }
+
+    override func showWindow(_ sender: Any?) {
+        if renderDirty { rebuild() }
+        super.showWindow(sender)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        pendingRender?.cancel()
+        pendingRender = nil
     }
 
     private func setupScroll() {
@@ -92,6 +118,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         let perfID = PerfMetrics.begin("SettingsRender")
         defer { PerfMetrics.end("SettingsRender", perfID) }
         PerfMetrics.count("settingsRender")
+        renderDirty = false
         rebuilding = true
         defer { rebuilding = false }
 
@@ -238,7 +265,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         // 多帳號勾選與 provider 專屬設定
         var showedAccountGroup = false
         if provider == .codex {
-            let accounts = CodexProvider.discover().accounts
+            let accounts = store.codexDiscovery.accounts
             if accounts.count > 1 {
                 let accountBoxes: [NSView] = accounts.map { account in
                     let cb = NSButton(
@@ -256,19 +283,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 showedAccountGroup = true
             }
         } else if provider == .gemini {
-            let accounts: [GeminiAccount]
-            if !store.geminiDiscovery.accounts.isEmpty {
-                accounts = store.geminiDiscovery.accounts
-            } else if store.lastRefresh == nil {
-                // 主執行緒 fallback 僅做純磁碟掃描，避免在開啟偏好設定時同步碰 Keychain 卡住 UI。
-                accounts = GeminiProvider.discover(
-                    aiswHomeOverride: ProcessInfo.processInfo.environment["AISW_HOME"],
-                    includeLiveKeychain: false,
-                    includeSystemKeyring: false
-                ).accounts
-            } else {
-                accounts = []
-            }
+            let accounts = store.geminiDiscovery.accounts
             if accounts.count > 1 {
                 let accountBoxes: [NSView] = accounts.map { account in
                     let cb = NSButton(

@@ -13,13 +13,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var globalMouseMonitor: Any?
     private var appearanceObservation: NSKeyValueObservation?
     private var cancellables = Set<AnyCancellable>()
+    private var presentationGeneration = 0
+    private var lastMenuPercent: Int?
+    private var lastMenuButton: NSStatusBarButton?
+    private var hasMenuRender = false
+    private var titlePending = false
+    private var appearancePending = false
 
     // main.swift 頂層(nonisolated)要能建立本物件;@MainActor 物件改在啟動時才建。
     nonisolated override init() { super.init() }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)   // 不顯示 Dock 圖示
-        AtomicSecureFile.convergeUserCredentialPermissions()
         store = UsageStore()
         popover = NSPopover()
         AppUpdater.shared.start()               // Sparkle 自動更新(依 SUFeedURL)
@@ -45,22 +50,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 監聽外觀偏好與系統深淺切換，即時同步至 popover 與偏好設定視窗。
         Prefs.shared.$appearanceMode
-            .sink { [weak self] _ in Task { @MainActor in self?.applyAppearance() } }
+            .sink { [weak self] _ in Task { @MainActor in self?.scheduleAppearance() } }
             .store(in: &cancellables)
         DistributedNotificationCenter.default()
             .publisher(for: Notification.Name("AppleInterfaceThemeChangedNotification"))
-            .sink { [weak self] _ in Task { @MainActor in self?.applyAppearance() } }
+            .sink { [weak self] _ in Task { @MainActor in self?.scheduleAppearance() } }
             .store(in: &cancellables)
         appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
-            Task { @MainActor in self?.applyAppearance() }
+            Task { @MainActor in self?.scheduleAppearance() }
         }
 
         // 選單列文字:用量或偏好(選單來源/語言)改變時更新。
         store.$results
-            .sink { [weak self] _ in Task { @MainActor in self?.updateTitle() } }
+            .sink { [weak self] _ in self?.scheduleTitle() }
             .store(in: &cancellables)
         Prefs.shared.objectWillChange
-            .sink { [weak self] _ in Task { @MainActor in self?.updateTitle() } }
+            .sink { [weak self] _ in self?.scheduleTitle() }
             .store(in: &cancellables)
         updateTitle()
     }
@@ -69,14 +74,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         closePopover()
     }
 
+    private func scheduleTitle() {
+        guard !titlePending else { return }
+        titlePending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.titlePending = false
+            self.updateTitle()
+        }
+    }
+
+    private func scheduleAppearance() {
+        guard !appearancePending else { return }
+        appearancePending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.appearancePending = false
+            self.applyAppearance()
+        }
+    }
+
     private func updateTitle() {
         guard let button = statusItem?.button else { return }
-        MenuBarRenderer.apply(to: button, percent: store.menuBarPercent)
+        let percent = store.menuBarPercent
+        let rounded = percent.map { Int(min(max($0, 0), 100).rounded()) }
+        guard !hasMenuRender || lastMenuButton !== button || lastMenuPercent != rounded else { return }
+        hasMenuRender = true
+        lastMenuButton = button
+        lastMenuPercent = rounded
+        MenuBarRenderer.apply(to: button, percent: percent)
+        PerfMetrics.count("menuBarRender")
     }
 
     private func applyAppearance() {
         let resolved = Theme.resolvedAppearance(for: Prefs.shared.appearanceMode)
-        popover?.appearance = resolved
+        if popover?.appearance?.name != resolved?.name { popover?.appearance = resolved }
         settingsWC?.applyAppearance()
         if popover?.isShown == true {
             panel?.enforceActivePopoverSurface()
@@ -88,10 +120,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if popover.isShown {
             closePopover()
         } else {
-            applyAppearance()
             let perfID = PerfMetrics.begin("PopoverOpenAction")
             defer { PerfMetrics.end("PopoverOpenAction", perfID) }
-            Task { await store.refreshIfStale(60) }   // 打開時資料過舊就重抓
+            presentationGeneration += 1
+            let generation = presentationGeneration
+            applyAppearance()
+            panel.prepareForOpen()
             // D2 穩定啟用態：先啟用 .accessory app 並設為 key window，避免 NSPopoverFrame 掉入未啟用暗灰材質，
             // 同時讓 ⌘R / ⌘, / ⌘Q / Esc 打開當下即可使用。
             NSApp.activate(ignoringOtherApps: true)
@@ -99,10 +133,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             popover.contentViewController?.view.window?.makeKey()
             panel.enforceActivePopoverSurface()
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.popover.isShown else { return }
+                guard let self, self.popover.isShown, self.presentationGeneration == generation else { return }
                 self.popover.contentViewController?.view.window?.makeKey()
                 self.panel.enforceActivePopoverSurface()
             }
+            Task { await store.refreshIfStale(60) }
         }
     }
 
@@ -128,6 +163,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func closePopover() {
         guard popover?.isShown == true else { return }
+        presentationGeneration += 1
+        panel.presentationDidClose()
         popover.performClose(nil)
     }
 
