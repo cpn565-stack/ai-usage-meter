@@ -13,7 +13,7 @@ enum CodexProvider {
     /// 手動重置額度明細（次數 + 到期日）；與 /codex/usage 同源帳號。
     static let resetCreditsURL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
 
-    struct Auth { var root: [String: Any]; var tokens: [String: Any] }
+    struct Auth: @unchecked Sendable { var root: [String: Any]; var tokens: [String: Any] }
 
     static func loadAuth(path: String = authPath) throws -> Auth {
         guard let data = FileManager.default.contents(atPath: path),
@@ -126,9 +126,7 @@ enum CodexProvider {
         if let nrt = obj["refresh_token"] as? String, !nrt.isEmpty { mergedTokens["refresh_token"] = nrt }
         if let idt = obj["id_token"] as? String, !idt.isEmpty { mergedTokens["id_token"] = idt }
         mergedRoot["tokens"] = mergedTokens
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        mergedRoot["last_refresh"] = f.string(from: Date())
+        mergedRoot["last_refresh"] = Date.toISOString(Date())
 
         let data = try JSONSerialization.data(withJSONObject: mergedRoot, options: [.prettyPrinted, .sortedKeys])
         try FileBackups.backupBeforeWrite(path: path, tag: "codex")
@@ -285,7 +283,7 @@ enum CodexProvider {
     }
 
     static func fetch() async throws -> ProviderUsage {
-        let accounts = discoverAccounts()
+        let accounts = await BlockingDiscovery.run { discoverAccounts() }
         if let account = accounts.first(where: \.isDefault) ?? accounts.first {
             return try await fetch(account: account)
         }
@@ -328,7 +326,7 @@ enum CodexProvider {
 
     static func fetch(account: CodexAccount) async throws -> ProviderUsage {
         let path = account.authPath
-        var auth = try loadAuth(path: path)
+        var auth = try await BlockingDiscovery.runThrowing { try loadAuth(path: path) }
         var token = (auth.tokens["access_token"] as? String) ?? ""
         let accountId = (auth.tokens["account_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             ?? account.accountId

@@ -267,11 +267,9 @@ enum GeminiProvider {
     }
 
     private static func saveCredsToCache(_ creds: Creds) {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let cached = CachedCreds(accessToken: creds.accessToken,
                                  refreshToken: creds.refreshToken,
-                                 expiry: creds.expiry.map { f.string(from: $0) },
+                                 expiry: creds.expiry.map { Date.toISOString($0) },
                                  email: creds.email)
         guard let data = try? JSONEncoder().encode(cached) else { return }
         AppSupportCache.writeData(data, name: credsFileName)
@@ -1037,11 +1035,9 @@ enum GeminiProvider {
     }
 
     private static func saveAccountCache(_ creds: Creds, _ accountKey: String, emailFallback: String? = nil) {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let cached = CachedCreds(accessToken: creds.accessToken,
                                  refreshToken: creds.refreshToken,
-                                 expiry: creds.expiry.map { f.string(from: $0) },
+                                 expiry: creds.expiry.map { Date.toISOString($0) },
                                  email: creds.email ?? emailFallback)
         guard let data = try? JSONEncoder().encode(cached) else { return }
         AppSupportCache.writeData(data, name: accountCacheFile(accountKey))

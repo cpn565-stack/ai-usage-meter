@@ -32,7 +32,7 @@ enum ClaudeProvider {
         cachedKey = key
     }
 
-    struct Store {
+    struct Store: @unchecked Sendable {
         var cfg: [String: Any]
         var tokenCache: [String: Any]
         var ccKey: String
@@ -210,7 +210,7 @@ enum ClaudeProvider {
     }
 
     static func fetch() async throws -> ProviderUsage {
-        var store = try loadStore()
+        var store = try await BlockingDiscovery.runThrowing { try loadStore() }
         var token = store.entry["token"] as? String ?? ""
         let expMs = number(store.entry["expiresAt"]) ?? 0
         let expired = token.isEmpty || Date(timeIntervalSince1970: expMs / 1000) <= Date().addingTimeInterval(120)

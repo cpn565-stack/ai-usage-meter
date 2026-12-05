@@ -626,6 +626,7 @@ enum PanelLayoutSelfTests {
             "set.menubar.section", "set.menubar.source", "set.menubar.preview",
             "set.sourcesAndItems", "set.accounts",
             "pref.appearance", "pref.appearance.system", "pref.appearance.light", "pref.appearance.dark",
+            "notify.maintenance.title", "notify.maintenance.body",
         ]
         for lang in [AppLanguage.zhHant, AppLanguage.ja, AppLanguage.en] {
             for key in newKeys {
@@ -633,6 +634,9 @@ enum PanelLayoutSelfTests {
                 try expect(!value.isEmpty && value != key,
                            "[\(lang.rawValue)] 缺少本地化 key：\(key)")
             }
+            let notice = MaintenanceNotifier.formatNotice(provider: .gemini, hint: "HTTP 404", lang: lang)
+            try expect(!notice.title.isEmpty && notice.body.contains("Gemini") && notice.body.contains("HTTP 404"),
+                       "[\(lang.rawValue)] MaintenanceNotifier 格式化錯誤：\(notice)")
         }
     }
 

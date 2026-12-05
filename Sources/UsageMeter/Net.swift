@@ -39,13 +39,31 @@ enum Net {
 }
 
 extension Date {
-    /// 解析 ISO8601(含小數秒)字串。
-    static func fromISO(_ s: String?) -> Date? {
-        guard let s else { return nil }
+    private static let isoLock = NSLock()
+    private static let isoFractionalFormatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = f.date(from: s) { return d }
+        return f
+    }()
+    private static let isoStandardFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime]
-        return f.date(from: s)
+        return f
+    }()
+
+    /// 解析 ISO8601(含或不含小數秒)字串（執行緒安全快取）。
+    static func fromISO(_ s: String?) -> Date? {
+        guard let s, !s.isEmpty else { return nil }
+        isoLock.lock()
+        defer { isoLock.unlock() }
+        if let d = isoFractionalFormatter.date(from: s) { return d }
+        return isoStandardFormatter.date(from: s)
+    }
+
+    /// 產生 ISO8601 字串（執行緒安全快取）。
+    static func toISOString(_ date: Date, fractional: Bool = true) -> String {
+        isoLock.lock()
+        defer { isoLock.unlock() }
+        return (fractional ? isoFractionalFormatter : isoStandardFormatter).string(from: date)
     }
 }

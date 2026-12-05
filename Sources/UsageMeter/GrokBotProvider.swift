@@ -22,7 +22,8 @@ enum GrokBotProvider {
     }
 
     static func fetch() async throws -> ProviderUsage {
-        try load(directory: persistenceDirectory)
+        let dir = persistenceDirectory
+        return try await BlockingDiscovery.runThrowing { try load(directory: dir) }
     }
 
     /// 掃描 persistence 目錄裡 base32 檔名的 blob。

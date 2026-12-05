@@ -25,6 +25,7 @@ enum ParserSelfTests {
         try testStartupPermissionConvergenceAndBackups()
         try testClaudeRefreshTOCTOUAndMerge()
         try testCodexConcurrentRefreshDedupAndRescue()
+        try testConcurrentISO8601Formatting()
         return [
             "✓ Claude parser fixture",
             "✓ Claude limits list fixture",
@@ -42,6 +43,7 @@ enum ParserSelfTests {
             "✓ Startup permission convergence & secure backups",
             "✓ Claude refresh TOCTOU & root JSON merge",
             "✓ Codex concurrent refresh dedup & 400 rescue",
+            "✓ N11: Thread-safe ISO8601DateFormatter cache (500 concurrent calls)",
         ]
     }
 
@@ -832,7 +834,7 @@ enum ParserSelfTests {
         try expect(usage.buckets.allSatisfy(\.defaultOn), "Gemini buckets should default on")
 
         // 退回路徑：fetchAvailableModels 歸兩池
-        let fiveHourReset = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3 * 3600))
+        let fiveHourReset = Date.toISOString(Date().addingTimeInterval(3 * 3600), fractional: false)
         let modelsData = Data("""
         {
           "models": {
@@ -1569,5 +1571,51 @@ enum ParserSelfTests {
         let grokMerged = try JSONSerialization.jsonObject(with: try Data(contentsOf: grokURL)) as? [String: Any]
         try expect(grokMerged?["theme"] as? String == "midnight", "Grok theme should be preserved")
         try expect(grokMerged?["cli_extra"] as? String == "kept", "Grok in-flight cli_extra should be preserved")
+    }
+
+    private static func testConcurrentISO8601Formatting() throws {
+        let fracStr = "2026-07-02T04:30:00.262Z"
+        let stdStr = "2026-06-30T12:00:00Z"
+        let offsetStr = "2026-07-14T09:45:40.978+00:00"
+        let refDate = Date(timeIntervalSince1970: 1_782_966_600.25)
+
+        let legacyFrac = ISO8601DateFormatter()
+        legacyFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let legacyStd = ISO8601DateFormatter()
+        legacyStd.formatOptions = [.withInternetDateTime]
+
+        let expectedFrac = legacyFrac.date(from: fracStr)
+        let expectedStd = legacyStd.date(from: stdStr)
+        let expectedOffset = legacyFrac.date(from: offsetStr)
+        let expectedOutFrac = legacyFrac.string(from: refDate)
+        let expectedOutStd = legacyStd.string(from: Date(timeIntervalSince1970: 1_782_966_600))
+
+        try expect(expectedFrac != nil && expectedStd != nil && expectedOffset != nil, "legacy ISO baseline failed")
+
+        let failures = LockedCounter()
+        DispatchQueue.concurrentPerform(iterations: 500) { i in
+            switch i % 5 {
+            case 0:
+                if Date.fromISO(fracStr) != expectedFrac { failures.increment() }
+            case 1:
+                if Date.fromISO(stdStr) != expectedStd { failures.increment() }
+            case 2:
+                if Date.fromISO(offsetStr) != expectedOffset { failures.increment() }
+            case 3:
+                if Date.fromISO("not-an-iso-date") != nil || Date.fromISO("") != nil || Date.fromISO(nil) != nil {
+                    failures.increment()
+                }
+            default:
+                let outFrac = Date.toISOString(refDate, fractional: true)
+                let outStd = Date.toISOString(Date(timeIntervalSince1970: 1_782_966_600), fractional: false)
+                if outFrac != expectedOutFrac || outStd != expectedOutStd {
+                    failures.increment()
+                }
+                if Date.fromISO(outFrac) == nil || Date.fromISO(outStd) == nil {
+                    failures.increment()
+                }
+            }
+        }
+        try expect(failures.value == 0, "Concurrent ISO8601 formatting/parsing had \(failures.value) mismatches")
     }
 }

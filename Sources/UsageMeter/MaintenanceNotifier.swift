@@ -1,9 +1,15 @@
 import Foundation
-import UserNotifications
+@preconcurrency import UserNotifications
 
 enum MaintenanceNotifier {
     private static let throttle: TimeInterval = 6 * 60 * 60
     private static let defaultsPrefix = "maintenanceNotice."
+
+    static func formatNotice(provider: ProviderID, hint: String, lang: AppLanguage) -> (title: String, body: String) {
+        let title = Loc.tr("notify.maintenance.title", lang)
+        let body = String(format: Loc.tr("notify.maintenance.body", lang), provider.displayName, hint)
+        return (title, body)
+    }
 
     @MainActor
     static func notifyIfNeeded(provider: ProviderID, error: ProviderError) {
@@ -17,9 +23,10 @@ enum MaintenanceNotifier {
         }
         defaults.set(Date(), forKey: key)
 
+        let notice = formatNotice(provider: provider, hint: hint, lang: Prefs.shared.language)
         let content = UNMutableNotificationContent()
-        content.title = "AI Usage Meter 需要更新"
-        content.body = "\(provider.displayName) 用量讀取失敗，供應商 API 可能已變更。\(hint)"
+        content.title = notice.title
+        content.body = notice.body
         content.sound = .default
 
         let request = UNNotificationRequest(

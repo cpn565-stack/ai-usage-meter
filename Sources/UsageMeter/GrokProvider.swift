@@ -25,7 +25,7 @@ enum GrokProvider {
         "GrokOther":   ("other",   "grok.other",   false),
     ]
 
-    struct Store {
+    struct Store: @unchecked Sendable {
         var root: [String: Any]
         var scopeKey: String
         var entry: [String: Any]
@@ -154,9 +154,7 @@ enum GrokProvider {
         }
         let expiresIn = number(obj["expires_in"]) ?? 21600
         let exp = Date().addingTimeInterval(expiresIn)
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        mergedEntry["expires_at"] = f.string(from: exp)
+        mergedEntry["expires_at"] = Date.toISOString(exp)
         mergedRoot[working.scopeKey] = mergedEntry
 
         let data = try JSONSerialization.data(withJSONObject: mergedRoot, options: [.prettyPrinted, .sortedKeys])
@@ -190,7 +188,7 @@ enum GrokProvider {
     }
 
     static func fetch() async throws -> ProviderUsage {
-        var store = try loadStore()
+        var store = try await BlockingDiscovery.runThrowing { try loadStore() }
         let expired = store.accessToken.isEmpty
             || (store.expiresAt.map { $0 <= Date().addingTimeInterval(120) } ?? true)
         if expired {

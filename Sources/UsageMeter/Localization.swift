@@ -126,5 +126,16 @@ enum Loc {
         "pref.appearance.system": [.zhHant: "跟隨系統",                  .ja: "システム",                      .en: "System"],
         "pref.appearance.light":  [.zhHant: "淺色",                      .ja: "ライト",                        .en: "Light"],
         "pref.appearance.dark":   [.zhHant: "深色",                      .ja: "ダーク",                        .en: "Dark"],
+        // 系統維護通知（OPT-07）
+        "notify.maintenance.title": [
+            .zhHant: "AI Usage Meter 需要更新",
+            .ja: "AI Usage Meter のアップデートが必要です",
+            .en: "AI Usage Meter Update Needed",
+        ],
+        "notify.maintenance.body": [
+            .zhHant: "%@ 用量讀取失敗，供應商 API 可能已變更。%@",
+            .ja: "%@ の使用量を読み取れませんでした。API の仕様が変更された可能性があります。%@",
+            .en: "Failed to read %@ usage; the provider API may have changed. %@",
+        ],
     ]
 }
