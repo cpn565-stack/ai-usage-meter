@@ -89,6 +89,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             closePopover()
         } else {
             applyAppearance()
+            let perfID = PerfMetrics.begin("PopoverOpenAction")
+            defer { PerfMetrics.end("PopoverOpenAction", perfID) }
             Task { await store.refreshIfStale(60) }   // 打開時資料過舊就重抓
             // D2 穩定啟用態：先啟用 .accessory app 並設為 key window，避免 NSPopoverFrame 掉入未啟用暗灰材質，
             // 同時讓 ⌘R / ⌘, / ⌘Q / Esc 打開當下即可使用。

@@ -89,6 +89,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     private func rebuild() {
         guard !rebuilding else { return }
+        let perfID = PerfMetrics.begin("SettingsRender")
+        defer { PerfMetrics.end("SettingsRender", perfID) }
+        PerfMetrics.count("settingsRender")
         rebuilding = true
         defer { rebuilding = false }
 

@@ -199,6 +199,7 @@ final class PanelViewController: NSViewController {
 
     override func viewWillAppear() {
         super.viewWillAppear()
+        PerfMetrics.event("PopoverWillAppear")
         enforceActivePopoverSurface()
         rebuild()
     }
@@ -257,6 +258,9 @@ final class PanelViewController: NSViewController {
 
     private func rebuild() {
         guard isViewLoaded else { return }
+        let perfID = PerfMetrics.begin("PanelRender")
+        defer { PerfMetrics.end("PanelRender", perfID) }
+        PerfMetrics.count("panelRender")
         let now = Date()
         titleLabel.stringValue = Loc.tr("app.title", lang)
         titleLabel.textColor = Theme.textPrimary
@@ -377,6 +381,9 @@ final class PanelViewController: NSViewController {
     }
 
     private func updateContentSize() {
+        let perfID = PerfMetrics.begin("PanelLayout")
+        defer { PerfMetrics.end("PanelLayout", perfID) }
+        PerfMetrics.count("panelLayout")
         // 絕不 setFrameSize 到異常高度 — 那會讓 popover 只顯示一截並裁掉 header。
         // 高度用各段加總，不用 view.fittingSize（它會被上一輪 frame 污染）。
         scrollHeight.constant = 1

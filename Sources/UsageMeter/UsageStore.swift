@@ -136,6 +136,8 @@ final class UsageStore: ObservableObject {
 
     func refreshAll() async {
         if isRefreshing { return }
+        let perfID = PerfMetrics.begin("RefreshRound")
+        defer { PerfMetrics.end("RefreshRound", perfID) }
         isRefreshing = true
         geminiSwitchError = nil
         for p in ProviderID.allCases {
@@ -154,6 +156,8 @@ final class UsageStore: ObservableObject {
         if inFlightProviders.contains(p) { return }
         inFlightProviders.insert(p)
         defer { inFlightProviders.remove(p) }
+        let perfID = PerfMetrics.begin("ProviderRefresh")
+        defer { PerfMetrics.end("ProviderRefresh", perfID) }
 
         if p == .codex {
             await refreshCodex()
