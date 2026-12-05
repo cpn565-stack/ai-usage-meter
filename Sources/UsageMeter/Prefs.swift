@@ -229,7 +229,7 @@ final class Prefs: ObservableObject {
         if let prior = enabled[slotID] ?? enabled[legacy], !prior.isEmpty {
             let saved = Set(prior)
             let next: Set<String>
-            if authoritativeSchemaChange && saved.isDisjoint(with: available) {
+            if authoritativeSchemaChange && saved.isDisjoint(with: available) && !defaults.isEmpty {
                 next = defaults
             } else {
                 next = saved.union(available.subtracting(seen).intersection(defaults))

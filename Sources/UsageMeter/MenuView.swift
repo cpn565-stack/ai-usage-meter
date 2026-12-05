@@ -363,14 +363,6 @@ final class PanelViewController: NSViewController {
         titleLabel.textColor = Theme.textPrimary
         refreshButton.toolTip = Loc.tr("btn.refresh", language)
 
-        let status = statusInfo(now: now)
-        if lastHeader != status.text {
-            statusLabel.stringValue = status.text
-            statusLabel.toolTip = status.text
-            lastHeader = status.text
-        }
-        statusLabel.textColor = status.isWarning ? Theme.errorText : Theme.textSecondary
-
         let ordered = store.orderedUsages()
         let active = ordered.filter { usage in
             guard Prefs.shared.isProviderEnabled(usage.provider) else { return false }
@@ -382,6 +374,14 @@ final class PanelViewController: NSViewController {
         let multiGemini = active.filter { $0.provider == .gemini }.count > 1
 
         let errorUsages = active.filter { $0.error != nil }
+        let status = statusInfo(now: now, errorCount: errorUsages.count)
+        if lastHeader != status.text {
+            statusLabel.stringValue = status.text
+            statusLabel.toolTip = status.text
+            lastHeader = status.text
+        }
+        statusLabel.textColor = status.isWarning ? Theme.errorText : Theme.textSecondary
+
         if errorUsages.isEmpty {
             errorBadge.isHidden = true
             lastErrorTooltip = nil
@@ -1233,12 +1233,12 @@ final class PanelViewController: NSViewController {
         return tf
     }
 
-    private func statusInfo(now: Date) -> (text: String, isWarning: Bool) {
+    private func statusInfo(now: Date, errorCount: Int) -> (text: String, isWarning: Bool) {
         if store.isRefreshing { return (Loc.tr("status.refreshing", lang), false) }
         let enabledCount = ProviderID.allCases.filter { Prefs.shared.isProviderEnabled($0) }.count
         if enabledCount == 0 { return (Loc.tr("status.noProviders", lang), false) }
-        if store.activeErrorCount > 0 {
-            return (String(format: Loc.tr("status.errors", lang), store.activeErrorCount), true)
+        if errorCount > 0 {
+            return (String(format: Loc.tr("status.errors", lang), errorCount), true)
         }
         guard let last = store.lastSuccessfulRefresh ?? store.lastRefresh else {
             return (Loc.tr("foot.never", lang), false)

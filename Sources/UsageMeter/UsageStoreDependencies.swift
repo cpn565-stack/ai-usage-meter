@@ -6,6 +6,7 @@ struct UsageStoreDependencies {
     var codexDiscovery: @Sendable () -> CodexDiscovery
     var geminiDiscovery: @Sendable (Bool) -> GeminiDiscovery
     var aiswAvailable: @Sendable () -> Bool
+    var credentialAbsent: @Sendable (String) -> Bool
     var singleFetch: @Sendable (ProviderID) async throws -> ProviderUsage
     var codexFetch: @Sendable (CodexAccount) async throws -> ProviderUsage
     var geminiFetch: @Sendable (GeminiAccount, Bool) async throws -> ProviderUsage
@@ -14,6 +15,18 @@ struct UsageStoreDependencies {
         Self(codexDiscovery: { CodexProvider.discover() },
              geminiDiscovery: { GeminiProvider.discoverForApp(includeSystemKeyring: $0) },
              aiswAvailable: { GeminiProvider.isAiswInstalled() },
+             credentialAbsent: { path in
+                 guard path.hasPrefix("/") else { return false }
+                 do {
+                     _ = try FileManager.default.attributesOfItem(atPath: path)
+                     return false
+                 } catch {
+                     let e = error as NSError
+                     // Permission, transient I/O and Keychain denial are NOT deletion.
+                     return e.domain == NSCocoaErrorDomain &&
+                         (e.code == NSFileNoSuchFileError || e.code == NSFileReadNoSuchFileError)
+                 }
+             },
              singleFetch: { try await fetchProvider($0) },
              codexFetch: { try await CodexProvider.fetch(account: $0) },
              geminiFetch: { try await GeminiProvider.fetch(account: $0, allowLiveKeychainRescue: $1) })
@@ -23,6 +36,7 @@ struct UsageStoreDependencies {
         Self(codexDiscovery: { CodexDiscovery(accounts: [], skipped: []) },
              geminiDiscovery: { _ in GeminiDiscovery(accounts: [], skipped: []) },
              aiswAvailable: { false },
+             credentialAbsent: { _ in false },
              singleFetch: { _ in throw URLError(.notConnectedToInternet) },
              codexFetch: { _ in throw URLError(.notConnectedToInternet) },
              geminiFetch: { _, _ in throw URLError(.notConnectedToInternet) })

@@ -152,6 +152,26 @@ enum PerformanceSelfTests {
         }
     }
 
+    private final class DiscoveryProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        private let codex: CodexAccount
+        private var found = true
+        private var absent = false
+        init(codex: CodexAccount) { self.codex = codex }
+        func set(found: Bool, absent: Bool) {
+            lock.lock(); defer { lock.unlock() }
+            self.found = found; self.absent = absent
+        }
+        func read() -> CodexDiscovery {
+            lock.lock(); defer { lock.unlock() }
+            return CodexDiscovery(accounts: found ? [codex] : [], skipped: [])
+        }
+        func isAbsent() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            return absent
+        }
+    }
+
     @MainActor private static func testRefresh() async throws {
         let prefs = Prefs.shared
         prefs.applyTestDisplay(enabledProviders: ProviderID.allCases, buckets: [:])
@@ -199,6 +219,24 @@ enum PerformanceSelfTests {
         let result = failureStore.usage(slotID: old.slotID)
         try expect(result?.buckets == old.buckets && result?.planAccessory == old.planAccessory &&
                    result?.error != nil && failureStore.lastSuccessfulRefresh == lastSuccess, "Codex generic error lost cached result or false success")
+
+        // A temporary/partial discovery is not a confirmed logout.
+        let discoveryState = DiscoveryProbe(codex: codex)
+        var discoveryDeps = deps
+        discoveryDeps.codexDiscovery = { discoveryState.read() }
+        discoveryDeps.credentialAbsent = { _ in discoveryState.isAbsent() }
+        let discoveryStore = UsageStore(skipInitialRefresh: true, dependencies: discoveryDeps)
+        await discoveryStore.refresh(.codex)
+        discoveryState.set(found: false, absent: false)
+        await discoveryStore.refresh(.codex)
+        await discoveryStore.refresh(.codex)
+        try expect(discoveryStore.usage(slotID: old.slotID)?.buckets.isEmpty == false &&
+                   discoveryStore.usage(slotID: old.slotID)?.error != nil, "unconfirmed discovery loss erased cache")
+        discoveryState.set(found: false, absent: true)
+        await discoveryStore.refresh(.codex)
+        try expect(discoveryStore.usage(slotID: old.slotID) != nil, "first missing observation erased cache")
+        await discoveryStore.refresh(.codex)
+        try expect(discoveryStore.usage(slotID: old.slotID) == nil, "confirmed logout did not remove stale slot")
 
         // Disable during an in-flight result; the generation guard rejects it.
         var slow = UsageStoreDependencies.offline

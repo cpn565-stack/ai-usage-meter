@@ -55,7 +55,8 @@ final class UsageStore: ObservableObject {
     private let globalFetchGate = FetchGate(limit: 6)
     private let codexFetchGate = FetchGate(limit: 3)
     private let geminiFetchGate = FetchGate(limit: 3)
-    private var emptyDiscoveryCounts: [ProviderID: Int] = [:]
+    private var credentialPathsBySlot: [String: String] = [:]
+    private var missingObservations: [String: Int] = [:]
     private var pendingGeminiDiskSync = false
     private var cancellables = Set<AnyCancellable>()
 
@@ -356,7 +357,10 @@ final class UsageStore: ObservableObject {
         if let until = backoffUntil[slot], Date() < until { return }
         do {
             let fetch = dependencies.singleFetch
-            let usage = try await globalFetchGate.run { try await fetch(p) }
+            let usage = try await globalFetchGate.run {
+                guard await self.accepts(p, epoch: epoch) else { throw CancellationError() }
+                return try await fetch(p)
+            }
             guard accepts(p, epoch: epoch) else { return }
             recordAttempt(p, error: nil)
             commitResult(usage, slot: slot)
@@ -378,61 +382,113 @@ final class UsageStore: ObservableObject {
         }
     }
 
-    private func preserveTransientEmpty(_ p: ProviderID, discoveredCount: Int) -> Bool {
-        if discoveredCount > 0 { emptyDiscoveryCounts[p] = 0; return false }
-        let old = results.values.filter { $0.provider == p && !$0.accountKey.isEmpty }
-        guard !old.isEmpty else { return false }
-        emptyDiscoveryCounts[p, default: 0] += 1
-        // First empty observation may be a transient rename/read failure. Keep last
-        // data with an error, never mark it as a successful/live snapshot.
-        guard emptyDiscoveryCounts[p] == 1 else { return false }
+    /// Return stale slots to retain, without fetching them. A missing entry in a
+    /// best-effort discovery is not proof of logout. Remove only explicit policy
+    /// exclusions, replaced credentials or two verified absent-file observations.
+    private func retainMissingAccounts(_ p: ProviderID, discovered: [String: String],
+                                       policyExcluded: Set<String> = [], epoch: Int) async -> Set<String>? {
+        for (slot, path) in discovered {
+            credentialPathsBySlot[slot] = path
+            missingObservations[slot] = nil
+        }
+        let candidates = results.values.filter { usage in
+            usage.provider == p && !usage.accountKey.isEmpty && discovered[usage.slotID] == nil &&
+            !policyExcluded.contains(usage.slotID) &&
+            (p == .codex ? Prefs.shared.isCodexAccountEnabled(usage.accountKey) :
+                Prefs.shared.isGeminiAccountEnabled(usage.accountKey))
+        }
+        let currentPaths = Set(discovered.values)
+        let absent = dependencies.credentialAbsent
+        let paths = candidates.compactMap { usage -> (String, String)? in
+            guard let path = credentialPathsBySlot[usage.slotID], !currentPaths.contains(path) else { return nil }
+            return (usage.slotID, path)
+        }
+        let confirmed = await BlockingDiscovery.run {
+            Set(paths.filter { absent($0.1) }.map { $0.0 })
+        }
+        guard accepts(p, epoch: epoch) else { return nil }
+        var retained = Set<String>()
         var next = results
-        for var usage in old {
-            usage.error = ProviderError.noCredentials(p.displayName).errorDescription
-            usage.updatedAt = Date()
-            if p == .gemini { usage.isActiveAccount = false; usage.isLiveAccount = false }
-            next[usage.slotID] = usage
+        for var usage in candidates {
+            let slot = usage.slotID
+            if let path = credentialPathsBySlot[slot], currentPaths.contains(path) {
+                credentialPathsBySlot[slot] = nil
+                missingObservations[slot] = nil
+                continue
+            }
+            if confirmed.contains(slot) {
+                missingObservations[slot, default: 0] += 1
+                if missingObservations[slot, default: 0] >= 2 {
+                    credentialPathsBySlot[slot] = nil
+                    missingObservations[slot] = nil
+                    continue
+                }
+            } else {
+                missingObservations[slot] = nil
+            }
+            retained.insert(slot)
+            let message = ProviderError.noCredentials(p.displayName).errorDescription
+            if usage.error != message || usage.isActiveAccount || usage.isLiveAccount {
+                usage.error = message
+                usage.updatedAt = Date()
+                usage.isActiveAccount = false
+                usage.isLiveAccount = false
+                next[slot] = usage
+            }
         }
         commitResults(next)
-        return true
+        return retained
+    }
+
+    private func geminiPolicyExcluded(_ discovery: GeminiDiscovery, includeKeyring: Bool) -> Set<String> {
+        let skipped = Set(discovery.skipped.map(\.profileName))
+        return Set(results.values.filter { usage in
+            guard usage.provider == .gemini else { return false }
+            let keyringExcluded = !includeKeyring &&
+                (usage.geminiSource == .aiswKeyring || usage.geminiSource == .liveKeychain)
+            let profileExcluded = usage.aiswProfileName.map { skipped.contains($0) } ?? false
+            return keyringExcluded || profileExcluded
+        }.map(\.slotID))
     }
 
     private func refreshCodex(epoch: Int) async {
         let discovery = await discoverCodex(force: true)
         guard accepts(.codex, epoch: epoch) else { return }
-        if preserveTransientEmpty(.codex, discoveredCount: discovery.accounts.count) {
-            recordAttempt(.codex, error: ProviderError.noCredentials("Codex"))
-            return
-        }
+        let paths = Dictionary(uniqueKeysWithValues: discovery.accounts.map {
+            (CodexProvider.placeholder($0).slotID, $0.authPath)
+        })
+        guard let stale = await retainMissingAccounts(.codex, discovered: paths, epoch: epoch) else { return }
+        if !stale.isEmpty { recordAttempt(.codex, error: ProviderError.noCredentials("Codex")) }
         if codexDiscovery != discovery { codexDiscovery = discovery }
         let wanted = discovery.accounts.filter { Prefs.shared.isCodexAccountEnabled($0.accountId) }
         let wantedIDs = Set(wanted.map(\.accountId))
 
-        for key in Array(results.keys) {
-            guard results[key]?.provider == .codex else { continue }
-            let accountKey = results[key]?.accountKey ?? ""
-            if accountKey.isEmpty || !wantedIDs.contains(accountKey) {
-                commitResult(nil, slot: key)
+        var next = results
+        for key in Array(next.keys) {
+            guard next[key]?.provider == .codex else { continue }
+            let accountKey = next[key]?.accountKey ?? ""
+            if (accountKey.isEmpty || !wantedIDs.contains(accountKey)) && !stale.contains(key) {
+                next[key] = nil
             }
         }
 
         if wanted.isEmpty {
-            if discovery.accounts.isEmpty {
+            if discovery.accounts.isEmpty && stale.isEmpty {
                 recordAttempt(.codex, error: ProviderError.noCredentials("Codex"))
                 var empty = ProviderUsage.empty(.codex)
                 empty.error = ProviderError.noCredentials("~/.codex/auth.json").errorDescription
                 empty.updatedAt = Date()
-                commitResult(empty, slot: ProviderID.codex.rawValue)
+                next[ProviderID.codex.rawValue] = empty
             }
+            commitResults(next)
             return
         }
 
         for account in wanted {
             let usage = CodexProvider.placeholder(account)
-            if results[usage.slotID] == nil {
-                commitResult(usage, slot: usage.slotID)
-            }
+            if next[usage.slotID] == nil { next[usage.slotID] = usage }
         }
+        commitResults(next)
 
         await withTaskGroup(of: (String, ProviderUsage, Result<ProviderUsage, Error>).self) { group in
             for account in wanted {
@@ -443,7 +499,10 @@ final class UsageStore: ObservableObject {
                 group.addTask {
                     do {
                         let usage = try await providerGate.run {
-                            try await globalGate.run { try await fetch(account) }
+                            try await globalGate.run {
+                                guard await self.accepts(.codex, epoch: epoch) else { throw CancellationError() }
+                                return try await fetch(account)
+                            }
                         }
                         return (slot, CodexProvider.placeholder(account), .success(usage))
                     } catch {
@@ -494,18 +553,23 @@ final class UsageStore: ObservableObject {
             return discover(includeKeyring)
         }
         guard accepts(.gemini, epoch: epoch), Prefs.shared.readAiswKeyringProfiles == includeKeyring else { return }
-        if preserveTransientEmpty(.gemini, discoveredCount: discovery.accounts.count) { return }
+        let paths = Dictionary(uniqueKeysWithValues: discovery.accounts.map {
+            (GeminiProvider.placeholder($0).slotID, $0.secretPath)
+        })
+        let excluded = geminiPolicyExcluded(discovery, includeKeyring: includeKeyring)
+        guard let stale = await retainMissingAccounts(.gemini, discovered: paths, policyExcluded: excluded, epoch: epoch) else { return }
+        if !stale.isEmpty { recordAttempt(.gemini, error: ProviderError.noCredentials("Gemini")) }
         if geminiDiscovery != discovery { geminiDiscovery = discovery }
         let wanted = discovery.accounts.filter { Prefs.shared.isGeminiAccountEnabled($0.accountKey) }
         let wantedIDs = Set(wanted.map(\.accountKey))
 
         if discovery.accounts.isEmpty {
-            for key in Array(results.keys) where key.hasPrefix("gemini:") {
+            for key in Array(results.keys) where key.hasPrefix("gemini:") && !stale.contains(key) {
                 commitResult(nil, slot: key)
                 backoffUntil[key] = nil
                 backoffStep[key] = nil
             }
-            await refreshSingleSlot(.gemini, epoch: epoch)
+            if stale.isEmpty { await refreshSingleSlot(.gemini, epoch: epoch) }
             return
         }
 
@@ -515,7 +579,7 @@ final class UsageStore: ObservableObject {
         for key in Array(results.keys) {
             guard results[key]?.provider == .gemini else { continue }
             let accountKey = results[key]?.accountKey ?? ""
-            if accountKey.isEmpty || !wantedIDs.contains(accountKey) {
+            if (accountKey.isEmpty || !wantedIDs.contains(accountKey)) && !stale.contains(key) {
                 commitResult(nil, slot: key)
                 backoffUntil[key] = nil
                 backoffStep[key] = nil
@@ -547,20 +611,25 @@ final class UsageStore: ObservableObject {
             return discover(includeKeyring)
         }
         guard accepts(.gemini, epoch: epoch), Prefs.shared.readAiswKeyringProfiles == includeKeyring else { return }
-        if preserveTransientEmpty(.gemini, discoveredCount: discovery.accounts.count) { return }
+        let paths = Dictionary(uniqueKeysWithValues: discovery.accounts.map {
+            (GeminiProvider.placeholder($0).slotID, $0.secretPath)
+        })
+        let excluded = geminiPolicyExcluded(discovery, includeKeyring: includeKeyring)
+        guard let stale = await retainMissingAccounts(.gemini, discovered: paths, policyExcluded: excluded, epoch: epoch) else { return }
+        if !stale.isEmpty { recordAttempt(.gemini, error: ProviderError.noCredentials("Gemini")) }
 
         let previous = geminiDiscovery
         let prevByKey = Dictionary(uniqueKeysWithValues: previous.accounts.map { ($0.accountKey, $0) })
 
         if discovery.accounts.isEmpty {
             let hadAccounts = !previous.accounts.isEmpty || results.keys.contains(where: { $0.hasPrefix("gemini:") })
-            for key in Array(results.keys) where key.hasPrefix("gemini:") {
+            for key in Array(results.keys) where key.hasPrefix("gemini:") && !stale.contains(key) {
                 commitResult(nil, slot: key)
                 backoffUntil[key] = nil
                 backoffStep[key] = nil
             }
             if geminiDiscovery != discovery { geminiDiscovery = discovery }
-            if hadAccounts {
+            if hadAccounts && stale.isEmpty {
                 await refreshSingleSlot(.gemini, epoch: epoch)
             }
             return
@@ -575,7 +644,7 @@ final class UsageStore: ObservableObject {
         for key in Array(results.keys) {
             guard results[key]?.provider == .gemini else { continue }
             let accountKey = results[key]?.accountKey ?? ""
-            if accountKey.isEmpty || !wantedIDs.contains(accountKey) {
+            if (accountKey.isEmpty || !wantedIDs.contains(accountKey)) && !stale.contains(key) {
                 commitResult(nil, slot: key)
                 backoffUntil[key] = nil
                 backoffStep[key] = nil
@@ -583,7 +652,7 @@ final class UsageStore: ObservableObject {
         }
         for key in Array(backoffUntil.keys) where key.hasPrefix("gemini:") {
             let acctKey = String(key.dropFirst("gemini:".count))
-            if !wantedIDs.contains(acctKey) {
+            if !wantedIDs.contains(acctKey) && !stale.contains(key) {
                 backoffUntil[key] = nil
                 backoffStep[key] = nil
             }
@@ -648,7 +717,8 @@ final class UsageStore: ObservableObject {
                     do {
                         let usage = try await providerGate.run {
                             try await globalGate.run {
-                                try await fetch(account, includeKeyring)
+                                guard await self.accepts(.gemini, epoch: epoch) else { throw CancellationError() }
+                                return try await fetch(account, includeKeyring)
                             }
                         }
                         return (account, slot, .success(usage))
@@ -720,7 +790,9 @@ final class UsageStore: ObservableObject {
         var next = results.filter { $0.value.provider != p }
         next[p.rawValue] = .empty(p)
         commitResults(next)
-        emptyDiscoveryCounts[p] = 0
+        let prefix = p.rawValue + ":"
+        credentialPathsBySlot = credentialPathsBySlot.filter { !$0.key.hasPrefix(prefix) }
+        missingObservations = missingObservations.filter { !$0.key.hasPrefix(prefix) }
         if p == .codex || p == .gemini {
             let prefix = p.rawValue
             for key in Array(backoffUntil.keys) where key == prefix || key.hasPrefix("\(prefix):") {
