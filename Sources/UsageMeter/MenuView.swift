@@ -2,7 +2,7 @@ import AppKit
 import Combine
 
 let panelWidth: CGFloat = 320
-private let listMaxHeight: CGFloat = 460
+private let fallbackListHeight: CGFloat = 460
 private let headerHorizontalPad: CGFloat = 14
 private let cardOuterPad: CGFloat = 10
 private let cardInnerHPad: CGFloat = 11
@@ -27,6 +27,11 @@ final class PanelViewController: NSViewController {
     private let store: UsageStore
     private let openSettings: () -> Void
     private var cancellables = Set<AnyCancellable>()
+    private var presentationVisible = false
+    private var hasRendered = false
+    private var renderDirty = true
+    private var pendingRender: Task<Void, Never>?
+    private var renderGeneration = 0
 
     private let appTile = AppTileView()
     private let titleLabel = NSTextField(labelWithString: "")
@@ -46,13 +51,47 @@ final class PanelViewController: NSViewController {
     private var scrollHeight: NSLayoutConstraint!
     private let footerStack = NSStackView()
     private var rowViewsBySlot: [String: NSView] = [:]
+    private struct CardStructure: Equatable {
+        var usage: ProviderUsage
+        var bucketKeys: [String]
+        var bucketLabels: [String]
+        var sharedReset: Bool
+        var multi: Bool
+        var language: AppLanguage
+        var contrast: Bool
+        var aisw: Bool
+        var mismatch: Bool
+        var switching: String?
+        var showAccessory: Bool
+    }
+    private struct CardBinding {
+        let structure: CardStructure
+        let view: NSView
+        let update: ([UsageBucket], Date) -> Void
+    }
+    private var cardBindings: [String: CardBinding] = [:]
+    private var lastAttention: AttentionInfo?
+    private var switchBanner: NSView?
+    private var switchBannerText: String?
+    private var emptyRow: NSView?
+    private var emptyLanguage: AppLanguage?
+    private var prefsFooter: FooterActionButton?
+    private var quitFooter: FooterActionButton?
+    private var lastHeader: String?
+    private var lastErrorTooltip: String?
+    private var lastFooterLanguage: AppLanguage?
+    private var lastContrast: Bool?
+    private var screenContentBudget: CGFloat?
+    private var measuredListHeight: CGFloat?
+    private var measuredFixedHeight: CGFloat?
+    private var geometryDirty = true
 
     var contentSizeDidChange: ((NSSize) -> Void)?
     /// 測試用：強制模擬本機是否有裝 `aisw`，確保切換按鈕布局在無 `aisw` 環境也能回歸測試。
     var aiswInstalledOverrideForTest: Bool? = nil
 
     private var lang: AppLanguage { Prefs.shared.language }
-    private var isAiswAvailable: Bool { aiswInstalledOverrideForTest ?? GeminiProvider.isAiswInstalled() }
+    private var isAiswAvailable: Bool { aiswInstalledOverrideForTest ?? store.aiswAvailable }
 
     init(store: UsageStore, openSettings: @escaping () -> Void) {
         self.store = store
@@ -84,6 +123,7 @@ final class PanelViewController: NSViewController {
         spinner.style = .spinning
         spinner.controlSize = .small
         spinner.isDisplayedWhenStopped = false
+        spinner.isHidden = true
 
         let titleCol = NSStackView(views: [titleLabel, statusLabel])
         titleCol.orientation = .vertical
@@ -182,7 +222,7 @@ final class PanelViewController: NSViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        let refresh: () -> Void = { [weak self] in Task { @MainActor in self?.rebuild() } }
+        let refresh: () -> Void = { [weak self] in self?.scheduleRender() }
         store.$results.sink { _ in refresh() }.store(in: &cancellables)
         store.$isRefreshing.sink { _ in refresh() }.store(in: &cancellables)
         store.$lastRefresh.sink { _ in refresh() }.store(in: &cancellables)
@@ -190,22 +230,75 @@ final class PanelViewController: NSViewController {
         store.$switchingGeminiProfile.sink { _ in refresh() }.store(in: &cancellables)
         store.$geminiSwitchError.sink { _ in refresh() }.store(in: &cancellables)
         store.$geminiDiscovery.sink { _ in refresh() }.store(in: &cancellables)
+        store.$aiswAvailable.sink { _ in refresh() }.store(in: &cancellables)
         Prefs.shared.objectWillChange.sink { _ in refresh() }.store(in: &cancellables)
-        NSWorkspace.shared.notificationCenter
-            .publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)
-            .sink { _ in refresh() }
-            .store(in: &cancellables)
+        if !store.isFixture {
+            NSWorkspace.shared.notificationCenter
+                .publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)
+                .receive(on: RunLoop.main)
+                .sink { _ in refresh() }
+                .store(in: &cancellables)
+        }
+    }
+
+    private func scheduleRender() {
+        renderDirty = true
+        PerfMetrics.count("panelNotification")
+        guard presentationVisible, pendingRender == nil else { return }
+        PerfMetrics.count("panelFlushScheduled")
+        let generation = renderGeneration
+        pendingRender = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return }
+            guard let self, self.presentationVisible, self.renderGeneration == generation else { return }
+            self.pendingRender = nil
+            if self.renderDirty { self.rebuild() }
+        }
+    }
+
+    // Await the actual queued flush rather than guessing a wall-clock delay in CI.
+    func awaitPendingRenderForTest() async {
+        let task = pendingRender
+        await task?.value
+    }
+
+    /// Called before show; an existing rendered tree is immediately reusable.
+    func prepareForOpen() {
+        _ = view
+        presentationVisible = true
+        if !hasRendered { rebuild() }
+        else if geometryDirty { applyCachedHeight() }
     }
 
     override func viewWillAppear() {
         super.viewWillAppear()
+        PerfMetrics.event("PopoverWillAppear")
+        prepareForOpen()
         enforceActivePopoverSurface()
-        rebuild()
+    }
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        PerfMetrics.event("PopoverDidAppear")
+        // Recompute time-derived presentation and consume latest dirty data.
+        scheduleRender()
+    }
+
+    func presentationDidClose() {
+        presentationVisible = false
+        renderGeneration += 1
+        pendingRender?.cancel()
+        pendingRender = nil
+        renderDirty = true
+    }
+
+    override func viewDidDisappear() {
+        super.viewDidDisappear()
+        presentationDidClose()
     }
 
     /// 強制外層 NSPopoverFrame（NSVisualEffectView）維持 active 狀態，避免未啟用時掉入暗灰材質。
     func enforceActivePopoverSurface() {
-        (view as? PanelRootView)?.enforceActiveSurface()
+        if isViewLoaded { (view as? PanelRootView)?.enforceActiveSurface() }
     }
 
     override func cancelOperation(_ sender: Any?) {
@@ -255,119 +348,201 @@ final class PanelViewController: NSViewController {
         )
     }
 
-    private func rebuild() {
+    func renderForPerformanceTest(now: Date) {
+        _ = view
+        rebuild(now: now)
+    }
+
+    func cardForPerformanceTest(slot: String) -> NSView? { rowViewsBySlot[slot] }
+
+    private func rebuild(now: Date = Date()) {
         guard isViewLoaded else { return }
-        let now = Date()
-        titleLabel.stringValue = Loc.tr("app.title", lang)
+        let perfID = PerfMetrics.begin("PanelRender")
+        defer { PerfMetrics.end("PanelRender", perfID) }
+        PerfMetrics.count("panelRender")
+        renderDirty = false
+        hasRendered = true
+        var layoutDirty = measuredListHeight == nil
+        let language = lang
+        let contrast = Theme.increaseContrast
+        let themeChanged = lastContrast != contrast
+        lastContrast = contrast
+        let title = Loc.tr("app.title", language)
+        if titleLabel.stringValue != title { titleLabel.stringValue = title }
         titleLabel.textColor = Theme.textPrimary
-        refreshButton.toolTip = Loc.tr("btn.refresh", lang)
+        refreshButton.toolTip = Loc.tr("btn.refresh", language)
 
-        let status = statusInfo(now: now)
-        statusLabel.stringValue = status.text
+        let ordered = store.orderedUsages()
+        let active = ordered.filter { usage in
+            guard Prefs.shared.isProviderEnabled(usage.provider) else { return false }
+            if usage.provider == .codex && !usage.accountKey.isEmpty { return Prefs.shared.isCodexAccountEnabled(usage.accountKey) }
+            if usage.provider == .gemini && !usage.accountKey.isEmpty { return Prefs.shared.isGeminiAccountEnabled(usage.accountKey) }
+            return true
+        }
+        let multiCodex = active.filter { $0.provider == .codex }.count > 1
+        let multiGemini = active.filter { $0.provider == .gemini }.count > 1
+
+        let errorUsages = active.filter { $0.error != nil }
+        let status = statusInfo(now: now, errorCount: errorUsages.count)
+        if lastHeader != status.text {
+            statusLabel.stringValue = status.text
+            statusLabel.toolTip = status.text
+            lastHeader = status.text
+        }
         statusLabel.textColor = status.isWarning ? Theme.errorText : Theme.textSecondary
-        statusLabel.toolTip = status.text
 
-        let multiCodex = store.visibleCodexCount > 1
-        let multiGemini = store.visibleGeminiCount > 1
-
-        let errorUsages = store.activeErrorUsages()
         if errorUsages.isEmpty {
             errorBadge.isHidden = true
+            lastErrorTooltip = nil
         } else {
             errorBadge.isHidden = false
             let names = errorUsages.map {
                 $0.rowTitle(multiCodex: multiCodex, multiGemini: multiGemini, lang: lang)
             }
-            errorBadge.configure(count: errorUsages.count, tooltip: names.joined(separator: "\n"))
+            let tooltip = names.joined(separator: "\n")
+            if tooltip != lastErrorTooltip {
+                errorBadge.configure(count: errorUsages.count, tooltip: tooltip)
+                lastErrorTooltip = tooltip
+            }
         }
 
-        if store.isRefreshing {
+        if store.isRefreshing && spinner.isHidden {
             refreshButton.isHidden = true; spinner.isHidden = false; spinner.startAnimation(nil)
-        } else {
+        } else if !store.isRefreshing && !spinner.isHidden {
             spinner.stopAnimation(nil); spinner.isHidden = true; refreshButton.isHidden = false
         }
 
         // 收集顯示中的項目，同時用來建注意橫幅與用量清單
         var visibleEntries: [(usage: ProviderUsage, shown: [UsageBucket])] = []
-        for usage in store.orderedUsages() where Prefs.shared.isProviderEnabled(usage.provider) {
-            if usage.provider == .codex, !usage.accountKey.isEmpty,
-               !Prefs.shared.isCodexAccountEnabled(usage.accountKey) {
-                continue
-            }
-            if usage.provider == .gemini, !usage.accountKey.isEmpty,
-               !Prefs.shared.isGeminiAccountEnabled(usage.accountKey) {
-                continue
-            }
-            let shown = usage.buckets.filter { Prefs.shared.isOn(usage.slotID, $0.key, buckets: usage.buckets) }
-            // 全取消勾選且無錯誤就整家隱藏
+        for usage in active {
+            let enabled = Prefs.shared.effectiveEnabled(usage.slotID, buckets: usage.buckets)
+            let shown = usage.buckets.filter { enabled.contains($0.key) }
             if shown.isEmpty && usage.error == nil && !usage.buckets.isEmpty { continue }
             visibleEntries.append((usage, shown))
         }
 
-        // 重建注意橫幅（有 ≥90% 時才顯示）
-        for v in attentionHost.subviews { v.removeFromSuperview() }
-        attentionBannerView = nil
-        if let attention = Self.attentionBannerInfo(
-            entries: visibleEntries,
-            multiCodex: multiCodex,
-            multiGemini: multiGemini,
-            lang: lang,
-            now: now
-        ) {
-            let banner = makeAttentionBanner(attention)
-            banner.translatesAutoresizingMaskIntoConstraints = false
-            attentionHost.addSubview(banner)
-            NSLayoutConstraint.activate([
-                banner.topAnchor.constraint(equalTo: attentionHost.topAnchor),
-                banner.leadingAnchor.constraint(equalTo: attentionHost.leadingAnchor),
-                banner.trailingAnchor.constraint(equalTo: attentionHost.trailingAnchor),
-                banner.bottomAnchor.constraint(equalTo: attentionHost.bottomAnchor),
-            ])
-            attentionBannerView = banner
+        let nextAttention = Self.attentionBannerInfo(entries: visibleEntries, multiCodex: multiCodex,
+                                                        multiGemini: multiGemini, lang: language, now: now)
+        if nextAttention != lastAttention || themeChanged {
+            let previous = lastAttention
+            lastAttention = nextAttention
+            for v in attentionHost.subviews { v.removeFromSuperview() }
+            attentionBannerView = nil
+            if let attention = nextAttention {
+                let banner = makeAttentionBanner(attention)
+                banner.translatesAutoresizingMaskIntoConstraints = false
+                attentionHost.addSubview(banner)
+                NSLayoutConstraint.activate([
+                    banner.topAnchor.constraint(equalTo: attentionHost.topAnchor),
+                    banner.leadingAnchor.constraint(equalTo: attentionHost.leadingAnchor),
+                    banner.trailingAnchor.constraint(equalTo: attentionHost.trailingAnchor),
+                    banner.bottomAnchor.constraint(equalTo: attentionHost.bottomAnchor),
+                ])
+                attentionBannerView = banner
+            }
+            // The attention banner is explicitly single-line; only its presence or
+            // changed badge/locale can change vertical geometry.
+            if (previous == nil) != (nextAttention == nil) ||
+                (previous?.extraCount ?? 0) != (nextAttention?.extraCount ?? 0) ||
+                lastFooterLanguage != language || themeChanged { layoutDirty = true }
         }
 
-        // 重建各家用量微卡片
-        for v in providerStack.arrangedSubviews { providerStack.removeArrangedSubview(v); v.removeFromSuperview() }
-        rowViewsBySlot.removeAll()
+        var desired: [NSView] = []
+        var nextBindings: [String: CardBinding] = [:]
         var showedGeminiSwitchError = false
-
         for entry in visibleEntries {
             let usage = entry.usage
             if usage.provider == .gemini, !showedGeminiSwitchError,
-               let switchErr = store.geminiSwitchError, !switchErr.isEmpty {
-                let banner = makeSwitchErrorBanner(switchErr)
-                providerStack.addArrangedSubview(banner)
-                banner.widthAnchor.constraint(equalTo: providerStack.widthAnchor).isActive = true
+               let message = store.geminiSwitchError, !message.isEmpty {
+                if switchBanner == nil || switchBannerText != message {
+                    switchBanner = makeSwitchErrorBanner(message)
+                    switchBannerText = message
+                    layoutDirty = true
+                }
+                if let banner = switchBanner { desired.append(banner) }
                 showedGeminiSwitchError = true
             }
-            let card = makeProviderCard(usage, shown: entry.shown,
-                                        multiCodex: multiCodex, multiGemini: multiGemini, now: now)
-            providerStack.addArrangedSubview(card)
-            card.widthAnchor.constraint(equalTo: providerStack.widthAnchor).isActive = true
-            rowViewsBySlot[usage.slotID] = card
+            var metadata = usage
+            metadata.buckets = []
+            metadata.updatedAt = nil
+            let isGemini = usage.provider == .gemini
+            let structure = CardStructure(usage: metadata,
+                bucketKeys: entry.shown.map(\.key), bucketLabels: entry.shown.map(\.label),
+                sharedReset: Self.sharedResetDate(for: entry.shown) != nil,
+                multi: isGemini ? multiGemini : (usage.provider == .codex && multiCodex),
+                language: language, contrast: contrast,
+                aisw: isGemini && isAiswAvailable,
+                mismatch: isGemini && store.geminiDiscovery.liveMismatch,
+                switching: isGemini ? store.switchingGeminiProfile : nil,
+                showAccessory: shouldShowPlanAccessory(usage))
+            let binding: CardBinding
+            if let previous = cardBindings[usage.slotID], previous.structure == structure {
+                binding = previous
+                previous.update(entry.shown, now)
+            } else {
+                let built = makeProviderCard(usage, shown: entry.shown,
+                    multiCodex: multiCodex, multiGemini: multiGemini, now: now)
+                binding = CardBinding(structure: structure, view: built.view, update: built.update)
+                PerfMetrics.count("cardCreate")
+                layoutDirty = true
+            }
+            nextBindings[usage.slotID] = binding
+            desired.append(binding.view)
         }
+        if !showedGeminiSwitchError { switchBanner = nil; switchBannerText = nil }
         if visibleEntries.isEmpty {
-            let empty = makeLabel(Loc.tr("row.noProviders", lang), size: 11, color: Theme.textSecondary)
-            providerStack.addArrangedSubview(empty)
-            empty.widthAnchor.constraint(equalTo: providerStack.widthAnchor).isActive = true
+            if emptyRow == nil || emptyLanguage != language {
+                emptyRow = makeLabel(Loc.tr("row.noProviders", language), size: 11, color: Theme.textSecondary)
+                emptyLanguage = language
+            }
+            if let emptyRow { desired.append(emptyRow) }
+        }
+        cardBindings = nextBindings
+        rowViewsBySlot = nextBindings.mapValues(\.view)
+        let existing = providerStack.arrangedSubviews
+        let orderChanged = existing.count != desired.count ||
+            !zip(existing, desired).allSatisfy { pair in pair.0 === pair.1 }
+        if orderChanged {
+            for v in existing where !desired.contains(where: { $0 === v }) {
+                providerStack.removeArrangedSubview(v)
+                v.removeFromSuperview()
+                PerfMetrics.count("rowRemove")
+            }
+            for (index, v) in desired.enumerated() {
+                let current = providerStack.arrangedSubviews
+                if index < current.count && current[index] === v { continue }
+                if current.contains(where: { $0 === v }) {
+                    providerStack.removeArrangedSubview(v)
+                    v.removeFromSuperview()
+                }
+                providerStack.insertArrangedSubview(v, at: index)
+                v.widthAnchor.constraint(equalTo: providerStack.widthAnchor).isActive = true
+            }
+            layoutDirty = true
         }
 
-        // 重建單列精簡動作列（左：偏好設定… ⌘, ｜ 右：結束 ⌘Q）
-        for v in footerStack.arrangedSubviews { footerStack.removeArrangedSubview(v); v.removeFromSuperview() }
-        let prefsBtn = FooterActionButton(title: Loc.tr("btn.prefs", lang), shortcut: "⌘,") { [weak self] in
-            self?.openSettings()
+        if prefsFooter == nil || quitFooter == nil {
+            let prefsBtn = FooterActionButton(title: Loc.tr("btn.prefs", language), shortcut: "⌘,") { [weak self] in
+                self?.openSettings()
+            }
+            let footerSpacer = NSView()
+            footerSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
+            footerSpacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+            let quitBtn = FooterActionButton(title: Loc.tr("btn.quit", language), shortcut: "⌘Q") {
+                NSApp.terminate(nil)
+            }
+            prefsFooter = prefsBtn; quitFooter = quitBtn
+            for v in [prefsBtn as NSView, footerSpacer, quitBtn] { footerStack.addArrangedSubview(v) }
+            layoutDirty = true
         }
-        let footerSpacer = NSView()
-        footerSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
-        footerSpacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-        let quitBtn = FooterActionButton(title: Loc.tr("btn.quit", lang), shortcut: "⌘Q") {
-            NSApp.terminate(nil)
+        if lastFooterLanguage != language || themeChanged {
+            prefsFooter?.configure(title: Loc.tr("btn.prefs", language))
+            quitFooter?.configure(title: Loc.tr("btn.quit", language))
+            lastFooterLanguage = language
+            layoutDirty = true
         }
-        for v in [prefsBtn as NSView, footerSpacer, quitBtn] {
-            footerStack.addArrangedSubview(v)
-        }
-
-        updateContentSize()
+        if layoutDirty { updateContentSize() }
+        else if geometryDirty { applyCachedHeight() }
     }
 
     private func scrollToProvider(slotID: String) {
@@ -376,9 +551,20 @@ final class PanelViewController: NSViewController {
         doc.scrollToVisible(rectInDoc.insetBy(dx: 0, dy: -6))
     }
 
+    func setScreenContentBudget(_ budget: CGFloat?) {
+        guard screenContentBudget != budget else { return }
+        screenContentBudget = budget
+        geometryDirty = true
+        if presentationVisible && hasRendered { applyCachedHeight() }
+    }
+
     private func updateContentSize() {
+        let perfID = PerfMetrics.begin("PanelLayout")
+        defer { PerfMetrics.end("PanelLayout", perfID) }
+        PerfMetrics.count("panelLayout")
         // 絕不 setFrameSize 到異常高度 — 那會讓 popover 只顯示一截並裁掉 header。
         // 高度用各段加總，不用 view.fittingSize（它會被上一輪 frame 污染）。
+        let savedOrigin = scrollView.contentView.bounds.origin
         scrollHeight.constant = 1
 
         let attentionBlockH: CGFloat
@@ -408,18 +594,33 @@ final class PanelViewController: NSViewController {
             }
             stackH += 3 // providerStack bottom inset
         }
-        scrollHeight.constant = min(max(stackH, 1), listMaxHeight)
-        view.layoutSubtreeIfNeeded()
-
-        // fitting 只量內容高（header 內層 insets 已歸零避開 NSStackView min() 怪癖），
-        // 上下留白由 headerTopPad / headerBottomPad 外層 constraint 提供，這裡要加回去。
         let headerH = max(headerStack.fittingSize.height, 30) + headerTopPad + headerBottomPad
         let footerH = max(footerStack.fittingSize.height, 30)
-        let chrome: CGFloat = 7 + 1 + 5   // gaps around separator
-        let totalH = ceil(headerH + attentionBlockH + scrollHeight.constant + chrome + footerH)
-        let size = NSSize(width: panelWidth, height: max(totalH, 100))
-        preferredContentSize = size
-        contentSizeDidChange?(size)
+        let chrome: CGFloat = 7 + 1 + 5
+        measuredListHeight = max(ceil(stackH), 1)
+        measuredFixedHeight = ceil(headerH + attentionBlockH + chrome + footerH)
+        applyCachedHeight(savedOrigin: savedOrigin)
+    }
+
+    private func applyCachedHeight(savedOrigin: NSPoint? = nil) {
+        guard let natural = measuredListHeight, let fixed = measuredFixedHeight else { return }
+        geometryDirty = false
+        let target = PopoverHeightPolicy.size(naturalList: natural, fixed: fixed,
+            budget: screenContentBudget, fallbackList: fallbackListHeight)
+        let origin = savedOrigin ?? scrollView.contentView.bounds.origin
+        if scrollHeight.constant != target.list { scrollHeight.constant = target.list }
+        let size = NSSize(width: panelWidth, height: target.content)
+        if preferredContentSize != size {
+            preferredContentSize = size
+            contentSizeDidChange?(size)
+            PerfMetrics.count("panelResize")
+        }
+        view.layoutSubtreeIfNeeded()
+        if let doc = scrollView.documentView {
+            let maxY = max(0, doc.bounds.height - scrollView.contentView.bounds.height)
+            scrollView.contentView.scroll(to: NSPoint(x: origin.x, y: min(max(origin.y, 0), maxY)))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
     }
 
     // MARK: - Pure UI helpers (testable)
@@ -437,7 +638,7 @@ final class PanelViewController: NSViewController {
         return earliest
     }
 
-    struct AttentionInfo {
+    struct AttentionInfo: Equatable {
         /// 左側精簡項目名（可優雅尾端省略，不截斷半字）
         var subject: String
         /// 右側固定狀態與倒數（例如「已用完 · 3h03m」或「95% · 3h35m」，絕不截斷）
@@ -638,7 +839,11 @@ final class PanelViewController: NSViewController {
     }
 
     private func makeProviderCard(_ usage: ProviderUsage, shown: [UsageBucket],
-                                  multiCodex: Bool, multiGemini: Bool, now: Date) -> NSView {
+                                  multiCodex: Bool, multiGemini: Bool, now: Date)
+        -> (view: NSView, update: ([UsageBucket], Date) -> Void) {
+        var bucketUpdates: [String: (UsageBucket, Date) -> Void] = [:]
+        var sharedResetLabel: NSTextField?
+        let cardLanguage = lang
         let brand = Theme.brand(for: usage.provider)
         let tile = ProviderTileView(brand: brand)
 
@@ -712,6 +917,7 @@ final class PanelViewController: NSViewController {
                 resetLbl.toolTip = String(format: Loc.tr("tip.resetsAt", lang), absStr)
             }
             head.addArrangedSubview(resetLbl)
+            sharedResetLabel = resetLbl
         }
 
         if usage.provider == .gemini,
@@ -785,10 +991,11 @@ final class PanelViewController: NSViewController {
             }
         } else {
             for b in shown {
-                let row = makeBarRow(b, provider: usage.provider, providerTitle: title,
-                                     hideReset: sharedReset != nil, now: now)
-                col.addArrangedSubview(row)
-                row.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true
+                let built = makeBarRow(b, provider: usage.provider, providerTitle: title,
+                                       hideReset: sharedReset != nil, now: now)
+                col.addArrangedSubview(built.view)
+                built.view.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true
+                bucketUpdates[b.key] = built.update
             }
         }
 
@@ -810,7 +1017,18 @@ final class PanelViewController: NSViewController {
             col.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: cardInnerHPad),
             col.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -cardInnerHPad),
         ])
-        return card
+        return (card, { buckets, date in
+            for bucket in buckets { bucketUpdates[bucket.key]?(bucket, date) }
+            if let label = sharedResetLabel, let reset = Self.sharedResetDate(for: buckets) {
+                let value = formatReset(reset, lang: cardLanguage, glyph: false, now: date)
+                if label.stringValue != value { label.stringValue = value }
+                let color = Self.resetColor(reset, now: date)
+                if label.textColor != color { label.textColor = color }
+                let absolute = formatAbsoluteReset(reset, lang: cardLanguage, now: date)
+                let tooltip = absolute.isEmpty ? nil : String(format: Loc.tr("tip.resetsAt", cardLanguage), absolute)
+                if label.toolTip != tooltip { label.toolTip = tooltip }
+            }
+        })
     }
 
     private func makeStyledProviderTitle(_ title: String) -> NSTextField {
@@ -921,7 +1139,8 @@ final class PanelViewController: NSViewController {
     }
 
     private func makeBarRow(_ b: UsageBucket, provider: ProviderID, providerTitle: String,
-                            hideReset: Bool, now: Date) -> NSView {
+                            hideReset: Bool, now: Date) -> (view: NSView, update: (UsageBucket, Date) -> Void) {
+        let rowLanguage = lang
         let labelText = Loc.tr(b.label, lang)
         let tip = Self.barTooltip(label: labelText, bucket: b, lang: lang, now: now)
 
@@ -982,7 +1201,32 @@ final class PanelViewController: NSViewController {
         h.distribution = .fill
         h.heightAnchor.constraint(greaterThanOrEqualToConstant: 18).isActive = true
         h.toolTip = tip
-        return h
+        PerfMetrics.count("barRowCreate")
+        return (h, { bucket, date in
+            let newTip = Self.barTooltip(label: labelText, bucket: bucket, lang: rowLanguage, now: date)
+            bar.apply(percent: bucket.usedPercent, elapsed: bucket.elapsedFraction(now: date))
+            let newPercent = "\(Int(bucket.usedPercent.rounded()))%"
+            if pct.stringValue != newPercent { pct.stringValue = newPercent }
+            let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: bucket.usedPercent >= 70 ? .semibold : .medium)
+            if pct.font != font { pct.font = font }
+            let color = Self.percentColor(bucket.usedPercent)
+            if pct.textColor != color { pct.textColor = color }
+            let newReset = hideReset ? "" : formatReset(bucket.resetsAt, lang: rowLanguage, glyph: false, now: date)
+            if reset.stringValue != newReset { reset.stringValue = newReset }
+            let resetColor = Self.resetColor(bucket.resetsAt, now: date)
+            if reset.textColor != resetColor { reset.textColor = resetColor }
+            if h.toolTip != newTip {
+                h.toolTip = newTip
+                labelView.toolTip = newTip
+                if let group = labelView as? NSStackView {
+                    for child in group.arrangedSubviews where child is NSTextField { child.toolTip = newTip }
+                }
+                bar.toolTip = newTip
+                bar.setAccessibilityHelp(newTip)
+                pct.toolTip = newTip
+                reset.toolTip = newTip
+            }
+        })
     }
 
     private func makeLabel(_ s: String, size: CGFloat, weight: NSFont.Weight = .regular,
@@ -998,12 +1242,12 @@ final class PanelViewController: NSViewController {
         return tf
     }
 
-    private func statusInfo(now: Date) -> (text: String, isWarning: Bool) {
+    private func statusInfo(now: Date, errorCount: Int) -> (text: String, isWarning: Bool) {
         if store.isRefreshing { return (Loc.tr("status.refreshing", lang), false) }
         let enabledCount = ProviderID.allCases.filter { Prefs.shared.isProviderEnabled($0) }.count
         if enabledCount == 0 { return (Loc.tr("status.noProviders", lang), false) }
-        if store.activeErrorCount > 0 {
-            return (String(format: Loc.tr("status.errors", lang), store.activeErrorCount), true)
+        if errorCount > 0 {
+            return (String(format: Loc.tr("status.errors", lang), errorCount), true)
         }
         guard let last = store.lastSuccessfulRefresh ?? store.lastRefresh else {
             return (Loc.tr("foot.never", lang), false)
@@ -1100,7 +1344,7 @@ final class PanelRootView: NSView {
         var cur: NSView? = superview
         while let v = cur {
             if let vev = v as? NSVisualEffectView {
-                vev.state = .active
+                if vev.state != .active { vev.state = .active }
             }
             cur = v.superview
         }
@@ -1169,7 +1413,15 @@ private final class AccountCardView: NSView {
         updateColors()
     }
 
+    private var lastColorKey: String?
     private func updateColors() {
+        let key = effectiveAppearance.name.rawValue + (Theme.increaseContrast ? ":contrast" : ":normal")
+        guard lastColorKey != key else { return }
+        lastColorKey = key
+        PerfMetrics.count("tilePaletteWrite")
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let fill = Theme.cardFill.cgColor
             self.layer?.backgroundColor = fill
@@ -1242,7 +1494,15 @@ private final class AppTileView: NSView {
         updateColors()
     }
 
+    private var lastColorKey: String?
     private func updateColors() {
+        let key = effectiveAppearance.name.rawValue + (Theme.increaseContrast ? ":contrast" : ":normal")
+        guard lastColorKey != key else { return }
+        lastColorKey = key
+        PerfMetrics.count("tilePaletteWrite")
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let g = Theme.appTileGradient
             self.grad.colors = [g.start.cgColor, g.mid.cgColor, g.end.cgColor]
@@ -1359,7 +1619,15 @@ private final class ProviderTileView: NSView {
         glyph.path = p
     }
 
+    private var lastColorKey: String?
     private func updateColors() {
+        let key = effectiveAppearance.name.rawValue + (Theme.increaseContrast ? ":contrast" : ":normal")
+        guard lastColorKey != key else { return }
+        lastColorKey = key
+        PerfMetrics.count("tilePaletteWrite")
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let g = Theme.brandTileGradient(self.brand)
             self.grad.colors = [g.start.cgColor, g.end.cgColor]
@@ -1414,7 +1682,15 @@ private final class ModelDotView: NSView {
         updateColors()
     }
 
+    private var lastColorKey: String?
     private func updateColors() {
+        let key = effectiveAppearance.name.rawValue + (Theme.increaseContrast ? ":contrast" : ":normal")
+        guard lastColorKey != key else { return }
+        lastColorKey = key
+        PerfMetrics.count("tilePaletteWrite")
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let g = Theme.brandDotGradient(self.brand)
             self.grad.colors = [g.start.cgColor, g.end.cgColor]
@@ -1778,8 +2054,39 @@ final class BarView: NSView {
     private let fillGradient = CAGradientLayer()
     private let paceTick = CALayer()
 
-    var percent: Double = 0 { didSet { needsLayout = true; needsDisplay = true } }
-    var elapsedFraction: Double? = nil { didSet { needsLayout = true; needsDisplay = true } }
+    private var storedPercent: Double = 0
+    private var storedElapsed: Double?
+    private struct GeometryKey: Equatable {
+        let bounds: CGRect
+        let fill: CGFloat
+        let tick: CGFloat?
+    }
+    private struct PaletteKey: Equatable {
+        let appearance: NSAppearance.Name
+        let contrast: Bool
+        let severity: UsageSeverity
+        let overPace: Bool?
+    }
+    private var geometryKey: GeometryKey?
+    private var paletteKey: PaletteKey?
+    var percent: Double {
+        get { storedPercent }
+        set { apply(percent: newValue, elapsed: storedElapsed) }
+    }
+    var elapsedFraction: Double? {
+        get { storedElapsed }
+        set { apply(percent: storedPercent, elapsed: newValue) }
+    }
+    func apply(percent: Double, elapsed: Double?) {
+        guard storedPercent != percent || storedElapsed != elapsed else {
+            updateLayerColors()
+            return
+        }
+        storedPercent = percent
+        storedElapsed = elapsed
+        updateGeometry()
+        updateLayerColors()
+    }
 
     private static let barHeight: CGFloat = 6
     private static let tickWidth: CGFloat = 2.0
@@ -1810,6 +2117,7 @@ final class BarView: NSView {
         layer?.addSublayer(criticalGlowLayer)
         layer?.addSublayer(track)
         layer?.addSublayer(paceTick)
+        PerfMetrics.count("barCreate")
         updateLayerColors()
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -1831,8 +2139,16 @@ final class BarView: NSView {
 
     private func updateLayerColors() {
         let severity = Theme.severity(for: percent)
+        let key = PaletteKey(appearance: effectiveAppearance.name, contrast: Theme.increaseContrast,
+            severity: severity, overPace: elapsedFraction.map { percent / 100 > $0 })
+        guard paletteKey != key else { return }
+        paletteKey = key
+        PerfMetrics.count("barPaletteWrite")
         let grad = Theme.barGradient(for: percent)
         let isCritical = (severity == .critical && percent > 0)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
         effectiveAppearance.performAsCurrentDrawingAppearance {
             self.track.backgroundColor = Theme.trackFill.cgColor
             self.fillGradient.colors = [grad.start.cgColor, grad.end.cgColor]
@@ -1852,31 +2168,35 @@ final class BarView: NSView {
 
     override func layout() {
         super.layout()
+        updateGeometry()
+        updateLayerColors()
+    }
+
+    private func updateGeometry() {
+        let barY = floor((bounds.height - Self.barHeight) / 2)
+        let ratio = CGFloat(min(max(percent, 0) / 100.0, 1.0))
+        let rawFill = bounds.width * ratio
+        let fillW: CGFloat = percent > 0 ? min(bounds.width, max(rawFill, Self.barHeight)) : 0
+        let tick = elapsedFraction.map { max(0, bounds.width - Self.tickWidth) * CGFloat(min(max($0, 0), 1)) }
+        let key = GeometryKey(bounds: bounds, fill: fillW, tick: tick)
+        guard geometryKey != key else { return }
+        geometryKey = key
+        PerfMetrics.count("barGeometryWrite")
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-
-        let barY = floor((bounds.height - Self.barHeight) / 2)
-        track.frame = NSRect(x: 0, y: barY, width: bounds.width, height: Self.barHeight)
-
-        let clampedRatio = CGFloat(min(max(percent, 0) / 100.0, 1.0))
-        let rawFillW = bounds.width * clampedRatio
-        // 非零低百分比至少維持 1 個圓點直徑（barHeight），避免 <6pt 時圓角被擠成細長梭形。
-        let fillW: CGFloat = percent > 0 ? min(bounds.width, max(rawFillW, Self.barHeight)) : 0
-        fillGradient.isHidden = (fillW <= 0)
-        fillGradient.frame = NSRect(x: 0, y: 0, width: fillW, height: Self.barHeight)
-        criticalGlowLayer.frame = NSRect(x: 0, y: barY, width: fillW, height: Self.barHeight)
-
-        if let elapsed = elapsedFraction {
-            let clamped = CGFloat(min(max(elapsed, 0.0), 1.0))
-            let tickX = (bounds.width - Self.tickWidth) * clamped
-            paceTick.isHidden = false
-            paceTick.frame = NSRect(x: tickX, y: 0, width: Self.tickWidth, height: bounds.height)
-        } else {
-            paceTick.isHidden = true
-        }
-
-        CATransaction.commit()
-        updateLayerColors()
+        defer { CATransaction.commit() }
+        let trackFrame = NSRect(x: 0, y: barY, width: bounds.width, height: Self.barHeight)
+        if track.frame != trackFrame { track.frame = trackFrame }
+        let fillFrame = NSRect(x: 0, y: 0, width: fillW, height: Self.barHeight)
+        if fillGradient.frame != fillFrame { fillGradient.frame = fillFrame }
+        let glowFrame = NSRect(x: 0, y: barY, width: fillW, height: Self.barHeight)
+        if criticalGlowLayer.frame != glowFrame { criticalGlowLayer.frame = glowFrame }
+        if fillGradient.isHidden != (fillW <= 0) { fillGradient.isHidden = fillW <= 0 }
+        if let tick {
+            let frame = NSRect(x: tick, y: 0, width: Self.tickWidth, height: bounds.height)
+            if paceTick.frame != frame { paceTick.frame = frame }
+            if paceTick.isHidden { paceTick.isHidden = false }
+        } else if !paceTick.isHidden { paceTick.isHidden = true }
     }
 
     // MARK: - Accessibility
@@ -1927,6 +2247,11 @@ private final class FooterActionButton: NSView {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        updateStyle()
+    }
+
+    func configure(title: String) {
+        if titleLabel.stringValue != title { titleLabel.stringValue = title }
         updateStyle()
     }
 

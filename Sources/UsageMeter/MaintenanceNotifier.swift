@@ -7,7 +7,7 @@ enum MaintenanceNotifier {
 
     @MainActor
     static func notifyIfNeeded(provider: ProviderID, error: ProviderError) {
-        guard let hint = error.maintenanceHint else { return }
+        guard Bundle.main.bundleURL.pathExtension == "app", let hint = error.maintenanceHint else { return }
 
         let key = defaultsPrefix + provider.rawValue + "." + stableKey(hint)
         let defaults = UserDefaults.standard

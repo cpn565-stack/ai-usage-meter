@@ -47,7 +47,7 @@ enum AppearanceMode: String, CaseIterable, Identifiable {
 @MainActor
 final class Prefs: ObservableObject {
     static let shared = Prefs()
-    private let d = UserDefaults.standard
+    private let d: UserDefaults
 
     @Published var language: AppLanguage {
         didSet { d.set(language.rawValue, forKey: "language") }
@@ -111,6 +111,12 @@ final class Prefs: ObservableObject {
     }
 
     private init() {
+        // Self-test processes must not write the installed app's preference domain.
+        if CommandLine.arguments.contains(where: { $0.hasPrefix("--self-test") || $0 == "--render-preview" }) {
+            d = UserDefaults(suiteName: "com.mike.usagemeter.tests." + UUID().uuidString)!
+        } else {
+            d = .standard
+        }
         language = AppLanguage(rawValue: d.string(forKey: "language") ?? "") ?? .system
         pollInterval = PollInterval(rawValue: d.string(forKey: "pollInterval") ?? "") ?? .tenMin
         menuProvider = d.string(forKey: "menuProvider") ?? "all"
@@ -198,37 +204,47 @@ final class Prefs: ObservableObject {
     }
 
     /// 該家目前實際啟用的 bucket key 集合(沒存過就用 defaultOn)。
-    /// 若存過的 key 與目前 API 桶完全不重疊（schema 變更，例如 Gemini 從 per-model 改成家族池），
-    /// 回退 defaultOn，避免細項全部消失。
+    /// 未證實完整 schema 的回應保留歷史選擇；不因暫時缺桶重置偏好。
     /// 部分重疊時沿用舊選擇，但「沒看過的新桶」走 defaultOn（例如 0.2.8 新增的 Gemini 週額度），
     /// 避免 fallback 時代存下的舊子集把新桶永久隱藏；使用者親手關掉的（看過但不在存檔）維持關閉。
     func effectiveEnabled(_ provider: String, buckets: [UsageBucket]) -> Set<String> {
+        guard !buckets.isEmpty else { return [] }
         let available = Set(buckets.map(\.key))
         let legacy = legacyPrefsKey(provider)
-        var seen = Set(seenBuckets[provider] ?? seenBuckets[legacy] ?? [])
-        let fresh = available.subtracting(seen)
-        if !fresh.isEmpty {
-            seen.formUnion(available)
-            seenBuckets[provider] = Array(seen)
-        }
-        let defaults = Set(buckets.filter { $0.defaultOn }.map { $0.key })
+        let seen = Set(seenBuckets[provider] ?? seenBuckets[legacy] ?? [])
+        let defaults = Set(buckets.filter { $0.defaultOn }.map(\.key))
         guard let saved = enabled[provider] ?? enabled[legacy] else { return defaults }
-        // 使用者親手把全部取消勾選 → 存檔是空陣列，尊重它（不要回 defaultOn）
-        if saved.isEmpty { return [] }
-        let kept = Set(saved).intersection(available)
-        if kept.isEmpty {
-            // 存過的 key 與目前完全不重疊（schema 變更）→ 回 defaultOn 並清掉舊存檔
-            enabled[provider] = Array(defaults)
-            return defaults
+        guard !saved.isEmpty else { return [] }
+        return Set(saved).intersection(available).union(available.subtracting(seen).intersection(defaults))
+    }
+
+    /// Unknown/partial schemas must never discard historical choices. Only a caller
+    /// with affirmative full-schema evidence may request destructive migration.
+    func reconcileBuckets(slotID: String, buckets: [UsageBucket], authoritativeSchemaChange: Bool = false) {
+        guard !buckets.isEmpty else { return }
+        let legacy = legacyPrefsKey(slotID)
+        let available = Set(buckets.map(\.key))
+        let seen = Set(seenBuckets[slotID] ?? seenBuckets[legacy] ?? [])
+        let defaults = Set(buckets.filter { $0.defaultOn }.map(\.key))
+        if let prior = enabled[slotID] ?? enabled[legacy], !prior.isEmpty {
+            let saved = Set(prior)
+            let next: Set<String>
+            if authoritativeSchemaChange && saved.isDisjoint(with: available) && !defaults.isEmpty {
+                next = defaults
+            } else {
+                next = saved.union(available.subtracting(seen).intersection(defaults))
+            }
+            // Do not turn a temporary response into an explicit "all off".
+            if !next.isEmpty && (next != saved || (enabled[slotID] == nil && slotID != legacy)) {
+                enabled[slotID] = next.sorted()
+                PerfMetrics.count("prefsWrite")
+            }
         }
-        let newcomers = fresh.intersection(defaults)
-        if !newcomers.isEmpty {
-            // 沒看過的新桶自動顯示一次，並寫回存檔；之後的開關都基於這份完整選擇
-            let migrated = kept.union(newcomers)
-            enabled[provider] = Array(migrated)
-            return migrated
+        let nextSeen = seen.union(available)
+        if nextSeen != seen || seenBuckets[slotID] == nil {
+            seenBuckets[slotID] = nextSeen.sorted()
+            PerfMetrics.count("prefsWrite")
         }
-        return kept
     }
 
     func isOn(_ provider: String, _ key: String, buckets: [UsageBucket]) -> Bool {
@@ -236,10 +252,17 @@ final class Prefs: ObservableObject {
     }
 
     func toggle(_ provider: String, _ key: String, on: Bool, buckets: [UsageBucket]) {
-        // 與之前存的聯集：fallback（桶不全）時開關一次，不丟掉當下沒看到的桶的選擇。
-        var set = Set(enabled[provider] ?? []).union(effectiveEnabled(provider, buckets: buckets))
+        guard !buckets.isEmpty else { return }
+        reconcileBuckets(slotID: provider, buckets: buckets)
+        let legacy = legacyPrefsKey(provider)
+        var set = Set(enabled[provider] ?? enabled[legacy] ?? [])
+            .union(effectiveEnabled(provider, buckets: buckets))
         if on { set.insert(key) } else { set.remove(key) }
-        enabled[provider] = Array(set)
+        let next = set.sorted()
+        if enabled[provider] != next {
+            enabled[provider] = next
+            PerfMetrics.count("prefsWrite")
+        }
     }
 
     /// 測試用快照(避免 self-test 弄髒使用者偏好)。

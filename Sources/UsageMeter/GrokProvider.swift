@@ -211,7 +211,9 @@ enum GrokProvider {
         if let usage = try? parseBillingResponse(data), !usage.buckets.isEmpty {
             return usage
         }
+        try await Task.sleep(nanoseconds: 600_000_000)
         (code, data) = try await callBilling(store.accessToken)
+        if code == 429 { throw ProviderError.rateLimited }
         if code == 200, let usage = try? parseBillingResponse(data), !usage.buckets.isEmpty {
             return usage
         }

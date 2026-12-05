@@ -30,6 +30,8 @@ enum Net {
         req.timeoutInterval = 25
         req.httpBody = body
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        let perfID = PerfMetrics.begin("NetworkRequest")
+        defer { PerfMetrics.end("NetworkRequest", perfID) }
         let (data, resp) = try await URLSession.shared.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
         return (code, data)
