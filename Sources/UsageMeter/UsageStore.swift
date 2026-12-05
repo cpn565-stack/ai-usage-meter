@@ -611,7 +611,8 @@ final class UsageStore: ObservableObject {
             if p == .codex {
                 out.append(contentsOf: items.sorted(by: Self.codexDisplayOrder))
             } else if p == .gemini, items.contains(where: { !$0.accountKey.isEmpty }) {
-                out.append(contentsOf: items.sorted(by: geminiDisplayOrder))
+                let scores = Dictionary(uniqueKeysWithValues: items.map { ($0.slotID, geminiUsageScore($0)) })
+                out.append(contentsOf: items.sorted { geminiDisplayOrder($0, $1, scores: scores) })
             } else if let usage = items.first {
                 out.append(usage)
             }
@@ -619,7 +620,7 @@ final class UsageStore: ObservableObject {
         return out
     }
 
-    private func geminiDisplayOrder(_ a: ProviderUsage, _ b: ProviderUsage) -> Bool {
+    private func geminiDisplayOrder(_ a: ProviderUsage, _ b: ProviderUsage, scores: [String: Double?]) -> Bool {
         let active = geminiDiscovery.accounts.first(where: \.isActive)?.accountKey
         let aActive = a.isActiveAccount || (!a.accountKey.isEmpty && a.accountKey == active)
         let bActive = b.isActiveAccount || (!b.accountKey.isEmpty && b.accountKey == active)
@@ -630,8 +631,8 @@ final class UsageStore: ObservableObject {
         }
 
         if Prefs.shared.geminiSortOrder == .activeThenLowestUsage {
-            let sa = geminiUsageScore(a)
-            let sb = geminiUsageScore(b)
+            let sa = scores[a.slotID] ?? nil
+            let sb = scores[b.slotID] ?? nil
             switch (sa, sb) {
             case let (x?, y?) where x != y:
                 return x < y

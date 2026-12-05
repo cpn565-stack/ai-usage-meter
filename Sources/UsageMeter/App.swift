@@ -47,6 +47,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.contentViewController = panel
         applyAppearance()
         installPopoverDismissMonitors()
+        NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.refreshScreenBudgetIfShown() }
+            .store(in: &cancellables)
 
         // 監聽外觀偏好與系統深淺切換，即時同步至 popover 與偏好設定視窗。
         Prefs.shared.$appearanceMode
@@ -125,6 +129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             presentationGeneration += 1
             let generation = presentationGeneration
             applyAppearance()
+            panel.setScreenContentBudget(screenBudget(for: button))
             panel.prepareForOpen()
             // D2 穩定啟用態：先啟用 .accessory app 並設為 key window，避免 NSPopoverFrame 掉入未啟用暗灰材質，
             // 同時讓 ⌘R / ⌘, / ⌘Q / Esc 打開當下即可使用。
@@ -139,6 +144,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             Task { await store.refreshIfStale(60) }
         }
+    }
+
+    private func refreshScreenBudgetIfShown() {
+        guard popover?.isShown == true, let button = statusItem?.button else { return }
+        panel.setScreenContentBudget(screenBudget(for: button))
+    }
+
+    private func screenBudget(for button: NSStatusBarButton) -> CGFloat? {
+        guard let window = button.window else { return nil }
+        let anchor = window.convertToScreen(button.convert(button.bounds, to: nil))
+        let screen = NSScreen.screens.max { lhs, rhs in
+            let l = lhs.frame.intersection(anchor), r = rhs.frame.intersection(anchor)
+            let la = l.isNull ? 0 : l.width * l.height
+            let ra = r.isNull ? 0 : r.width * r.height
+            return la < ra
+        }
+        let target = screen.flatMap { $0.frame.intersects(anchor) ? $0 : nil } ?? window.screen ?? NSScreen.main
+        guard let target else { return nil }
+        return PopoverHeightPolicy.budget(anchor: anchor, visibleFrame: target.visibleFrame)
     }
 
     private func installPopoverDismissMonitors() {
