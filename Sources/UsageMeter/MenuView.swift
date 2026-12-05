@@ -289,7 +289,7 @@ final class PanelViewController: NSViewController {
 
     /// 強制外層 NSPopoverFrame（NSVisualEffectView）維持 active 狀態，避免未啟用時掉入暗灰材質。
     func enforceActivePopoverSurface() {
-        (view as? PanelRootView)?.enforceActiveSurface()
+        if isViewLoaded { (view as? PanelRootView)?.enforceActiveSurface() }
     }
 
     override func cancelOperation(_ sender: Any?) {
@@ -339,14 +339,20 @@ final class PanelViewController: NSViewController {
         )
     }
 
-    private func rebuild() {
+    func renderForPerformanceTest(now: Date) {
+        _ = view
+        rebuild(now: now)
+    }
+
+    func cardForPerformanceTest(slot: String) -> NSView? { rowViewsBySlot[slot] }
+
+    private func rebuild(now: Date = Date()) {
         guard isViewLoaded else { return }
         let perfID = PerfMetrics.begin("PanelRender")
         defer { PerfMetrics.end("PanelRender", perfID) }
         PerfMetrics.count("panelRender")
         renderDirty = false
         hasRendered = true
-        let now = Date()
         var layoutDirty = measuredListHeight == nil
         let language = lang
         let contrast = Theme.increaseContrast
@@ -378,6 +384,7 @@ final class PanelViewController: NSViewController {
         let errorUsages = active.filter { $0.error != nil }
         if errorUsages.isEmpty {
             errorBadge.isHidden = true
+            lastErrorTooltip = nil
         } else {
             errorBadge.isHidden = false
             let names = errorUsages.map {

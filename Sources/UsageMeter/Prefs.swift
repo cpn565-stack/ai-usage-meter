@@ -204,8 +204,7 @@ final class Prefs: ObservableObject {
     }
 
     /// 該家目前實際啟用的 bucket key 集合(沒存過就用 defaultOn)。
-    /// 若存過的 key 與目前 API 桶完全不重疊（schema 變更，例如 Gemini 從 per-model 改成家族池），
-    /// 回退 defaultOn，避免細項全部消失。
+    /// 未證實完整 schema 的回應保留歷史選擇；不因暫時缺桶重置偏好。
     /// 部分重疊時沿用舊選擇，但「沒看過的新桶」走 defaultOn（例如 0.2.8 新增的 Gemini 週額度），
     /// 避免 fallback 時代存下的舊子集把新桶永久隱藏；使用者親手關掉的（看過但不在存檔）維持關閉。
     func effectiveEnabled(_ provider: String, buckets: [UsageBucket]) -> Set<String> {

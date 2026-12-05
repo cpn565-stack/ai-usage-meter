@@ -25,6 +25,7 @@ final class UsageStore: ObservableObject {
     @Published var switchingGeminiProfile: String? = nil
     @Published var geminiSwitchError: String? = nil
     @Published private(set) var aiswAvailable = false
+    private let dependencies: UsageStoreDependencies
     private var credentialPreparation: Task<Void, Never>?
     private var codexDiscoveryTask: Task<CodexDiscovery, Never>?
     private var lastCodexDiscovery: Date?
@@ -59,11 +60,12 @@ final class UsageStore: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
 
     /// - Parameter skipInitialRefresh: self-test / 布局探測用,不連網。
-    init(skipInitialRefresh: Bool = false) {
+    init(skipInitialRefresh: Bool = false, dependencies: UsageStoreDependencies? = nil) {
+        self.dependencies = dependencies ?? (skipInitialRefresh ? .offline : .live)
         for p in ProviderID.allCases { results[p.rawValue] = .empty(p) }
         if !skipInitialRefresh {
             credentialPreparation = Task.detached(priority: .utility) {
-                AtomicSecureFile.convergeUserCredentialPermissions()
+                await BlockingDiscovery.run { AtomicSecureFile.convergeUserCredentialPermissions() }
             }
             let watcher = AiswWatcher { [weak self] in
                 Task { @MainActor in await self?.syncGeminiFromDisk() }
@@ -169,11 +171,14 @@ final class UsageStore: ObservableObject {
         if !force, let last = lastCodexDiscovery, Date().timeIntervalSince(last) < 30 {
             return cachedCodexDiscovery ?? codexDiscovery
         }
+        let discover = dependencies.codexDiscovery
         let task = Task.detached(priority: .utility) {
-            let id = PerfMetrics.begin("Discovery")
-            defer { PerfMetrics.end("Discovery", id) }
-            PerfMetrics.count("codexDiscovery")
-            return CodexProvider.discover()
+            await BlockingDiscovery.run {
+                let id = PerfMetrics.begin("Discovery")
+                defer { PerfMetrics.end("Discovery", id) }
+                PerfMetrics.count("codexDiscovery")
+                return discover()
+            }
         }
         codexDiscoveryTask = task
         let discovery = await task.value
@@ -186,7 +191,8 @@ final class UsageStore: ObservableObject {
     private func updateAiswAvailability(force: Bool) async {
         if !force, let last = lastAiswCheck, Date().timeIntervalSince(last) < 60 { return }
         lastAiswCheck = Date()
-        let available = await Task.detached(priority: .utility) { GeminiProvider.isAiswInstalled() }.value
+        let check = dependencies.aiswAvailable
+        let available = await BlockingDiscovery.run { check() }
         if aiswAvailable != available { aiswAvailable = available }
     }
 
@@ -349,7 +355,8 @@ final class UsageStore: ObservableObject {
         let slot = p.rawValue
         if let until = backoffUntil[slot], Date() < until { return }
         do {
-            let usage = try await globalFetchGate.run { try await fetchProvider(p) }
+            let fetch = dependencies.singleFetch
+            let usage = try await globalFetchGate.run { try await fetch(p) }
             guard accepts(p, epoch: epoch) else { return }
             recordAttempt(p, error: nil)
             commitResult(usage, slot: slot)
@@ -393,7 +400,10 @@ final class UsageStore: ObservableObject {
     private func refreshCodex(epoch: Int) async {
         let discovery = await discoverCodex(force: true)
         guard accepts(.codex, epoch: epoch) else { return }
-        if preserveTransientEmpty(.codex, discoveredCount: discovery.accounts.count) { return }
+        if preserveTransientEmpty(.codex, discoveredCount: discovery.accounts.count) {
+            recordAttempt(.codex, error: ProviderError.noCredentials("Codex"))
+            return
+        }
         if codexDiscovery != discovery { codexDiscovery = discovery }
         let wanted = discovery.accounts.filter { Prefs.shared.isCodexAccountEnabled($0.accountId) }
         let wantedIDs = Set(wanted.map(\.accountId))
@@ -408,6 +418,7 @@ final class UsageStore: ObservableObject {
 
         if wanted.isEmpty {
             if discovery.accounts.isEmpty {
+                recordAttempt(.codex, error: ProviderError.noCredentials("Codex"))
                 var empty = ProviderUsage.empty(.codex)
                 empty.error = ProviderError.noCredentials("~/.codex/auth.json").errorDescription
                 empty.updatedAt = Date()
@@ -428,10 +439,11 @@ final class UsageStore: ObservableObject {
                 let slot = CodexProvider.placeholder(account).slotID
                 if let until = backoffUntil[slot], Date() < until { continue }
                 let providerGate = codexFetchGate, globalGate = globalFetchGate
+                let fetch = dependencies.codexFetch
                 group.addTask {
                     do {
                         let usage = try await providerGate.run {
-                            try await globalGate.run { try await CodexProvider.fetch(account: account) }
+                            try await globalGate.run { try await fetch(account) }
                         }
                         return (slot, CodexProvider.placeholder(account), .success(usage))
                     } catch {
@@ -474,9 +486,13 @@ final class UsageStore: ObservableObject {
 
     private func refreshGemini(epoch: Int) async {
         let includeKeyring = Prefs.shared.readAiswKeyringProfiles
-        let discovery = await Task.detached(priority: .utility) {
-            GeminiProvider.discoverForApp(includeSystemKeyring: includeKeyring)
-        }.value
+        let discover = dependencies.geminiDiscovery
+        let discovery = await BlockingDiscovery.run {
+            let id = PerfMetrics.begin("Discovery")
+            defer { PerfMetrics.end("Discovery", id) }
+            PerfMetrics.count("geminiDiscovery")
+            return discover(includeKeyring)
+        }
         guard accepts(.gemini, epoch: epoch), Prefs.shared.readAiswKeyringProfiles == includeKeyring else { return }
         if preserveTransientEmpty(.gemini, discoveredCount: discovery.accounts.count) { return }
         if geminiDiscovery != discovery { geminiDiscovery = discovery }
@@ -523,9 +539,13 @@ final class UsageStore: ObservableObject {
 
     private func performSyncGeminiFromDisk(epoch: Int) async {
         let includeKeyring = Prefs.shared.readAiswKeyringProfiles
-        let discovery = await Task.detached(priority: .utility) {
-            GeminiProvider.discoverForApp(includeSystemKeyring: includeKeyring)
-        }.value
+        let discover = dependencies.geminiDiscovery
+        let discovery = await BlockingDiscovery.run {
+            let id = PerfMetrics.begin("Discovery")
+            defer { PerfMetrics.end("Discovery", id) }
+            PerfMetrics.count("geminiDiscovery")
+            return discover(includeKeyring)
+        }
         guard accepts(.gemini, epoch: epoch), Prefs.shared.readAiswKeyringProfiles == includeKeyring else { return }
         if preserveTransientEmpty(.gemini, discoveredCount: discovery.accounts.count) { return }
 
@@ -623,11 +643,12 @@ final class UsageStore: ObservableObject {
         await withTaskGroup(of: (GeminiAccount, String, GeminiFetchOutcome).self) { group in
             for (account, slot) in eligible {
                 let providerGate = geminiFetchGate, globalGate = globalFetchGate
+                let fetch = dependencies.geminiFetch
                 group.addTask {
                     do {
                         let usage = try await providerGate.run {
                             try await globalGate.run {
-                                try await GeminiProvider.fetch(account: account, allowLiveKeychainRescue: includeKeyring)
+                                try await fetch(account, includeKeyring)
                             }
                         }
                         return (account, slot, .success(usage))
@@ -728,8 +749,13 @@ final class UsageStore: ObservableObject {
     /// Only accepted data reconciles preferences; reads/rendering are pure.
     private func commitResults(_ next: [String: ProviderUsage]) {
         guard next != results else { return }
-        for (slot, usage) in next where results[slot]?.buckets != usage.buckets && usage.error == nil {
-            Prefs.shared.reconcileBuckets(slotID: slot, buckets: usage.buckets)
+        for (slot, usage) in next where usage.error == nil {
+            let previous = results[slot]
+            let keys = usage.buckets.map { ($0.key, $0.defaultOn) }
+            let oldKeys = previous?.buckets.map { ($0.key, $0.defaultOn) } ?? []
+            if previous == nil || previous?.error != nil || !keys.elementsEqual(oldKeys, by: { $0.0 == $1.0 && $0.1 == $1.1 }) {
+                Prefs.shared.reconcileBuckets(slotID: slot, buckets: usage.buckets)
+            }
         }
         results = next
         PerfMetrics.count("resultsCommit")

@@ -31,11 +31,14 @@ if CommandLine.arguments.contains("--diagnose") || CommandLine.arguments.contain
 // `--self-test`:全部 self-test(發版前請跑這個)。
 if CommandLine.arguments.contains("--self-test")
     || CommandLine.arguments.contains("--self-test-parsers")
-    || CommandLine.arguments.contains("--self-test-layout") {
+    || CommandLine.arguments.contains("--self-test-layout")
+    || CommandLine.arguments.contains("--self-test-performance") {
     let runParsers = CommandLine.arguments.contains("--self-test")
         || CommandLine.arguments.contains("--self-test-parsers")
     let runLayout = CommandLine.arguments.contains("--self-test")
         || CommandLine.arguments.contains("--self-test-layout")
+    let runPerformance = CommandLine.arguments.contains("--self-test") ||
+        CommandLine.arguments.contains("--self-test-performance")
     var failed = false
     if runParsers {
         do {
@@ -67,6 +70,25 @@ if CommandLine.arguments.contains("--self-test")
             failed = true
         } else {
             for line in layoutLines { print(line) }
+        }
+    }
+    if runPerformance {
+        let sem = DispatchSemaphore(value: 0)
+        var testError: Error?
+        var testLines: [String] = []
+        Task { @MainActor in
+            do { testLines = try await PerformanceSelfTests.run() }
+            catch { testError = error }
+            sem.signal()
+        }
+        while sem.wait(timeout: .now() + 0.02) == .timedOut {
+            RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+        }
+        if let testError {
+            print("✗ Performance self-test failed:", testError.localizedDescription)
+            failed = true
+        } else {
+            for line in testLines { print(line) }
         }
     }
     exit(failed ? 1 : 0)

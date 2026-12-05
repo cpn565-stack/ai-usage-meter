@@ -3,7 +3,7 @@ import Combine
 
 /// 純 menu bar app 進入點:NSStatusItem + NSPopover(取代 SwiftUI MenuBarExtra,降低常駐記憶體)。
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var store: UsageStore!
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
@@ -17,6 +17,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastMenuPercent: Int?
     private var lastMenuButton: NSStatusBarButton?
     private var hasMenuRender = false
+    private var lastMenuAppearance: NSAppearance.Name?
+    private var lastMenuContrast: Bool?
     private var titlePending = false
     private var appearancePending = false
 
@@ -41,12 +43,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.contentSizeDidChange = { [weak self] size in
             self?.popover.contentSize = size
         }
+        popover.delegate = self
         popover.behavior = .transient
         popover.animates = false
         popover.contentSize = NSSize(width: panelWidth, height: 280)
         popover.contentViewController = panel
         applyAppearance()
         installPopoverDismissMonitors()
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.scheduleTitle() }
+            .store(in: &cancellables)
         NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.refreshScreenBudgetIfShown() }
@@ -95,6 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.appearancePending = false
             self.applyAppearance()
+            self.scheduleTitle()
         }
     }
 
@@ -102,8 +110,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let button = statusItem?.button else { return }
         let percent = store.menuBarPercent
         let rounded = percent.map { Int(min(max($0, 0), 100).rounded()) }
-        guard !hasMenuRender || lastMenuButton !== button || lastMenuPercent != rounded else { return }
+        let appearance = button.effectiveAppearance.name
+        let contrast = Theme.increaseContrast
+        guard !hasMenuRender || lastMenuButton !== button || lastMenuPercent != rounded ||
+            lastMenuAppearance != appearance || lastMenuContrast != contrast else { return }
         hasMenuRender = true
+        lastMenuAppearance = appearance
+        lastMenuContrast = contrast
         lastMenuButton = button
         lastMenuPercent = rounded
         MenuBarRenderer.apply(to: button, percent: percent)
@@ -183,6 +196,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let statusWindow = statusItem.button?.window,
            event.window === statusWindow { return }
         closePopover()
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        presentationGeneration += 1
+        panel?.presentationDidClose()
     }
 
     private func closePopover() {
