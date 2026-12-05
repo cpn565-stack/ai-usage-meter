@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-06
+
 ### Added
+- **選單列使用中 Gemini 動態跟隨與 `all` 主力口徑對齊（OPT-01）**：多帳號 Gemini 新增 `Gemini(使用中)`（`gemini:__active__`）來源並支援選擇特定額度窗口（切換後若新帳號暫缺該桶則安全回退該帳號最高百分比，不洗掉原窗口設定）；`全部(最高)`（`all`）在多帳號 Gemini 存在使用中／實際登入帳號時僅納入主力帳號，不再被已切走的 `100%` 備用帳號卡住。
+- **多帳號 Gemini 備用卡片智慧收折（OPT-02）**：偏好設定新增「精簡收折備用帳號（點擊卡片可展開）」（預設關閉），將非使用中、無錯誤之備用帳號收折為單行微卡片（顯示最高百分比與語意色、展開箭頭及 `[切換]` 按鈕，100% 備用帳號仍醒目顯示紅字），支援點擊標題區獨立展開／收合且不攔截 `[切換]` 按鈕，緊湊態下純數值變動走原位更新（0 次卡片重建）。
+- **Grok Bot 與 Codex 輕量本機目錄監聽（OPT-03）**：新增 `LocalStoreWatcher`（`O_EVTONLY` + 去抖動），即時監聽 Grok Bot `sand-client-persistence` 週快取更新（含父目錄自動掛載）以及已知存在的 `~/.codex`／`~/.codex-*` 憑證目錄（以 `auth.json` 指紋過濾 `history.jsonl`／log 等無關寫入，嚴禁監聽 `$HOME` 根目錄，測試模式零啟動）。
+- **額度重置到期單發補抓（OPT-04）**：自動針對高用量桶（`≥50%`）或正決定選單列百分比之桶，於 `resetsAt + 5s` 單獨補抓該供應商（嚴格排除手動模式、Grok Bot 與 429 退避，並附 60 秒防迴圈冷卻）。
 - **Grok Bot**：選單多一列，只讀 Grok Bot 寫在本機的週用量快取（`~/Library/Application Support/Grok Bot/sand-client-persistence` 裡的 `weekly-usage.cache`）。不打 API、不解密 Keychain。數字跟 Grok CLI 的額度分開；快取要等 Grok Bot 自己更新，過期仍顯示最後一次百分比。沒開過 Grok Bot 時提示先開啟。
 - **Codex 多帳號**：自動發現 `~/.codex` 與 `~/.codex-*`（`CODEX_HOME`，例如 `codex-work`），依 ChatGPT `account_id` 去重後並排顯示（`Codex · 預設` / `Codex · work`）。同一帳號的複本只認一份 canonical home（`~/.codex` 優先），refresh token 只寫回那份 `auth.json`。偏好設定可單獨開關帳號；選單列可鎖定其中一個或取 Codex 最高。
 - **Gemini / aisw 深度整合（Antigravity）**：
@@ -17,6 +23,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 偏好設定新增 Gemini 帳號排序（依名稱／依最低用量優先）與 macOS Keychain 讀取開關（同時控制共用即時登入 `gemini/antigravity` 並集／救援與 `aisw` `system_keyring` 設定檔，預設關閉以確保檔案型設定檔零鑰匙圈彈窗，啟用時附 session 拒絕存取守衛）；暫時性錯誤時保留既有額度條。
 
 ### Changed
+- **Popover 快取優先效能重構與螢幕自適應高度（PR #6，見 `PERFORMANCE_OPTIMIZATION_SPEC_20261205_v1.1.md`）**：
+  - `Prefs` 讀取路徑全面純函式化（0 次寫入或通知）；Popover 與偏好設定關閉期間維持 0 次 UI 重建／排版，可見時採 50ms 合併更新窗。
+  - 引入 `CardStructure` 結構快取與原位數值更新閉包，複用卡片、進度條與 `CALayer` 實例，並依狀態列圖示所在螢幕動態計算 `PopoverHeightPolicy` 自適應高度。
+  - 多供應商並行刷新搭配 `FetchGate` 併發上限（全域 6、Codex/Gemini 各 3）、設定世代檢查（generation guard）與連續兩次缺檔確認才移除登出帳號。
+- **省電排程、Codex 雙端點並行與背景憑證 I/O（OPT-04～06）**：
+  - 例行輪詢計時器加入 `Timer.tolerance`（10% 彈性、上限 180 秒），讓 macOS 合併背景喚醒以節省電力。
+  - `CodexProvider` 將 `/codex/usage` 與 `/wham/rate-limit-reset-credits` 改為 `async let` 並行請求，並在關閉「顯示重置數量」時短路跳過第二支 API（重新開啟時自動背景補抓）。
+  - `Date.fromISO`／`Date.toISOString` 改以 `NSLock` 快取靜態 `ISO8601DateFormatter`；Claude、Codex、Grok 與 Grok Bot 初始憑證讀取／解密移入 `BlockingDiscovery.runThrowing` 背景佇列。
 - **UI v2 色彩、微卡片與底色啟用態鎖定（見 `UI_COLOR_SURFACE_SPEC_20261203.md`）**：
   - **底色啟用態穩定化**：`togglePopover()` 顯示時主動啟用 `.accessory` app 並呼叫 `makeKey()`，`PanelRootView` 掛載進視窗後將外層 `NSPopoverFrame`（`NSVisualEffectView`）鎖定為 `state = .active`，並明確設定非 vibrant 的 `.aqua`／`.darkAqua` 外觀，徹底修掉 macOS 26 下未啟用時掉成 `#4F4F4F` 暗灰導致黑字對比崩潰的問題（同時讓 `⌘R`／`⌘,`／`⌘Q`／`Esc` 一點開就能直接按）。
   - **語意漸層色階與品牌小面積識別**：抽離 `Theme.swift`，進度條改用 `CAGradientLayer` 語意漸層（`<70%` 青綠→天藍、`70–89%` 琥珀→橘、`≥90%` 紅＋柔和光暈、刻度加粗至 `2pt`）；Header 新增 25pt App 漸層圖塊，各家卡片標題列加入 16pt 向量品牌圖塊與品牌色方案徽章，Gemini 多模型卡片內依 bucket key 前綴顯示 5.5pt Gemini／Claude 模型圓點並精簡列標籤。
@@ -32,11 +46,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **面板拋光**：header 上緣改為明確 16pt（之前貼邊太擠；注意 NSStackView 橫向排列時上下 edgeInsets 會被取成 `min(top, bottom)` 兩邊通用，所以上下留白改用外層 constraint 常數）、標題/狀態列間距、provider 段落與列間距放寬、進度條 7→8pt 藥丸形、底部動作列留白增加。
 
 ### Fixed
+- **編譯器零警告與系統維護通知三語系化（OPT-07）**：`MaintenanceNotifier` 改用 `@preconcurrency import UserNotifications` 消除 Xcode MacOSX 26.5 SDK 下的 Sendable 閉包擷取警告（Debug／Release 建置皆達 0 warnings），並將 API 變更維護通知標題與內文納入繁中／日／英三語系。
 - **Gemini 喚醒／續期重複跳出 macOS 鑰匙圈密碼詢問**：`discoverForApp` 與 400/401 救援原本在關閉 Keychain 讀取時仍會讀取 `gemini/antigravity`，導致系統喚醒或 `agy`／`aisw` 更新 Keychain ACL 後反覆彈窗。現在預設關閉 Keychain 讀取時，只要存在檔案型 `aisw`／`jetski` 帳號就完全不呼叫 macOS Keychain；同時為 `NSWorkspace.didWakeNotification` 加入 3 秒可取消去抖（且跳過測試模式註冊），避免喚醒瞬間搶跑重整。
 - **Gemini 用量讀不到**：2026-10-17 起 `daily-cloudcode-pa` 的 `retrieveUserQuotaSummary` 依 User-Agent 過濾群組。舊的 `antigravity/windows/amd64` 只回 Claude/GPT，Gemini Models 整組消失（回應仍是 200，所以不會退回 models）。改送 `antigravity/cli/…`（與 `agy` 1.4.0 相同的 cli subclient）後，Gemini 週 / 5 小時與獨立的 Gemini 4 Argon 週額度都會回來。Argon 顯示名含 “Gemini”，解析時先認成自己的池，避免被併進 Gemini 週額度。
 - **Gemini 數字與官方不符**：改打 `daily-cloudcode-pa.googleapis.com`（官方 UI 與 `agy` CLI 用的 channel）。舊的 stable host 回的 Gemini 池與官方不一致（週 62% vs 86%、5h 100% vs 78%，reset 也不同窗），3p 池兩邊則一致。用 proxy 追 `agy` 的連線目標確認。
 - **Gemini 週額度消失**：API 其實正常回傳 4 個桶，是 `enabledBuckets` 存著 fallback 時代的舊子集（只有兩個 5h），0.2.8 新增週額度後因部分重疊仍沿用舊子集，週額度被過濾掉。Prefs 現在記住各家「看過的桶」，沒看過的新桶走 `defaultOn` 自動顯示，親手關掉的維持關閉；fallback（桶不全）時開關也不再丟掉沒看到的桶的選擇。升級後下次刷新自動恢復顯示，無需手動重勾。
 - **Gemini 標籤被截斷**：用量列標籤欄從 74pt 放寬到 110pt（`Claude/GPT · 5 小時` 需約 106pt），並加上 tooltip。
+
+### Security
+- **0600 原子憑證寫入、跨行程續期防競態與 Sparkle 由內而外簽章**：新增 `AtomicSecureFile`（`0700` 私有目錄、`0600` 原子寫入、保留符號連結並阻擋 symlink loop、啟動時自動收斂既有憑證與備份權限）；Claude、Codex 與 Grok 續期導入 `KeyedAsyncMutex` 單飛去重、續期前重讀與 400/401 救援；`package.sh` 改用 Sparkle 2 標準由內而外（Inside-Out）簽章並強制通過 `codesign --verify --deep --strict`。
 
 ## [0.2.8] - 2026-07-25
 

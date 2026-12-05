@@ -25,12 +25,12 @@ Built with native AppKit (`NSStatusItem` + `NSPopover`). No Dock icon, no backgr
 
 ## Features
 
-- **Five providers** — Claude, Codex, Gemini, Grok, and Grok Bot side by side. Codex shows each unique ChatGPT account from `~/.codex` and `~/.codex-*` (`CODEX_HOME`). Gemini tracks Antigravity accounts from file-backed `aisw` profiles (`$AISW_HOME` or `~/.aisw`) and `~/.gemini/jetski-standalone-oauth-token` with zero Keychain prompts by default, plus optional opt-in macOS Keychain reading (live `gemini/antigravity` union/rescue and `aisw` `system_keyring` profiles), live file watching, one-click `aisw` switching, active/live mismatch indicators, and sort options. Grok Bot is one weekly bar from its on-disk cache, separate from the Grok CLI row.
-- **Official numbers** — polls each vendor's real usage API (not a local token estimate). Grok Bot does not poll: it shows the weekly snapshot Grok Bot last wrote locally.
-- **Per-bucket detail** — 5h / weekly windows, Claude scoped limits, Gemini family pools (Gemini + Claude/GPT × week/5h), Grok weekly split (Chat / Build / Imagine / Other).
-- **Menu-bar percentage** — show all (max) or a specific provider/bucket.
-- **Auto token refresh** — refreshes OAuth tokens and writes them back when needed.
-- **Configurable** — poll interval, launch at login, which items to show, UI language (繁體中文 / 日本語 / English).
+- **Five providers** — Claude, Codex, Gemini, Grok, and Grok Bot side by side. Codex shows each unique ChatGPT account from `~/.codex` and `~/.codex-*` (`CODEX_HOME`). Gemini tracks Antigravity accounts from file-backed `aisw` profiles (`$AISW_HOME` or `~/.aisw`) and `~/.gemini/jetski-standalone-oauth-token` with zero Keychain prompts by default, plus optional opt-in macOS Keychain reading (live `gemini/antigravity` union/rescue and `aisw` `system_keyring` profiles), live file watching, one-click `aisw` switching, active/live mismatch indicators, sort options, and optional **compact single-line backup cards** (click a card to expand/collapse). Grok Bot is one weekly bar from its on-disk cache, separate from the Grok CLI row.
+- **Official numbers & instant local sync** — polls each vendor's real usage API (not a local token estimate) with `Timer.tolerance` power coalescing and precision `resetsAt + 5s` single-provider boundary wakeups, while watching `aisw` / `~/.gemini`, `.codex*` (`auth.json` fingerprinted), and Grok Bot `sand-client-persistence` locally for zero-polling updates.
+- **Per-bucket detail** — 5h / weekly windows, Claude scoped limits, Gemini family pools (Gemini + Argon + Claude/GPT × week/5h), Grok weekly split (Chat / Build / Imagine / Other).
+- **Menu-bar percentage** — show `All (max)` (aligned to active/live Gemini accounts when using multi-account `aisw`), dynamically follow `Gemini (active)` (with optional window selection), or lock to a specific provider/account/bucket.
+- **Auto token refresh** — refreshes OAuth tokens and writes them back atomically (`0600`) when needed.
+- **Configurable & adaptive UI** — Appearance mode (`System` / `Light` / `Dark`), screen-adaptive popover height (`PopoverHeightPolicy`), poll interval, launch at login, visible buckets, and UI language (繁體中文 / 日本語 / English).
 
 ## Requirements (per provider)
 
@@ -53,14 +53,16 @@ cp Secrets.example.swift Sources/UsageMeter/Secrets.swift   # first time only
 ./scripts/verify.sh           # build + parser + layout self-tests (required before release)
 ./package.sh                  # → UsageMeter.app
 ./make-dmg.sh                 # → UsageMeter-<version>.dmg
-VERSION=0.2.3 ./make-dmg.sh
+VERSION=0.3.0 ./make-dmg.sh
 
-swift run UsageMeter --once        # fetch once to terminal
-swift run UsageMeter --diagnose    # read-only credential check
-swift run UsageMeter --self-test   # offline tests
+swift run UsageMeter --once                    # fetch once to terminal
+swift run UsageMeter --diagnose                # read-only credential check
+swift run UsageMeter --self-test               # full offline test suite (parsers + layout + performance)
+swift run UsageMeter --self-test-performance   # performance, concurrency & watcher regression tests only
+swift run UsageMeter --render-preview /tmp/um  # render offline Light/Dark popover & settings PNGs
 ```
 
-Release automation: push a tag `v*` (e.g. `v0.2.3`). CI runs `--self-test`, packages the DMG, and publishes a GitHub Release.
+Release automation: push a tag `v*` (e.g. `v0.3.0`). CI runs `--self-test`, packages the DMG, and publishes a GitHub Release.
 
 **Do not tag a release unless `./scripts/verify.sh` is green.**
 
