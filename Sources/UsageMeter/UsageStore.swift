@@ -57,11 +57,12 @@ final class UsageStore: ObservableObject {
                 }
             }
         }
-        // 更新頻率改變時重設計時器。
-        Prefs.shared.$pollInterval
-            .sink { [weak self] iv in self?.reschedule(iv) }
-            .store(in: &cancellables)
-        reschedule(Prefs.shared.pollInterval)
+        // A fixture never schedules real background work.
+        if !skipInitialRefresh {
+            Prefs.shared.$pollInterval
+                .sink { [weak self] iv in self?.reschedule(iv) }
+                .store(in: &cancellables)
+        }
     }
 
     deinit {
@@ -90,7 +91,7 @@ final class UsageStore: ObservableObject {
     func replaceResultsForTest(_ map: [ProviderID: ProviderUsage]) {
         var next: [String: ProviderUsage] = [:]
         for (_, usage) in map { next[usage.slotID] = usage }
-        results = next
+        commitResults(next)
         lastRefresh = Date()
         lastSuccessfulRefresh = Date()
         isRefreshing = false
@@ -99,7 +100,7 @@ final class UsageStore: ObservableObject {
     func replaceResultsForTest(_ items: [ProviderUsage]) {
         var next: [String: ProviderUsage] = [:]
         for usage in items { next[usage.slotID] = usage }
-        results = next
+        commitResults(next)
         lastRefresh = Date()
         lastSuccessfulRefresh = Date()
         isRefreshing = false
@@ -209,7 +210,7 @@ final class UsageStore: ObservableObject {
         let slot = p.rawValue
         if let until = backoffUntil[slot], Date() < until { return }
         do {
-            results[slot] = try await fetchProvider(p)
+            commitResult(try await fetchProvider(p), slot: slot)
             lastSuccessfulRefresh = Date()
             backoffStep[slot] = nil
             backoffUntil[slot] = nil
@@ -219,7 +220,7 @@ final class UsageStore: ObservableObject {
             var cur = results[slot] ?? .empty(p)
             cur.error = error.localizedDescription
             cur.updatedAt = Date()
-            results[slot] = cur
+            commitResult(cur, slot: slot)
         }
     }
 
@@ -233,7 +234,7 @@ final class UsageStore: ObservableObject {
             guard results[key]?.provider == .codex else { continue }
             let accountKey = results[key]?.accountKey ?? ""
             if accountKey.isEmpty || !wantedIDs.contains(accountKey) {
-                results[key] = nil
+                commitResult(nil, slot: key)
             }
         }
 
@@ -242,7 +243,7 @@ final class UsageStore: ObservableObject {
                 var empty = ProviderUsage.empty(.codex)
                 empty.error = ProviderError.noCredentials("~/.codex/auth.json").errorDescription
                 empty.updatedAt = Date()
-                results[ProviderID.codex.rawValue] = empty
+                commitResult(empty, slot: ProviderID.codex.rawValue)
             }
             return
         }
@@ -250,32 +251,42 @@ final class UsageStore: ObservableObject {
         for account in wanted {
             let usage = CodexProvider.placeholder(account)
             if results[usage.slotID] == nil {
-                results[usage.slotID] = usage
+                commitResult(usage, slot: usage.slotID)
             }
         }
 
-        await withTaskGroup(of: (String, ProviderUsage, ProviderError?).self) { group in
+        await withTaskGroup(of: (String, ProviderUsage, Result<ProviderUsage, Error>).self) { group in
             for account in wanted {
                 let slot = CodexProvider.placeholder(account).slotID
                 if let until = backoffUntil[slot], Date() < until { continue }
                 group.addTask {
                     do {
-                        return (slot, try await CodexProvider.fetch(account: account), nil)
-                    } catch let error as ProviderError {
-                        return (slot, CodexProvider.failed(account: account, message: error.errorDescription ?? "\(error)"), error)
+                        return (slot, CodexProvider.placeholder(account), .success(try await CodexProvider.fetch(account: account)))
                     } catch {
-                        return (slot, CodexProvider.failed(account: account, message: error.localizedDescription), nil)
+                        return (slot, CodexProvider.placeholder(account), .failure(error))
                     }
                 }
             }
-            for await (slot, usage, error) in group {
-                if let error {
-                    applyFailure(slot: slot, provider: .codex, existing: usage, error: error)
-                } else {
-                    results[slot] = usage
+            for await (slot, fallback, outcome) in group {
+                guard !Task.isCancelled, Prefs.shared.isProviderEnabled(.codex),
+                      Prefs.shared.isCodexAccountEnabled(fallback.accountKey) else { continue }
+                switch outcome {
+                case .success(let usage):
+                    commitResult(usage, slot: slot)
                     lastSuccessfulRefresh = Date()
                     backoffStep[slot] = nil
                     backoffUntil[slot] = nil
+                case .failure(let error):
+                    if error is CancellationError { continue }
+                    let previous = results[slot] ?? fallback
+                    if let typed = error as? ProviderError {
+                        applyFailure(slot: slot, provider: .codex, existing: previous, error: typed)
+                    } else {
+                        var failed = previous
+                        failed.error = error.localizedDescription
+                        failed.updatedAt = Date()
+                        commitResult(failed, slot: slot)
+                    }
                 }
             }
         }
@@ -298,7 +309,7 @@ final class UsageStore: ObservableObject {
 
         if discovery.accounts.isEmpty {
             for key in Array(results.keys) where key.hasPrefix("gemini:") {
-                results[key] = nil
+                commitResult(nil, slot: key)
                 backoffUntil[key] = nil
                 backoffStep[key] = nil
             }
@@ -306,14 +317,14 @@ final class UsageStore: ObservableObject {
             return
         }
 
-        results[ProviderID.gemini.rawValue] = nil
+        commitResult(nil, slot: ProviderID.gemini.rawValue)
         backoffUntil[ProviderID.gemini.rawValue] = nil
         backoffStep[ProviderID.gemini.rawValue] = nil
         for key in Array(results.keys) {
             guard results[key]?.provider == .gemini else { continue }
             let accountKey = results[key]?.accountKey ?? ""
             if accountKey.isEmpty || !wantedIDs.contains(accountKey) {
-                results[key] = nil
+                commitResult(nil, slot: key)
                 backoffUntil[key] = nil
                 backoffStep[key] = nil
             }
@@ -325,9 +336,9 @@ final class UsageStore: ObservableObject {
             let placeholder = GeminiProvider.placeholder(account)
             if var existing = results[placeholder.slotID] {
                 applyAccountMetadata(account, to: &existing)
-                results[placeholder.slotID] = existing
+                commitResult(existing, slot: placeholder.slotID)
             } else {
-                results[placeholder.slotID] = placeholder
+                commitResult(placeholder, slot: placeholder.slotID)
             }
         }
 
@@ -346,7 +357,7 @@ final class UsageStore: ObservableObject {
         if discovery.accounts.isEmpty {
             let hadAccounts = !previous.accounts.isEmpty || results.keys.contains(where: { $0.hasPrefix("gemini:") })
             for key in Array(results.keys) where key.hasPrefix("gemini:") {
-                results[key] = nil
+                commitResult(nil, slot: key)
                 backoffUntil[key] = nil
                 backoffStep[key] = nil
             }
@@ -360,14 +371,14 @@ final class UsageStore: ObservableObject {
         let wanted = discovery.accounts.filter { Prefs.shared.isGeminiAccountEnabled($0.accountKey) }
         let wantedIDs = Set(wanted.map(\.accountKey))
 
-        results[ProviderID.gemini.rawValue] = nil
+        commitResult(nil, slot: ProviderID.gemini.rawValue)
         backoffUntil[ProviderID.gemini.rawValue] = nil
         backoffStep[ProviderID.gemini.rawValue] = nil
         for key in Array(results.keys) {
             guard results[key]?.provider == .gemini else { continue }
             let accountKey = results[key]?.accountKey ?? ""
             if accountKey.isEmpty || !wantedIDs.contains(accountKey) {
-                results[key] = nil
+                commitResult(nil, slot: key)
                 backoffUntil[key] = nil
                 backoffStep[key] = nil
             }
@@ -400,16 +411,16 @@ final class UsageStore: ObservableObject {
                 backoffStep[slot] = nil
                 if var existing = results[slot] {
                     applyAccountMetadata(account, to: &existing)
-                    results[slot] = existing
+                    commitResult(existing, slot: slot)
                 } else {
-                    results[slot] = placeholder
+                    commitResult(placeholder, slot: slot)
                 }
                 toFetch.append(account)
             } else if var existing = results[slot] {
                 let before = existing
                 applyAccountMetadata(account, to: &existing)
                 if existing != before {
-                    results[slot] = existing
+                    commitResult(existing, slot: slot)
                 }
             }
         }
@@ -450,7 +461,7 @@ final class UsageStore: ObservableObject {
                 switch outcome {
                 case .success(var usage):
                     applyAccountMetadata(account, to: &usage)
-                    results[slot] = usage
+                    commitResult(usage, slot: slot)
                     lastSuccessfulRefresh = Date()
                     backoffStep[slot] = nil
                     backoffUntil[slot] = nil
@@ -484,7 +495,7 @@ final class UsageStore: ObservableObject {
         applyAccountMetadata(account, to: &existing)
         existing.error = message
         existing.updatedAt = Date()
-        results[slot] = existing
+        commitResult(existing, slot: slot)
     }
 
     private func applyAccountMetadata(_ account: GeminiAccount, to usage: inout ProviderUsage) {
@@ -506,7 +517,7 @@ final class UsageStore: ObservableObject {
         results.removeValue(forKey: ProviderID.codex.rawValue)
         for account in wanted {
             let usage = CodexProvider.placeholder(account)
-            results[usage.slotID] = usage
+            commitResult(usage, slot: usage.slotID)
         }
     }
 
@@ -525,15 +536,15 @@ final class UsageStore: ObservableObject {
         results.removeValue(forKey: ProviderID.gemini.rawValue)
         for account in wanted {
             let usage = GeminiProvider.placeholder(account)
-            results[usage.slotID] = usage
+            commitResult(usage, slot: usage.slotID)
         }
     }
 
     private func disableProvider(_ p: ProviderID) {
         for key in Array(results.keys) where results[key]?.provider == p {
-            results[key] = nil
+            commitResult(nil, slot: key)
         }
-        results[p.rawValue] = .empty(p)
+        commitResult(.empty(p), slot: p.rawValue)
         if p == .codex || p == .gemini {
             let prefix = p.rawValue
             for key in Array(backoffUntil.keys) where key == prefix || key.hasPrefix("\(prefix):") {
@@ -556,7 +567,24 @@ final class UsageStore: ObservableObject {
         var cur = existing
         cur.error = error.errorDescription
         cur.updatedAt = Date()
-        results[slot] = cur
+        commitResult(cur, slot: slot)
+    }
+
+    /// Only accepted data reconciles preferences; reads/rendering are pure.
+    private func commitResults(_ next: [String: ProviderUsage]) {
+        guard next != results else { return }
+        for (slot, usage) in next where results[slot]?.buckets != usage.buckets && usage.error == nil {
+            Prefs.shared.reconcileBuckets(slotID: slot, buckets: usage.buckets)
+        }
+        results = next
+        PerfMetrics.count("resultsCommit")
+    }
+
+    private func commitResult(_ usage: ProviderUsage?, slot: String) {
+        guard results[slot] != usage else { return }
+        var next = results
+        next[slot] = usage
+        commitResults(next)
     }
 
     func orderedUsages() -> [ProviderUsage] {
