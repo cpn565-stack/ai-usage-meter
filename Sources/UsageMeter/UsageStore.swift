@@ -15,6 +15,7 @@ func fetchProvider(_ p: ProviderID) async throws -> ProviderUsage {
 
 @MainActor
 final class UsageStore: ObservableObject {
+    let isFixture: Bool
     /// 以 slotID 為鍵（單帳號是 provider rawValue；多帳號是 `codex:<id>` / `gemini:<email>`）。
     @Published var results: [String: ProviderUsage] = [:]
     @Published var isRefreshing = false
@@ -62,6 +63,7 @@ final class UsageStore: ObservableObject {
 
     /// - Parameter skipInitialRefresh: self-test / 布局探測用,不連網。
     init(skipInitialRefresh: Bool = false, dependencies: UsageStoreDependencies? = nil) {
+        self.isFixture = skipInitialRefresh
         self.dependencies = dependencies ?? (skipInitialRefresh ? .offline : .live)
         for p in ProviderID.allCases { results[p.rawValue] = .empty(p) }
         if !skipInitialRefresh {
@@ -811,7 +813,7 @@ final class UsageStore: ObservableObject {
             backoffStep[slot] = step
             backoffUntil[slot] = Date().addingTimeInterval(step)
         }
-        MaintenanceNotifier.notifyIfNeeded(provider: provider, error: error)
+        if !isFixture { MaintenanceNotifier.notifyIfNeeded(provider: provider, error: error) }
         var cur = existing
         cur.error = error.errorDescription
         cur.updatedAt = Date()

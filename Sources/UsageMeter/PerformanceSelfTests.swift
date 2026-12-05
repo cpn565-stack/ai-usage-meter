@@ -133,8 +133,11 @@ enum PerformanceSelfTests {
         panel.prepareForOpen()
         PerfMetrics.resetForTest()
         for _ in 0..<100 { store.lastRefresh = Date() }
-        try await Task.sleep(nanoseconds: 150_000_000)
-        try expect(PerfMetrics.snapshot()["panelRender", default: 0] == 1, "burst not coalesced")
+        let scheduled = PerfMetrics.snapshot()["panelFlushScheduled", default: 0]
+        try expect(scheduled == 1, "burst scheduled \(scheduled) flushes instead of one")
+        await panel.awaitPendingRenderForTest()
+        let rendered = PerfMetrics.snapshot()["panelRender", default: 0]
+        try expect(rendered == 1, "burst rendered \(rendered) times instead of once")
         panel.presentationDidClose()
     }
 

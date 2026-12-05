@@ -232,17 +232,20 @@ final class PanelViewController: NSViewController {
         store.$geminiDiscovery.sink { _ in refresh() }.store(in: &cancellables)
         store.$aiswAvailable.sink { _ in refresh() }.store(in: &cancellables)
         Prefs.shared.objectWillChange.sink { _ in refresh() }.store(in: &cancellables)
-        NSWorkspace.shared.notificationCenter
-            .publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)
-            .receive(on: RunLoop.main)
-            .sink { _ in refresh() }
-            .store(in: &cancellables)
+        if !store.isFixture {
+            NSWorkspace.shared.notificationCenter
+                .publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)
+                .receive(on: RunLoop.main)
+                .sink { _ in refresh() }
+                .store(in: &cancellables)
+        }
     }
 
     private func scheduleRender() {
         renderDirty = true
         PerfMetrics.count("panelNotification")
         guard presentationVisible, pendingRender == nil else { return }
+        PerfMetrics.count("panelFlushScheduled")
         let generation = renderGeneration
         pendingRender = Task { @MainActor [weak self] in
             do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return }
@@ -250,6 +253,12 @@ final class PanelViewController: NSViewController {
             self.pendingRender = nil
             if self.renderDirty { self.rebuild() }
         }
+    }
+
+    // Await the actual queued flush rather than guessing a wall-clock delay in CI.
+    func awaitPendingRenderForTest() async {
+        let task = pendingRender
+        await task?.value
     }
 
     /// Called before show; an existing rendered tree is immediately reusable.
