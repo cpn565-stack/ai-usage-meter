@@ -47,6 +47,117 @@ enum AtomicSecureFile {
     static let tempMarker = ".umtmp."
     private static let maxSymlinkDepth = 32
 
+    struct FileSnapshot: Sendable {
+        let resolvedPath: String
+        let dev: dev_t
+        let ino: ino_t
+        let size: off_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let data: Data
+    }
+
+    /// 讀取目標檔案的一致性快照（拒絕符號連結葉節點本身、確認一般檔身分，並驗證讀取前後 `stat` 與內容長度一致）。
+    static func readSnapshot(at rawPath: String, fileManager: FileManager = .default) throws -> FileSnapshot {
+        let resolvedPath = try resolveTargetPath(rawPath, fileManager: fileManager)
+        let fd = Darwin.open(resolvedPath, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else {
+            let err = errno
+            throw posixError(err, path: resolvedPath)
+        }
+        defer { _ = Darwin.close(fd) }
+
+        var st1 = stat()
+        guard Darwin.fstat(fd, &st1) == 0 else {
+            let err = errno
+            throw posixError(err, path: resolvedPath)
+        }
+        guard (st1.st_mode & S_IFMT) == S_IFREG else {
+            throw posixError(EPERM, path: resolvedPath)
+        }
+
+        let content = try readAllBytes(fromFD: fd, expectedSize: Int(max(0, st1.st_size)), path: resolvedPath)
+
+        var st2 = stat()
+        guard Darwin.fstat(fd, &st2) == 0 else {
+            let err = errno
+            throw posixError(err, path: resolvedPath)
+        }
+        guard st1.st_dev == st2.st_dev,
+              st1.st_ino == st2.st_ino,
+              st1.st_size == st2.st_size,
+              st1.st_mtimespec.tv_sec == st2.st_mtimespec.tv_sec,
+              st1.st_mtimespec.tv_nsec == st2.st_mtimespec.tv_nsec,
+              Int64(content.count) == Int64(st2.st_size) else {
+            throw posixError(EAGAIN, path: resolvedPath)
+        }
+
+        return FileSnapshot(
+            resolvedPath: resolvedPath,
+            dev: st2.st_dev,
+            ino: st2.st_ino,
+            size: st2.st_size,
+            mtimeSec: st2.st_mtimespec.tv_sec,
+            mtimeNsec: st2.st_mtimespec.tv_nsec,
+            data: content
+        )
+    }
+
+    private static func readAllBytes(fromFD fd: Int32, expectedSize: Int, path: String) throws -> Data {
+        var out = Data()
+        if expectedSize > 0 {
+            out.reserveCapacity(expectedSize)
+        }
+        var chunk = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            let n = chunk.withUnsafeMutableBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                return Darwin.read(fd, base, rawBuf.count)
+            }
+            if n > 0 {
+                out.append(chunk, count: n)
+            } else if n == 0 {
+                break
+            } else {
+                let err = errno
+                if err == EINTR { continue }
+                throw posixError(err == 0 ? EIO : err, path: path)
+            }
+        }
+        return out
+    }
+
+    private static func matchesSnapshot(_ expected: FileSnapshot, atExactPath path: String) -> Bool {
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return false }
+        defer { _ = Darwin.close(fd) }
+
+        var st1 = stat()
+        guard Darwin.fstat(fd, &st1) == 0,
+              (st1.st_mode & S_IFMT) == S_IFREG,
+              st1.st_dev == expected.dev,
+              st1.st_ino == expected.ino,
+              st1.st_size == expected.size,
+              st1.st_mtimespec.tv_sec == expected.mtimeSec,
+              st1.st_mtimespec.tv_nsec == expected.mtimeNsec else {
+            return false
+        }
+        guard let bytes = try? readAllBytes(fromFD: fd, expectedSize: Int(max(0, st1.st_size)), path: path),
+              bytes == expected.data else {
+            return false
+        }
+        var st2 = stat()
+        guard Darwin.fstat(fd, &st2) == 0,
+              st2.st_dev == expected.dev,
+              st2.st_ino == expected.ino,
+              st2.st_size == expected.size,
+              st2.st_mtimespec.tv_sec == expected.mtimeSec,
+              st2.st_mtimespec.tv_nsec == expected.mtimeNsec else {
+            return false
+        }
+        return true
+    }
+
     /// 解析目標路徑：若目標檔本身是 symlink，解析至最終實質路徑（保留使用者 dotfile symlink 不被 rename 切斷）；
     /// 若目標檔尚未存在，則解析其父目錄 symlink。超過 32 層迴圈拋出 ELOOP。
     static func resolveTargetPath(_ rawPath: String, fileManager: FileManager = .default) throws -> String {
@@ -216,6 +327,166 @@ enum AtomicSecureFile {
         if dirFD >= 0 {
             _ = Darwin.fsync(dirFD)
             _ = Darwin.close(dirFD)
+        }
+    }
+
+    /// 先完成 `0o600` 暫存檔寫入與 `fsync`，再以 `renamex_np(..., RENAME_SWAP)` 原子交換目標檔並立即核對被置換出的舊檔快照；
+    /// 若序列化／備份／`fsync`／交換瞬間已有外部行程輪替、覆寫、刪除或改指符號連結，立即無損回滾外部檔案並回傳 `false`。
+    static func replacePrivateDataIfUnchanged(
+        _ data: Data,
+        expecting expected: FileSnapshot,
+        to filePath: String,
+        permissions: mode_t = 0o600,
+        fileManager: FileManager = .default,
+        beforeSwapHookForTest: (() throws -> Void)? = nil
+    ) throws -> Bool {
+        guard let initialResolved = try? resolveTargetPath(filePath, fileManager: fileManager),
+              initialResolved == expected.resolvedPath else {
+            return false
+        }
+        let resolvedPath = expected.resolvedPath
+        let parentPath = (resolvedPath as NSString).deletingLastPathComponent
+        let baseName = (resolvedPath as NSString).lastPathComponent
+        var isDir: ObjCBool = false
+        guard fileManager.fileExists(atPath: parentPath, isDirectory: &isDir), isDir.boolValue else {
+            return false
+        }
+
+        let pid = ProcessInfo.processInfo.processIdentifier
+        var fd: Int32 = -1
+        var tmpPath = ""
+        for _ in 0..<3 {
+            let candidate = (parentPath as NSString).appendingPathComponent(
+                ".\(baseName)\(tempMarker)\(pid).\(UUID().uuidString)"
+            )
+            fd = Darwin.open(candidate, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, permissions)
+            if fd >= 0 {
+                tmpPath = candidate
+                break
+            }
+            let err = errno
+            if err != EEXIST {
+                throw posixError(err, path: candidate)
+            }
+        }
+        guard fd >= 0 else {
+            throw posixError(EEXIST, path: resolvedPath)
+        }
+
+        var shouldUnlinkTmp = true
+        var fdOpen = true
+        defer {
+            if fdOpen { _ = Darwin.close(fd) }
+            if shouldUnlinkTmp && !tmpPath.isEmpty { _ = Darwin.unlink(tmpPath) }
+        }
+
+        if Darwin.fchmod(fd, permissions) != 0 {
+            let err = errno
+            throw posixError(err, path: tmpPath)
+        }
+
+        if !data.isEmpty {
+            try data.withUnsafeBytes { rawBuffer in
+                guard let basePtr = rawBuffer.baseAddress else { return }
+                var offset = 0
+                while offset < rawBuffer.count {
+                    let written = Darwin.write(fd, basePtr.advanced(by: offset), rawBuffer.count - offset)
+                    if written > 0 {
+                        offset += written
+                    } else {
+                        let err = errno
+                        if written < 0 && err == EINTR {
+                            continue
+                        }
+                        throw posixError(err == 0 ? EIO : err, path: tmpPath)
+                    }
+                }
+            }
+        }
+
+        if Darwin.fsync(fd) != 0 {
+            let err = errno
+            throw posixError(err, path: tmpPath)
+        }
+        var tmpStat = stat()
+        guard Darwin.fstat(fd, &tmpStat) == 0 else {
+            let err = errno
+            throw posixError(err, path: tmpPath)
+        }
+        let stagedDev = tmpStat.st_dev
+        let stagedIno = tmpStat.st_ino
+
+        fdOpen = false
+        if Darwin.close(fd) != 0 {
+            let err = errno
+            throw posixError(err, path: tmpPath)
+        }
+
+        if let beforeSwapHookForTest {
+            try beforeSwapHookForTest()
+        }
+
+        // 交換前快速預檢：若外部在序列化／備份／fsync 期間已改動、刪除或改指符號連結，完全不觸碰目標檔。
+        guard (try? resolveTargetPath(filePath, fileManager: fileManager)) == resolvedPath,
+              matchesSnapshot(expected, atExactPath: resolvedPath) else {
+            return false
+        }
+
+        if Darwin.renamex_np(tmpPath, resolvedPath, UInt32(RENAME_SWAP)) == 0 {
+            // 交換後核對 tmpPath 上被換出的實體檔案是否確為 expected 快照。
+            if matchesSnapshot(expected, atExactPath: tmpPath) {
+                _ = Darwin.unlink(tmpPath)
+                shouldUnlinkTmp = false
+                let dirFD = Darwin.open(parentPath, O_RDONLY | O_DIRECTORY)
+                if dirFD >= 0 {
+                    _ = Darwin.fsync(dirFD)
+                    _ = Darwin.close(dirFD)
+                }
+                return true
+            }
+
+            // 微秒級跨行程競態：tmpPath 現持有外部剛寫入的新檔，若目標仍為本行程暫存檔則立即原位換回外部新檔。
+            for _ in 0..<3 {
+                var curTarget = stat()
+                guard Darwin.lstat(resolvedPath, &curTarget) == 0 else { break }
+                if curTarget.st_dev == stagedDev && curTarget.st_ino == stagedIno {
+                    _ = Darwin.renamex_np(tmpPath, resolvedPath, UInt32(RENAME_SWAP))
+                } else {
+                    var curTmp = stat()
+                    if Darwin.lstat(tmpPath, &curTmp) == 0,
+                       curTmp.st_ino != stagedIno,
+                       (curTmp.st_mtimespec.tv_sec > curTarget.st_mtimespec.tv_sec ||
+                        (curTmp.st_mtimespec.tv_sec == curTarget.st_mtimespec.tv_sec &&
+                         curTmp.st_mtimespec.tv_nsec > curTarget.st_mtimespec.tv_nsec)) {
+                        _ = Darwin.renamex_np(tmpPath, resolvedPath, UInt32(RENAME_SWAP))
+                    }
+                    break
+                }
+            }
+            return false
+        } else {
+            let err = errno
+            if err == ENOENT {
+                return false
+            }
+            if err == ENOTSUP || err == EINVAL {
+                guard (try? resolveTargetPath(filePath, fileManager: fileManager)) == resolvedPath,
+                      matchesSnapshot(expected, atExactPath: resolvedPath) else {
+                    return false
+                }
+                if Darwin.rename(tmpPath, resolvedPath) != 0 {
+                    let renErr = errno
+                    throw posixError(renErr, path: resolvedPath)
+                }
+                shouldUnlinkTmp = false
+                let dirFD = Darwin.open(parentPath, O_RDONLY | O_DIRECTORY)
+                if dirFD >= 0 {
+                    _ = Darwin.fsync(dirFD)
+                    _ = Darwin.close(dirFD)
+                }
+                return true
+            }
+            throw posixError(err, path: resolvedPath)
         }
     }
 

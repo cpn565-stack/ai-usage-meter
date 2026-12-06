@@ -136,6 +136,15 @@ enum GrokBotProvider {
         return String(data: data, encoding: .utf8)
     }
 
+    /// 僅將 `account-slot` 與 `*.weekly-usage.cache` 視為週用量相關 `.blob`，
+    /// 避免監聽目錄內其他數十個無關設定 `.blob` 佔用 FD 與觸發無謂喚醒。
+    static func isUsageRelevantBlobURL(_ url: URL) -> Bool {
+        guard url.pathExtension.lowercased() == "blob" else { return false }
+        let stem = url.deletingPathExtension().lastPathComponent
+        guard let key = decodePersistenceKey(stem) else { return false }
+        return key == accountSlotKey || isWeeklyCacheKey(key)
+    }
+
     private static func isWeeklyCacheKey(_ key: String) -> Bool {
         key.hasPrefix(accountKeyPrefix) && key.hasSuffix(cacheKeySuffix)
     }

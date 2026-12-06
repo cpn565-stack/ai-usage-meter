@@ -103,7 +103,8 @@ enum ClaudeProvider {
         _ store: Store,
         configFilePath: String = configPath,
         keyOverride: Data? = nil,
-        postToken: TokenRequester = { url, headers, body in try await Net.postJSON(url, headers: headers, body: body) }
+        postToken: TokenRequester = { url, headers, body in try await Net.postJSON(url, headers: headers, body: body) },
+        beforeWriteSwapForTest: ((Int) throws -> Void)? = nil
     ) async throws -> (String, Store) {
         let resolved = (try? AtomicSecureFile.resolveTargetPath(configFilePath)) ?? configFilePath
         let gateKey = "claude:\(resolved)"
@@ -111,20 +112,21 @@ enum ClaudeProvider {
         defer { KeyedAsyncMutex.shared.unlock(key: gateKey) }
 
         let origToken = store.entry["token"] as? String ?? ""
-        var working = store
 
-        // Step 1: 續期前重讀磁碟，若 Claude.app 或前序任務已完成輪替且未過期則直接沿用
-        if let fresh = try? loadStore(configFilePath: configFilePath, keyOverride: keyOverride ?? store.decKey) {
-            let freshToken = fresh.entry["token"] as? String ?? ""
-            let freshExpMs = number(fresh.entry["expiresAt"]) ?? 0
-            if !freshToken.isEmpty,
-               freshToken != origToken,
-               Date(timeIntervalSince1970: freshExpMs / 1000) > Date().addingTimeInterval(120) {
-                AtomicSecureFile.tightenFilePermissionsIfNeeded(atPath: configFilePath)
-                return (freshToken, fresh)
-            }
-            working = fresh
+        // Step 1: 續期前強制重讀磁碟（若已登出刪檔或切換為不同 client/帳號，絕不拿記憶體舊憑證打續期 API）
+        let fresh = try loadStore(configFilePath: configFilePath, keyOverride: keyOverride ?? store.decKey, readOnly: true)
+        guard fresh.ccKey == store.ccKey else {
+            throw ProviderError.tokenExpired
         }
+        let freshToken = fresh.entry["token"] as? String ?? ""
+        let freshExpMs = number(fresh.entry["expiresAt"]) ?? 0
+        if !freshToken.isEmpty,
+           freshToken != origToken,
+           Date(timeIntervalSince1970: freshExpMs / 1000) > Date().addingTimeInterval(120) {
+            AtomicSecureFile.tightenFilePermissionsIfNeeded(atPath: configFilePath)
+            return (freshToken, fresh)
+        }
+        var working = fresh
 
         let workingToken = working.entry["token"] as? String ?? ""
         guard let rt = working.entry["refreshToken"] as? String, !rt.isEmpty else {
@@ -142,7 +144,8 @@ enum ClaudeProvider {
               let at = obj["access_token"] as? String, !at.isEmpty else {
             // Step 2b: 飛行期間若 Claude.app 搶先完成輪替導致本次舊 refreshToken 回 400/401，二次重讀救援
             if code == 400 || code == 401 {
-                if let rescued = try? loadStore(configFilePath: configFilePath, keyOverride: keyOverride ?? working.decKey) {
+                if let rescued = try? loadStore(configFilePath: configFilePath, keyOverride: keyOverride ?? working.decKey),
+                   rescued.ccKey == working.ccKey {
                     let diskToken = rescued.entry["token"] as? String ?? ""
                     let diskExpMs = number(rescued.entry["expiresAt"]) ?? 0
                     if !diskToken.isEmpty,
@@ -157,46 +160,83 @@ enum ClaudeProvider {
             throw ProviderError.http(code)
         }
 
-        // Step 3: 寫回前重讀最新根 JSON 與最新 tokenCache，僅覆寫對應 entry 與 cacheKey
-        var mergedCfg = working.cfg
-        var mergedTC = working.tokenCache
-        var baseEntry = working.entry
-        if let latestData = FileManager.default.contents(atPath: configFilePath),
-           let latestCfg = try? JSONSerialization.jsonObject(with: latestData) as? [String: Any] {
-            mergedCfg = latestCfg
-            if let latestEnc = latestCfg[working.cacheKey] as? String,
-               let latestPlain = try? Crypto.decryptElectronV10(base64Value: latestEnc, keychainPassword: working.decKey),
-               let latestTC = try? JSONSerialization.jsonObject(with: latestPlain) as? [String: Any] {
-                mergedTC = latestTC
-                if let latestEntry = latestTC[working.ccKey] as? [String: Any] {
-                    baseEntry = latestEntry
-                }
+        // Step 3: CAS 兩輪寫回（快照核驗 -> 重新加密與預寫備份 -> RENAME_SWAP 核對舊檔快照），防止序列化與寫回期間覆蓋外部新輪替憑證
+        for attempt in 0..<2 {
+            guard let currentResolved = try? AtomicSecureFile.resolveTargetPath(configFilePath),
+                  currentResolved == resolved,
+                  let snapshot = try? AtomicSecureFile.readSnapshot(at: resolved),
+                  let latestCfg = try? JSONSerialization.jsonObject(with: snapshot.data) as? [String: Any],
+                  let latestEnc = latestCfg[working.cacheKey] as? String,
+                  let latestPlain = try? Crypto.decryptElectronV10(base64Value: latestEnc, keychainPassword: working.decKey),
+                  let latestTC = try? JSONSerialization.jsonObject(with: latestPlain) as? [String: Any],
+                  let latestEntry = latestTC[working.ccKey] as? [String: Any],
+                  (latestEntry["token"] as? String ?? "") == workingToken,
+                  (latestEntry["refreshToken"] as? String ?? "") == rt else {
+                break
+            }
+
+            var mergedCfg = latestCfg
+            var mergedTC = latestTC
+            var baseEntry = latestEntry
+
+            baseEntry["token"] = at
+            if let nrt = obj["refresh_token"] as? String, !nrt.isEmpty {
+                baseEntry["refreshToken"] = nrt
+            } else {
+                baseEntry["refreshToken"] = rt
+            }
+            let expiresIn = number(obj["expires_in"]) ?? 28800
+            baseEntry["expiresAt"] = (Date().timeIntervalSince1970 + expiresIn) * 1000
+            mergedTC[working.ccKey] = baseEntry
+
+            let plain = try JSONSerialization.data(withJSONObject: mergedTC, options: [])
+            guard let encB64 = Crypto.encryptElectronV10(plaintext: plain, keychainPassword: working.decKey) else {
+                throw ProviderError.decrypt("tokenCache 重新加密失敗")
+            }
+            mergedCfg[working.cacheKey] = encB64
+            let cfgData = try JSONSerialization.data(withJSONObject: mergedCfg, options: [])
+            let stagedBackup = try FileBackups.stageBackupData(snapshot.data, forResolvedPath: resolved, tag: "claude")
+            let committed = try AtomicSecureFile.replacePrivateDataIfUnchanged(
+                cfgData,
+                expecting: snapshot,
+                to: configFilePath,
+                beforeSwapHookForTest: beforeWriteSwapForTest.map { hook in { try hook(attempt) } }
+            )
+            if committed {
+                FileBackups.finalizeBackup(forResolvedPath: resolved, tag: "claude")
+                working.cfg = mergedCfg
+                working.tokenCache = mergedTC
+                working.entry = baseEntry
+                return (at, working)
+            }
+            try? FileManager.default.removeItem(at: stagedBackup)
+        }
+
+        if let currentResolved = try? AtomicSecureFile.resolveTargetPath(configFilePath),
+           currentResolved == resolved,
+           let latestStore = try? loadStore(configFilePath: resolved, keyOverride: keyOverride ?? working.decKey, readOnly: true),
+           latestStore.ccKey == working.ccKey {
+            let diskToken = latestStore.entry["token"] as? String ?? ""
+            let diskExpMs = number(latestStore.entry["expiresAt"]) ?? 0
+            if !diskToken.isEmpty,
+               diskToken != workingToken,
+               Date(timeIntervalSince1970: diskExpMs / 1000) > Date().addingTimeInterval(60) {
+                return (diskToken, latestStore)
             }
         }
 
-        baseEntry["token"] = at
+        var ephemeral = working
+        var epEntry = working.entry
+        epEntry["token"] = at
         if let nrt = obj["refresh_token"] as? String, !nrt.isEmpty {
-            baseEntry["refreshToken"] = nrt
+            epEntry["refreshToken"] = nrt
         } else {
-            baseEntry["refreshToken"] = rt
+            epEntry["refreshToken"] = rt
         }
         let expiresIn = number(obj["expires_in"]) ?? 28800
-        baseEntry["expiresAt"] = (Date().timeIntervalSince1970 + expiresIn) * 1000
-        mergedTC[working.ccKey] = baseEntry
-
-        let plain = try JSONSerialization.data(withJSONObject: mergedTC, options: [])
-        guard let encB64 = Crypto.encryptElectronV10(plaintext: plain, keychainPassword: working.decKey) else {
-            throw ProviderError.decrypt("tokenCache 重新加密失敗")
-        }
-        mergedCfg[working.cacheKey] = encB64
-        let cfgData = try JSONSerialization.data(withJSONObject: mergedCfg, options: [])
-        try FileBackups.backupBeforeWrite(path: configFilePath, tag: "claude")
-        try AtomicSecureFile.writePrivateData(cfgData, to: configFilePath)
-
-        working.cfg = mergedCfg
-        working.tokenCache = mergedTC
-        working.entry = baseEntry
-        return (at, working)
+        epEntry["expiresAt"] = (Date().timeIntervalSince1970 + expiresIn) * 1000
+        ephemeral.entry = epEntry
+        return (at, ephemeral)
     }
 
     static func callUsage(_ token: String) async throws -> (Int, Data) {

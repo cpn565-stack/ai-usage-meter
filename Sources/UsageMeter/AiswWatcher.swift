@@ -117,6 +117,7 @@ final class AiswWatcher: @unchecked Sendable {
         var seen = Set<String>()
 
         func appendIfDirectory(_ path: String) {
+            guard DirectoryWatcher.isSafeWatchPath(path) else { return }
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { return }
             if seen.insert(path).inserted {
@@ -173,7 +174,8 @@ final class AiswWatcher: @unchecked Sendable {
         guard fd >= 0 else { return }
 
         var st = stat()
-        guard Darwin.fstat(fd, &st) == 0 else {
+        guard Darwin.fstat(fd, &st) == 0,
+              DirectoryWatcher.isSafeOpenedDirectory(fd: fd, stat: st) else {
             Darwin.close(fd)
             return
         }

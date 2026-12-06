@@ -39,6 +39,7 @@ enum PerformanceSelfTests {
             "✓ N09 & N10: Codex dual-endpoint async let parallelism, reset-credits short-circuit, backfill and 401 single-refresh retry",
             "✓ N04: Compact Gemini card click expand/collapse, PillButton hitTest isolation & 50x 0-rebuild value updates",
             "✓ N05 & N06: LocalStoreWatcher Grok Bot reload, Codex auth.json fingerprint filter, $HOME/fixture guards & FD cleanup",
+            "✓ N05e/N06h-i/N08g-h: Same-provider & pre-enabled multi-provider reset chaining, Codex claim/logout guards, CAS RENAME_SWAP & fail-closed F_GETPATH",
         ]
     }
 
@@ -598,6 +599,309 @@ enum PerformanceSelfTests {
         prefs.applyTestDisplay(enabledProviders: ProviderID.allCases, buckets: [
             .claude: ["5h"], .codex: ["5h"], .gemini: ["5h"], .grok: ["week"], .grokBot: ["week"]
         ])
+
+        // N08f: Enabling a Grok window during an in-flight Claude reset refresh must NOT miss Grok
+        // (verified for: 1) early finish at +17s, 2) concurrent Grok wakeup at +25s before Claude finishes at +28s,
+        //  and 3) overdue drain when Claude finishes at +28s before Grok's sleep wakes)
+        enum MidResetCase { case early17, concurrent25Before28, overdueAt28 }
+        for mode in [MidResetCase.early17, .concurrent25Before28, .overdueAt28] {
+            let stepClock = ClockBox(baseNow)
+            let stepTracker = ProviderCallTracker()
+            let claudeFetchEntered = AsyncSignal()
+            let releaseClaudeFetch = AsyncSignal()
+            let grokWakeSleeping = AsyncSignal()
+            let releaseGrokSleep = AsyncSignal()
+
+            var stepDeps = UsageStoreDependencies.offline
+            stepDeps.now = { stepClock.get() }
+            stepDeps.sleepUntil = { target in
+                await stepTracker.recordSleep(target)
+                let delta = target.timeIntervalSince(baseNow)
+                if abs(delta - 15.0) < 0.5 {
+                    stepClock.set(target)
+                    return
+                }
+                if abs(delta - 25.0) < 0.5 {
+                    await grokWakeSleeping.signal()
+                    await releaseGrokSleep.waitForAtLeast(1)
+                    try Task.checkCancellation()
+                    if stepClock.get() < target {
+                        stepClock.set(target)
+                    }
+                    return
+                }
+                if target <= stepClock.get() {
+                    return
+                }
+            }
+            stepDeps.singleFetch = { p in
+                await stepTracker.recordFetch(p)
+                if p == .claude {
+                    await claudeFetchEntered.signal()
+                    await releaseClaudeFetch.waitForAtLeast(1)
+                    return ProviderUsage(
+                        provider: .claude,
+                        buckets: [UsageBucket(key: "5h", label: "win.5h", usedPercent: 0, resetsAt: stepClock.get().addingTimeInterval(5 * 3600))],
+                        plan: "Pro", error: nil, updatedAt: stepClock.get()
+                    )
+                }
+                return ProviderUsage(
+                    provider: p,
+                    buckets: [UsageBucket(key: "week", label: "win.week", usedPercent: 0, resetsAt: stepClock.get().addingTimeInterval(7 * 86_400))],
+                    plan: "SuperGrok", error: nil, updatedAt: stepClock.get()
+                )
+            }
+
+            let grokBuckets = [UsageBucket(key: "week", label: "win.week", usedPercent: 80, resetsAt: baseNow.addingTimeInterval(20))]
+            prefs.applyTestDisplay(enabledProviders: [.claude, .grok], buckets: [
+                .claude: ["5h"], .grok: []
+            ])
+            prefs.pollInterval = .thirtyMin
+
+            let stepStore = UsageStore(skipInitialRefresh: true, dependencies: stepDeps)
+            stepStore.replaceResultsForTest([
+                ProviderUsage(provider: .claude, buckets: [UsageBucket(key: "5h", label: "win.5h", usedPercent: 95, resetsAt: baseNow.addingTimeInterval(10))], plan: "Pro", error: nil, updatedAt: baseNow),
+                ProviderUsage(provider: .grok, buckets: grokBuckets, plan: "SuperGrok", error: nil, updatedAt: baseNow),
+            ])
+            stepStore.lastRefresh = baseNow
+            stepStore.allowResetWakeupInFixtureForTest = true
+            stepStore.scheduleNextResetWakeupIfNeeded(now: baseNow)
+
+            // Wait until Claude's reset fetch is actively in flight at +15s
+            await claudeFetchEntered.waitForAtLeast(1)
+            // At +16s (while Claude's reset fetch is still running), enable Grok's week window (resetsAt = +20s, fireDate = +25s)
+            stepClock.set(baseNow.addingTimeInterval(16))
+            prefs.toggle("grok", "week", on: true, buckets: grokBuckets)
+            await grokWakeSleeping.waitForAtLeast(1)
+            try expect(stepStore.nextResetWakeupCandidate(now: baseNow.addingTimeInterval(16))?.provider == .grok,
+                       "N08f(\(mode)) Grok must become eligible immediately while Claude reset is in flight")
+
+            switch mode {
+            case .early17:
+                stepClock.set(baseNow.addingTimeInterval(17))
+                await releaseClaudeFetch.signal()
+                await stepStore.awaitActiveResetExecutionsForTest()
+                await releaseGrokSleep.signal()
+                await stepStore.awaitResetRefreshTaskForTest()
+            case .concurrent25Before28:
+                // Grok fires on time at +25s while Claude is still running until +28s
+                let grokWakeTask = stepStore.currentSleepingResetTaskForTest
+                stepClock.set(baseNow.addingTimeInterval(25))
+                await releaseGrokSleep.signal()
+                await grokWakeTask?.value
+                try expect(stepStore.usage(slotID: "grok")?.buckets.first?.usedPercent == 0,
+                           "N08f(concurrent25Before28) Grok should refresh at +25s even before slow Claude finishes")
+                stepClock.set(baseNow.addingTimeInterval(28))
+                await releaseClaudeFetch.signal()
+                await stepStore.awaitResetRefreshTaskForTest()
+            case .overdueAt28:
+                // Claude finishes at +28s first; Grok's armed deadline must still remain eligible & refresh once
+                stepClock.set(baseNow.addingTimeInterval(28))
+                await releaseClaudeFetch.signal()
+                await stepStore.awaitActiveResetExecutionsForTest()
+                await releaseGrokSleep.signal()
+                await stepStore.awaitResetRefreshTaskForTest()
+            }
+
+            let (stepCounts, _) = await stepTracker.snapshot()
+            try expect(stepCounts[.claude] == 1 && stepCounts[.grok] == 1,
+                       "N08f(\(mode)) expected 1 Claude + 1 Grok fetch, got \(stepCounts)")
+            try expect(stepStore.usage(slotID: "grok")?.buckets.first?.usedPercent == 0,
+                       "N08f(\(mode)) Grok must update from 80% to 0%, got \(String(describing: stepStore.usage(slotID: "grok")))")
+            stepStore.allowResetWakeupInFixtureForTest = false
+        }
+
+        // N08g: Same-provider sequential windows — after Claude refreshes 5h at +15s, its remaining week window (+120s -> +125s)
+        // must BOTH compute +125s AND actively schedule resetRefreshTask, refreshing week from 80% to 0% at +125s.
+        do {
+            let seqClock = ClockBox(baseNow)
+            actor TimedFetchLog {
+                var claudeSeconds: [Int] = []
+                func record(_ sec: Int) { claudeSeconds.append(sec) }
+                func snapshot() -> [Int] { claudeSeconds }
+            }
+            let seqLog = TimedFetchLog()
+            let firstDone = AsyncSignal()
+            let secondSleeping = AsyncSignal()
+            let releaseSecondSleep = AsyncSignal()
+
+            var seqDeps = UsageStoreDependencies.offline
+            seqDeps.now = { seqClock.get() }
+            seqDeps.sleepUntil = { target in
+                let delta = target.timeIntervalSince(baseNow)
+                if abs(delta - 15.0) < 0.5 {
+                    seqClock.set(target)
+                    return
+                }
+                if abs(delta - 125.0) < 0.5 {
+                    await secondSleeping.signal()
+                    await releaseSecondSleep.waitForAtLeast(1)
+                    try Task.checkCancellation()
+                    seqClock.set(target)
+                    return
+                }
+            }
+            seqDeps.singleFetch = { p in
+                let nowSec = Int(seqClock.get().timeIntervalSince(baseNow).rounded())
+                if p == .claude {
+                    await seqLog.record(nowSec)
+                    if nowSec < 100 {
+                        // At +15s: 5h resets to 0%, week remains 80% due at +120s
+                        return ProviderUsage(
+                            provider: .claude,
+                            buckets: [
+                                UsageBucket(key: "5h", label: "win.5h", usedPercent: 0, resetsAt: seqClock.get().addingTimeInterval(5 * 3600)),
+                                UsageBucket(key: "week", label: "win.week", usedPercent: 80, resetsAt: baseNow.addingTimeInterval(120)),
+                            ],
+                            plan: "Pro", error: nil, updatedAt: seqClock.get()
+                        )
+                    } else {
+                        // At +125s: week resets to 0%
+                        return ProviderUsage(
+                            provider: .claude,
+                            buckets: [
+                                UsageBucket(key: "5h", label: "win.5h", usedPercent: 0, resetsAt: baseNow.addingTimeInterval(5 * 3600)),
+                                UsageBucket(key: "week", label: "win.week", usedPercent: 0, resetsAt: seqClock.get().addingTimeInterval(7 * 86_400)),
+                            ],
+                            plan: "Pro", error: nil, updatedAt: seqClock.get()
+                        )
+                    }
+                }
+                return .empty(p)
+            }
+
+            prefs.applyTestDisplay(enabledProviders: [.claude], buckets: [.claude: ["5h", "week"]])
+            prefs.pollInterval = .thirtyMin
+            let seqStore = UsageStore(skipInitialRefresh: true, dependencies: seqDeps)
+            seqStore.replaceResultsForTest([
+                ProviderUsage(
+                    provider: .claude,
+                    buckets: [
+                        UsageBucket(key: "5h", label: "win.5h", usedPercent: 92, resetsAt: baseNow.addingTimeInterval(10)),
+                        UsageBucket(key: "week", label: "win.week", usedPercent: 80, resetsAt: baseNow.addingTimeInterval(120)),
+                    ],
+                    plan: "Pro", error: nil, updatedAt: baseNow
+                )
+            ])
+            seqStore.lastRefresh = baseNow
+            seqStore.allowResetWakeupInFixtureForTest = true
+            seqStore.scheduleNextResetWakeupIfNeeded(now: baseNow)
+
+            let firstWakeTask = seqStore.currentSleepingResetTaskForTest
+            await firstWakeTask?.value
+            await firstDone.signal()
+            await secondSleeping.waitForAtLeast(1)
+
+            let nextCand = seqStore.nextResetWakeupCandidate(now: baseNow.addingTimeInterval(15))
+            try expect(nextCand?.provider == .claude && nextCand?.fireDate == baseNow.addingTimeInterval(125),
+                       "N08g expected next candidate (.claude, +125s), got \(String(describing: nextCand))")
+            try expect(seqStore.currentSleepingResetTaskForTest != nil,
+                       "N08g resetRefreshTask must be armed for same-provider second window (+125s)")
+
+            let secondWakeTask = seqStore.currentSleepingResetTaskForTest
+            await releaseSecondSleep.signal()
+            await secondWakeTask?.value
+
+            let claudeFetchSecs = await seqLog.snapshot()
+            try expect(claudeFetchSecs == [15, 125],
+                       "N08g Claude must fetch at [15, 125], got \(claudeFetchSecs)")
+            let finalWeekPct = seqStore.usage(slotID: "claude")?.buckets.first(where: { $0.key == "week" })?.usedPercent
+            try expect(finalWeekPct == 0,
+                       "N08g Claude week bucket at +125s must update to 0%, got \(String(describing: finalWeekPct))")
+            seqStore.allowResetWakeupInFixtureForTest = false
+        }
+
+        // N08h: Both Claude (+15s, slow until +28s) and Grok (+25s) ALREADY enabled from t=0:
+        // Grok wakeup task must be scheduled immediately at +15s and fire on time at +25s before Claude finishes at +28s.
+        do {
+            let preClock = ClockBox(baseNow)
+            actor PreEnabledLog {
+                var grokSeconds: [Int] = []
+                var claudeSeconds: [Int] = []
+                func record(_ p: ProviderID, sec: Int) {
+                    if p == .grok { grokSeconds.append(sec) }
+                    if p == .claude { claudeSeconds.append(sec) }
+                }
+                func snapshot() -> (claude: [Int], grok: [Int]) { (claudeSeconds, grokSeconds) }
+            }
+            let preLog = PreEnabledLog()
+            let claudeInFlight = AsyncSignal()
+            let releaseSlowClaude = AsyncSignal()
+            let grokSleepingAt15 = AsyncSignal()
+            let releaseGrokAt25 = AsyncSignal()
+
+            var preDeps = UsageStoreDependencies.offline
+            preDeps.now = { preClock.get() }
+            preDeps.sleepUntil = { target in
+                let delta = target.timeIntervalSince(baseNow)
+                if abs(delta - 15.0) < 0.5 {
+                    preClock.set(target)
+                    return
+                }
+                if abs(delta - 25.0) < 0.5 {
+                    await grokSleepingAt15.signal()
+                    await releaseGrokAt25.waitForAtLeast(1)
+                    try Task.checkCancellation()
+                    preClock.set(target)
+                    return
+                }
+            }
+            preDeps.singleFetch = { p in
+                let sec = Int(preClock.get().timeIntervalSince(baseNow).rounded())
+                await preLog.record(p, sec: sec)
+                if p == .claude {
+                    await claudeInFlight.signal()
+                    await releaseSlowClaude.waitForAtLeast(1)
+                    return ProviderUsage(
+                        provider: .claude,
+                        buckets: [UsageBucket(key: "5h", label: "win.5h", usedPercent: 0, resetsAt: preClock.get().addingTimeInterval(5 * 3600))],
+                        plan: "Pro", error: nil, updatedAt: preClock.get()
+                    )
+                }
+                return ProviderUsage(
+                    provider: .grok,
+                    buckets: [UsageBucket(key: "week", label: "win.week", usedPercent: 0, resetsAt: preClock.get().addingTimeInterval(7 * 86_400))],
+                    plan: "SuperGrok", error: nil, updatedAt: preClock.get()
+                )
+            }
+
+            prefs.applyTestDisplay(enabledProviders: [.claude, .grok], buckets: [
+                .claude: ["5h"], .grok: ["week"]
+            ])
+            prefs.pollInterval = .thirtyMin
+            let preStore = UsageStore(skipInitialRefresh: true, dependencies: preDeps)
+            preStore.replaceResultsForTest([
+                ProviderUsage(provider: .claude, buckets: [UsageBucket(key: "5h", label: "win.5h", usedPercent: 95, resetsAt: baseNow.addingTimeInterval(10))], plan: "Pro", error: nil, updatedAt: baseNow),
+                ProviderUsage(provider: .grok, buckets: [UsageBucket(key: "week", label: "win.week", usedPercent: 85, resetsAt: baseNow.addingTimeInterval(20))], plan: "SuperGrok", error: nil, updatedAt: baseNow),
+            ])
+            preStore.lastRefresh = baseNow
+            preStore.allowResetWakeupInFixtureForTest = true
+            preStore.scheduleNextResetWakeupIfNeeded(now: baseNow)
+
+            await claudeInFlight.waitForAtLeast(1)
+            await grokSleepingAt15.waitForAtLeast(1)
+            try expect(preStore.currentSleepingResetTaskForTest != nil,
+                       "N08h Grok wakeup task must already exist at +15s while Claude is in flight")
+
+            let grokTask = preStore.currentSleepingResetTaskForTest
+            await releaseGrokAt25.signal()
+            await grokTask?.value
+            let midSnap = await preLog.snapshot()
+            try expect(midSnap.grok == [25] && preStore.usage(slotID: "grok")?.buckets.first?.usedPercent == 0,
+                       "N08h pre-enabled Grok must refresh at +25s before slow Claude finishes, got \(midSnap)")
+
+            preClock.set(baseNow.addingTimeInterval(28))
+            await releaseSlowClaude.signal()
+            await preStore.awaitActiveResetExecutionsForTest()
+            let finalSnap = await preLog.snapshot()
+            try expect(finalSnap.claude == [15] && finalSnap.grok == [25],
+                       "N08h expected Claude=[15] and Grok=[25], got \(finalSnap)")
+            preStore.allowResetWakeupInFixtureForTest = false
+        }
+
+        prefs.applyTestDisplay(enabledProviders: ProviderID.allCases, buckets: [
+            .claude: ["5h"], .codex: ["5h"], .gemini: ["5h"], .grok: ["week"], .grokBot: ["week"]
+        ])
     }
 
     @MainActor private static func findCheckbox(in view: NSView, title: String) -> NSButton? {
@@ -1068,8 +1372,128 @@ enum PerformanceSelfTests {
         try expect(grokCountsAfterInPlace[.grokBot] == 2 && grokStore.usage(slotID: "grokBot")?.buckets.first?.usedPercent == 81,
                    "N05b in-place overwrite of existing Grok Bot blob must reload 81%, got counts=\(grokCountsAfterInPlace) usage=\(String(describing: grokStore.usage(slotID: "grokBot")))")
 
+        // N05c: 24 unrelated Grok Bot settings .blob files must NOT consume 24 extra FDs or wake on in-place/atomic edits
+        var unrelatedURLs: [URL] = []
+        for idx in 0..<24 {
+            let uKey = "sand.client.slice.ui.unrelated-setting-\(idx)"
+            let uURL = grokPersistence.appendingPathComponent(GrokBotProvider.encodePersistenceKey(uKey) + ".blob")
+            try Data(#"{"schemaVersion":2,"value":"v\#(idx)"}"#.utf8).write(to: uURL, options: .atomic)
+            unrelatedURLs.append(uURL)
+        }
+        grokWatcher.reconcile()
+        try await Task.sleep(nanoseconds: 240_000_000)
+        // Only 1 directory FD + 1 weekly-usage.cache FD should be open (never 25+ FDs for unrelated blobs)
+        try expect(grokWatcher.totalWatchedFDCountForTest == 2,
+                   "N05c 24 unrelated .blob files must not be watched individually (expected 2 FDs, got \(grokWatcher.totalWatchedFDCountForTest))")
+        let (grokCountsBeforeUnrelatedEdit, _) = await grokFetchCounter.snapshot()
+        let uHandle = try FileHandle(forWritingTo: unrelatedURLs[0])
+        try uHandle.truncate(atOffset: 0)
+        try uHandle.write(contentsOf: Data(#"{"schemaVersion":2,"value":"in-place-edited"}"#.utf8))
+        try uHandle.close()
+        try Data(#"{"schemaVersion":2,"value":"atomic-edited"}"#.utf8).write(to: unrelatedURLs[1], options: .atomic)
+        try await Task.sleep(nanoseconds: 250_000_000)
+        let (grokCountsAfterUnrelatedEdit, _) = await grokFetchCounter.snapshot()
+        try expect(grokCountsAfterUnrelatedEdit == grokCountsBeforeUnrelatedEdit,
+                   "N05c editing unrelated Grok Bot .blob files must trigger 0 reloads, got \(grokCountsAfterUnrelatedEdit)")
+
         grokWatcher.stop()
-        try expect(grokWatcher.watchedPathCountForTest == 0, "N05 grokWatcher.stop() must close watched FDs")
+        try expect(grokWatcher.totalWatchedFDCountForTest == 0, "N05 grokWatcher.stop() must close watched FDs")
+
+        // N05d: Symlinks pointing to fixture $HOME (or its ancestors) must be rejected by both isSafeWatchPath and FD open check
+        let symFixtureHome = tmpRoot.appendingPathComponent("symlink-fixture-home", isDirectory: true)
+        try fm.createDirectory(at: symFixtureHome, withIntermediateDirectories: true)
+        let externalLinkToHome = tmpRoot.appendingPathComponent("alias-to-fixture-home")
+        try fm.createSymbolicLink(at: externalLinkToHome, withDestinationURL: symFixtureHome)
+        let dotCodexLinkToHome = symFixtureHome.appendingPathComponent(".codex-self")
+        try fm.createSymbolicLink(at: dotCodexLinkToHome, withDestinationURL: symFixtureHome)
+        let dotCodexLinkToParent = symFixtureHome.appendingPathComponent(".codex-parent")
+        try fm.createSymbolicLink(at: dotCodexLinkToParent, withDestinationURL: tmpRoot)
+
+        try expect(!DirectoryWatcher.isSafeWatchPath(symFixtureHome.path, homeDirectory: symFixtureHome.path),
+                   "N05d direct fixture home must be rejected")
+        try expect(!DirectoryWatcher.isSafeWatchPath(externalLinkToHome.path, homeDirectory: symFixtureHome.path),
+                   "N05d symlink to fixture home must be rejected by isSafeWatchPath")
+        try expect(!DirectoryWatcher.isSafeWatchPath(dotCodexLinkToHome.path, homeDirectory: symFixtureHome.path),
+                   "N05d .codex-* symlink pointing to fixture home must be rejected")
+        try expect(!DirectoryWatcher.isSafeWatchPath(dotCodexLinkToParent.path, homeDirectory: symFixtureHome.path),
+                   "N05d .codex-* symlink pointing to ancestor of fixture home must be rejected")
+
+        let symCodexWatcher = CodexStoreWatcher(
+            homeDirectory: symFixtureHome.path,
+            initialHomes: [externalLinkToHome.path, dotCodexLinkToHome.path, dotCodexLinkToParent.path],
+            debounceSeconds: 0.1,
+            onAuthChange: {}
+        )
+        symCodexWatcher.start()
+        try expect(symCodexWatcher.watchedPathCountForTest == 0,
+                   "N05d CodexStoreWatcher must mount 0 watches for symlinks to $HOME or ancestors, got \(symCodexWatcher.watchedPathsForTest)")
+        symCodexWatcher.stop()
+
+        // N05e: Opened file FD validation must fail-closed when F_GETPATH is unavailable OR when symlinked file's physical parent is $HOME / ancestor
+        do {
+            let safeCodexSubdir = symFixtureHome.appendingPathComponent(".codex-fileguard", isDirectory: true)
+            try fm.createDirectory(at: safeCodexSubdir, withIntermediateDirectories: true)
+            let realSafeFile = safeCodexSubdir.appendingPathComponent("real-auth.json")
+            try Data("{}".utf8).write(to: realSafeFile)
+
+            let safeFD = Darwin.open(realSafeFile.path, O_EVTONLY)
+            try expect(safeFD >= 0, "N05e failed to open safe test file")
+            defer { Darwin.close(safeFD) }
+            var safeSt = stat()
+            try expect(Darwin.fstat(safeFD, &safeSt) == 0, "N05e fstat failed")
+            try expect(DirectoryWatcher.isSafeOpenedFile(fd: safeFD, stat: safeSt, homeDirectory: symFixtureHome.path),
+                       "N05e legitimate .codex-fileguard/real-auth.json should pass isSafeOpenedFile")
+            try expect(!DirectoryWatcher.isSafeOpenedFile(fd: safeFD, stat: safeSt, homeDirectory: symFixtureHome.path, kernelPathResolver: { _ in nil }),
+                       "N05e isSafeOpenedFile must fail-closed when F_GETPATH returns nil")
+
+            let safeDirFD = Darwin.open(safeCodexSubdir.path, O_EVTONLY)
+            try expect(safeDirFD >= 0, "N05e failed to open safe test dir")
+            defer { Darwin.close(safeDirFD) }
+            var safeDirSt = stat()
+            try expect(Darwin.fstat(safeDirFD, &safeDirSt) == 0, "N05e dir fstat failed")
+            try expect(!DirectoryWatcher.isSafeOpenedDirectory(fd: safeDirFD, stat: safeDirSt, homeDirectory: symFixtureHome.path, kernelPathResolver: { _ in nil }),
+                       "N05e isSafeOpenedDirectory must also fail-closed when F_GETPATH returns nil")
+
+            let homeRootLeakFile = symFixtureHome.appendingPathComponent("home-root-secret.json")
+            let parentRootLeakFile = tmpRoot.appendingPathComponent("parent-root-secret.json")
+            try Data("{}".utf8).write(to: homeRootLeakFile)
+            try Data("{}".utf8).write(to: parentRootLeakFile)
+
+            let linkAuthInSafeDir = safeCodexSubdir.appendingPathComponent("auth.json")
+            try fm.createSymbolicLink(at: linkAuthInSafeDir, withDestinationURL: homeRootLeakFile)
+
+            let leakHomeFD = Darwin.open(linkAuthInSafeDir.path, O_EVTONLY)
+            try expect(leakHomeFD >= 0, "N05e failed to open symlink to home file")
+            var leakHomeSt = stat()
+            _ = Darwin.fstat(leakHomeFD, &leakHomeSt)
+            let allowedHomeFile = DirectoryWatcher.isSafeOpenedFile(fd: leakHomeFD, stat: leakHomeSt, homeDirectory: symFixtureHome.path)
+            Darwin.close(leakHomeFD)
+            try expect(!allowedHomeFile, "N05e file FD whose physical parent is fixture $HOME must be rejected")
+
+            let fileGuardWatcher = CodexStoreWatcher(
+                homeDirectory: symFixtureHome.path,
+                debounceSeconds: 0.1,
+                onAuthChange: {}
+            )
+            fileGuardWatcher.start()
+            try expect(fileGuardWatcher.watchedPathsForTest == [safeCodexSubdir.standardizedFileURL.path],
+                       "N05e safe .codex-fileguard directory itself should be watched")
+            try expect(fileGuardWatcher.watchedFilePathsForTest.isEmpty,
+                       "N05e symlinked auth.json pointing into $HOME root must mount 0 file watches, got \(fileGuardWatcher.watchedFilePathsForTest)")
+            fileGuardWatcher.stop()
+
+            try fm.removeItem(at: linkAuthInSafeDir)
+            try fm.createSymbolicLink(at: linkAuthInSafeDir, withDestinationURL: parentRootLeakFile)
+            let parentGuardWatcher = CodexStoreWatcher(
+                homeDirectory: symFixtureHome.path,
+                debounceSeconds: 0.1,
+                onAuthChange: {}
+            )
+            parentGuardWatcher.start()
+            try expect(parentGuardWatcher.watchedFilePathsForTest.isEmpty,
+                       "N05e symlinked auth.json pointing into ancestor of $HOME must mount 0 file watches")
+            parentGuardWatcher.stop()
+        }
 
         // ── N06: Codex .codex watcher ignores history.jsonl, fires once on auth.json change, cleans up all FDs ──
         let baselineFDs = (try? fm.contentsOfDirectory(atPath: "/dev/fd").count) ?? -1
@@ -1276,9 +1700,269 @@ enum PerformanceSelfTests {
         ]
         try JSONSerialization.data(withJSONObject: recreated2Root).write(to: codexAuthURL, options: .atomic)
         await raceEvents.waitForAtLeast(beforeRecreatedUpdate + 1)
+        try await Task.sleep(nanoseconds: 250_000_000)
         try expect(raceStore.usage(slotID: "codex:acct_recreated_2")?.buckets.first?.usedPercent == 42,
                    "N06e recreated .codex must deliver callback on subsequent auth.json update")
+
+        // Step 2f: Switching auth.json from Account A -> Account B while A's OAuth renewal is in flight
+        // must NOT write A's renewed tokens over B's auth.json and must NOT suppress B's watcher callback!
+        let jwtAcctAExpired = try makeCodexJWT(expOffset: -60, accountId: "acct_renew_A")
+        let jwtAcctARenewed = try makeCodexJWT(expOffset: 14400, accountId: "acct_renew_A")
+        let jwtAcctBFresh = try makeCodexJWT(expOffset: 10800, accountId: "acct_switch_B")
+        let seedAcctARoot: [String: Any] = [
+            "last_refresh": "2026-12-06T05:00:00Z",
+            "tokens": [
+                "access_token": jwtAcctAExpired,
+                "refresh_token": "rt_acct_A_old",
+                "account_id": "acct_renew_A"
+            ]
+        ]
+        let beforeSeedAcctA = await raceEvents.currentCount()
+        try JSONSerialization.data(withJSONObject: seedAcctARoot).write(to: codexAuthURL, options: .atomic)
+        await raceEvents.waitForAtLeast(beforeSeedAcctA + 1)
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        let eventsBeforeMidRenewSwitch = await raceEvents.currentCount()
+        let loadedAcctA = try CodexProvider.loadAuth(path: codexAuthURL.path)
+        _ = try await CodexProvider.refreshAndPersist(
+            loadedAcctA,
+            path: codexAuthURL.path,
+            postToken: { _, _, _ in
+                // External user switches auth.json to Account B while A's token renewal HTTP call is in flight!
+                let switchToBRoot: [String: Any] = [
+                    "last_refresh": "2026-12-06T05:01:00Z",
+                    "tokens": [
+                        "access_token": jwtAcctBFresh,
+                        "refresh_token": "rt_switch_B",
+                        "account_id": "acct_switch_B"
+                    ]
+                ]
+                try JSONSerialization.data(withJSONObject: switchToBRoot).write(to: codexAuthURL, options: .atomic)
+                let renewAResp: [String: Any] = [
+                    "access_token": jwtAcctARenewed,
+                    "refresh_token": "rt_acct_A_new",
+                    "expires_in": 7200
+                ]
+                return (200, try JSONSerialization.data(withJSONObject: renewAResp))
+            }
+        )
+        await raceEvents.waitForAtLeast(eventsBeforeMidRenewSwitch + 1)
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        let postSwitchDisk = try CodexProvider.loadAuth(path: codexAuthURL.path)
+        try expect(postSwitchDisk.tokens["account_id"] as? String == "acct_switch_B"
+                   && postSwitchDisk.tokens["access_token"] as? String == jwtAcctBFresh
+                   && postSwitchDisk.tokens["refresh_token"] as? String == "rt_switch_B",
+                   "N06f mid-renewal A->B switch corrupted auth.json on disk: \(postSwitchDisk.tokens)")
+        let eventsAfterMidRenewSwitch = await raceEvents.currentCount()
+        try expect(eventsAfterMidRenewSwitch == eventsBeforeMidRenewSwitch + 1,
+                   "N06f mid-renewal A->B switch must fire 1 watcher callback for B, got \(eventsAfterMidRenewSwitch - eventsBeforeMidRenewSwitch)")
+        try expect(raceStore.usage(slotID: "codex:acct_switch_B")?.buckets.first?.usedPercent == 42,
+                   "N06f UsageStore must reflect switched Account B after mid-renewal switch")
+
+        // Step 2g: Same-account external credential version rotation while our renewal is in flight
+        // must NOT overwrite the fresher external credentials on disk
+        let jwtBDesktopRotated = try makeCodexJWT(expOffset: 18000, accountId: "acct_switch_B")
+        let jwtBOurStaleRenewal = try makeCodexJWT(expOffset: 14400, accountId: "acct_switch_B")
+        let loadedAcctB = try CodexProvider.loadAuth(path: codexAuthURL.path)
+        let (returnedBTok, _) = try await CodexProvider.refreshAndPersist(
+            loadedAcctB,
+            path: codexAuthURL.path,
+            postToken: { _, _, _ in
+                let externalRotateRoot: [String: Any] = [
+                    "last_refresh": "2026-12-06T05:02:00Z",
+                    "tokens": [
+                        "access_token": jwtBDesktopRotated,
+                        "refresh_token": "rt_B_desktop_newer",
+                        "account_id": "acct_switch_B"
+                    ]
+                ]
+                try JSONSerialization.data(withJSONObject: externalRotateRoot).write(to: codexAuthURL, options: .atomic)
+                let ourResp: [String: Any] = [
+                    "access_token": jwtBOurStaleRenewal,
+                    "refresh_token": "rt_B_our_stale",
+                    "expires_in": 7200
+                ]
+                return (200, try JSONSerialization.data(withJSONObject: ourResp))
+            }
+        )
+        let postRotateDisk = try CodexProvider.loadAuth(path: codexAuthURL.path)
+        try expect(postRotateDisk.tokens["access_token"] as? String == jwtBDesktopRotated
+                   && postRotateDisk.tokens["refresh_token"] as? String == "rt_B_desktop_newer"
+                   && returnedBTok == jwtBDesktopRotated,
+                   "N06g same-account external credential rotation must not be overwritten: \(postRotateDisk.tokens)")
         raceWatcher.stop()
+
+        // Step 2h: Codex account identity conflicts, anonymous tokens, and signed-out absent auth.json before renewal
+        do {
+            let tokClaimA = try makeCodexJWT(expOffset: 3600, accountId: "acct_claim_A")
+            let tokClaimB = try makeCodexJWT(expOffset: 3600, accountId: "acct_claim_B")
+            let credA: [String: Any] = ["account_id": "acct_same", "access_token": tokClaimA, "refresh_token": "rt_a"]
+            let credB: [String: Any] = ["account_id": "acct_same", "access_token": tokClaimB, "refresh_token": "rt_b"]
+            let anonCred: [String: Any] = ["access_token": "opaque_without_claims", "refresh_token": "rt_anon"]
+
+            try expect(CodexProvider.isSameAccount(credA, credA),
+                       "N06h identical Codex credentials must match")
+            try expect(!CodexProvider.isSameAccount(credA, credB),
+                       "N06h conflicting access_token chatgpt_account_id must return false even when account_id matches")
+            try expect(!CodexProvider.isSameAccount(anonCred, anonCred),
+                       "N06h credentials with zero verifiable account claims must return false")
+
+            // Conflicting access_token claim on disk before renewal -> 0 mock renewal calls
+            let expiredClaimA = try makeCodexJWT(expOffset: -60, accountId: "acct_claim_A")
+            let conflictSeed: [String: Any] = [
+                "tokens": ["account_id": "acct_claim_A", "access_token": expiredClaimA, "refresh_token": "rt_old"]
+            ]
+            try JSONSerialization.data(withJSONObject: conflictSeed).write(to: codexAuthURL, options: .atomic)
+            let staleMem = try CodexProvider.loadAuth(path: codexAuthURL.path)
+
+            // Overwrite disk with same explicit account_id but conflicting access_token claim
+            let diskConflict: [String: Any] = [
+                "tokens": ["account_id": "acct_claim_A", "access_token": tokClaimB, "refresh_token": "rt_conflict"]
+            ]
+            try JSONSerialization.data(withJSONObject: diskConflict).write(to: codexAuthURL, options: .atomic)
+            let conflictRenewCalls = EndpointOverlapProbe()
+            var rejectedConflict = false
+            do {
+                _ = try await CodexProvider.refreshAndPersist(
+                    staleMem,
+                    path: codexAuthURL.path,
+                    postToken: { _, _, _ in
+                        _ = await conflictRenewCalls.recordRefresh()
+                        return (200, Data())
+                    }
+                )
+            } catch ProviderError.tokenExpired {
+                rejectedConflict = true
+            }
+            let cCalls = await conflictRenewCalls.refreshCalls
+            try expect(rejectedConflict && cCalls == 0,
+                       "N06h conflicting access_token claim must block renewal with 0 HTTP calls, got calls=\(cCalls)")
+
+            // Removing auth.json before renewal (signed-out) -> throws noCredentials with 0 mock renewal calls
+            try fm.removeItem(at: codexAuthURL)
+            let absentRenewCalls = EndpointOverlapProbe()
+            var rejectedAbsent = false
+            do {
+                _ = try await CodexProvider.refreshAndPersist(
+                    staleMem,
+                    path: codexAuthURL.path,
+                    postToken: { _, _, _ in
+                        _ = await absentRenewCalls.recordRefresh()
+                        return (200, Data())
+                    }
+                )
+            } catch ProviderError.noCredentials {
+                rejectedAbsent = true
+            }
+            let aCalls = await absentRenewCalls.refreshCalls
+            try expect(rejectedAbsent && aCalls == 0,
+                       "N06h absent auth.json before renewal must throw noCredentials with 0 HTTP calls, got calls=\(aCalls)")
+        }
+
+        // Step 2i: Cross-process TOCTOU race AFTER version check & backup staging (right before RENAME_SWAP)
+        do {
+            let jwtPostOrig = try makeCodexJWT(expOffset: -60, accountId: "acct_cas")
+            let jwtPostOurs = try makeCodexJWT(expOffset: 10800, accountId: "acct_cas")
+            let jwtPostExtNewer = try makeCodexJWT(expOffset: 18000, accountId: "acct_cas")
+            let seedCAS: [String: Any] = [
+                "tokens": [
+                    "account_id": "acct_cas",
+                    "access_token": jwtPostOrig,
+                    "refresh_token": "rt_cas_orig"
+                ]
+            ]
+            try JSONSerialization.data(withJSONObject: seedCAS).write(to: codexAuthURL, options: .atomic)
+            let loadedCAS = try CodexProvider.loadAuth(path: codexAuthURL.path)
+
+            // 1) External credential rotation right before RENAME_SWAP must NOT be overwritten
+            let (casTok, _) = try await CodexProvider.refreshAndPersist(
+                loadedCAS,
+                path: codexAuthURL.path,
+                postToken: { _, _, _ in
+                    let resp: [String: Any] = [
+                        "access_token": jwtPostOurs,
+                        "refresh_token": "rt_cas_ours",
+                        "expires_in": 7200
+                    ]
+                    return (200, try JSONSerialization.data(withJSONObject: resp))
+                },
+                beforeWriteSwapForTest: { attempt in
+                    if attempt == 0 {
+                        let extRotated: [String: Any] = [
+                            "tokens": [
+                                "account_id": "acct_cas",
+                                "access_token": jwtPostExtNewer,
+                                "refresh_token": "rt_cas_ext_newer"
+                            ]
+                        ]
+                        try JSONSerialization.data(withJSONObject: extRotated).write(to: codexAuthURL, options: .atomic)
+                    }
+                }
+            )
+            let afterCASDisk = try CodexProvider.loadAuth(path: codexAuthURL.path)
+            try expect(afterCASDisk.tokens["access_token"] as? String == jwtPostExtNewer
+                       && afterCASDisk.tokens["refresh_token"] as? String == "rt_cas_ext_newer"
+                       && casTok == jwtPostExtNewer,
+                       "N06i external rotation after version check must win and not be overwritten: \(afterCASDisk.tokens)")
+
+            // 2) External non-credential root edit right before RENAME_SWAP retries once and preserves both!
+            try JSONSerialization.data(withJSONObject: seedCAS).write(to: codexAuthURL, options: .atomic)
+            let loadedCASMerge = try CodexProvider.loadAuth(path: codexAuthURL.path)
+            let (mergedTok, _) = try await CodexProvider.refreshAndPersist(
+                loadedCASMerge,
+                path: codexAuthURL.path,
+                postToken: { _, _, _ in
+                    let resp: [String: Any] = [
+                        "access_token": jwtPostOurs,
+                        "refresh_token": "rt_cas_merged",
+                        "expires_in": 7200
+                    ]
+                    return (200, try JSONSerialization.data(withJSONObject: resp))
+                },
+                beforeWriteSwapForTest: { attempt in
+                    if attempt == 0,
+                       let raw = fm.contents(atPath: codexAuthURL.path),
+                       var rootObj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] {
+                        rootObj["external_meta"] = "kept_across_cas"
+                        try JSONSerialization.data(withJSONObject: rootObj).write(to: codexAuthURL, options: .atomic)
+                    }
+                }
+            )
+            let mergedDiskData = try Data(contentsOf: codexAuthURL)
+            let mergedDiskRoot = try JSONSerialization.jsonObject(with: mergedDiskData) as? [String: Any]
+            let mergedDiskTokens = mergedDiskRoot?["tokens"] as? [String: Any]
+            try expect(mergedTok == jwtPostOurs
+                       && mergedDiskTokens?["access_token"] as? String == jwtPostOurs
+                       && mergedDiskRoot?["external_meta"] as? String == "kept_across_cas",
+                       "N06i non-credential root edit during writeback should retry CAS and preserve both")
+
+            // 3) External unlink right before RENAME_SWAP must NOT resurrect the deleted file
+            try JSONSerialization.data(withJSONObject: seedCAS).write(to: codexAuthURL, options: .atomic)
+            let loadedCASUnlink = try CodexProvider.loadAuth(path: codexAuthURL.path)
+            _ = try await CodexProvider.refreshAndPersist(
+                loadedCASUnlink,
+                path: codexAuthURL.path,
+                postToken: { _, _, _ in
+                    let resp: [String: Any] = [
+                        "access_token": jwtPostOurs,
+                        "refresh_token": "rt_cas_unlinked",
+                        "expires_in": 7200
+                    ]
+                    return (200, try JSONSerialization.data(withJSONObject: resp))
+                },
+                beforeWriteSwapForTest: { attempt in
+                    if attempt == 0 {
+                        try? fm.removeItem(at: codexAuthURL)
+                    }
+                }
+            )
+            try expect(!fm.fileExists(atPath: codexAuthURL.path),
+                       "N06i external logout (unlink) right before swap must not resurrect auth.json")
+            let codexDirEntries = (try? fm.contentsOfDirectory(atPath: dotCodex.path)) ?? []
+            try expect(!codexDirEntries.contains(where: { $0.contains(AtomicSecureFile.tempMarker) }),
+                       "N06i aborted CAS swaps must leave zero .umtmp. files: \(codexDirEntries)")
+        }
 
         // Step 3: stop() releases all FDs cleanly
         try expect(codexWatcher.watchedPathCountForTest == 0 && raceWatcher.watchedPathCountForTest == 0,

@@ -1327,7 +1327,7 @@ enum ParserSelfTests {
         let configURL = tmpRoot.appendingPathComponent("config.json")
         let testKey = Data((0..<16).map { UInt8($0 + 1) })
 
-        func writeClaudeConfig(
+        @Sendable func writeClaudeConfig(
             token: String,
             refreshToken: String,
             expiresAtMs: Double,
@@ -1415,6 +1415,36 @@ enum ParserSelfTests {
         let reloaded = try ClaudeProvider.loadStore(configFilePath: configURL.path, keyOverride: testKey)
         try expect(reloaded.entry["token"] as? String == "tok_new", "reloaded token mismatch")
         try expect(reloaded.entry["refreshToken"] as? String == "rt_new", "reloaded refreshToken mismatch")
+
+        // Subtest 3: Claude post-version-check external rotation (before RENAME_SWAP) must NOT overwrite fresher token on disk
+        try writeClaudeConfig(token: "tok_cas_old", refreshToken: "rt_cas_old", expiresAtMs: (now - 60) * 1000, mode: 0o600)
+        let store3 = try ClaudeProvider.loadStore(configFilePath: configURL.path, keyOverride: testKey)
+        let tok3 = try runAsync {
+            let (tok, _) = try await ClaudeProvider.refreshAndPersist(
+                store3,
+                configFilePath: configPath1,
+                keyOverride: testKey,
+                postToken: { _, _, _ in
+                    let resp: [String: Any] = [
+                        "access_token": "tok_cas_stale_ours",
+                        "refresh_token": "rt_cas_stale_ours",
+                        "expires_in": 3600
+                    ]
+                    return (200, try JSONSerialization.data(withJSONObject: resp))
+                },
+                beforeWriteSwapForTest: { attempt in
+                    if attempt == 0 {
+                        try writeClaudeConfig(token: "tok_cas_ext_winner", refreshToken: "rt_cas_ext_winner", expiresAtMs: (now + 7200) * 1000, mode: 0o600)
+                    }
+                }
+            )
+            return tok
+        }
+        let reloaded3 = try ClaudeProvider.loadStore(configFilePath: configURL.path, keyOverride: testKey)
+        try expect(tok3 == "tok_cas_ext_winner"
+                   && reloaded3.entry["token"] as? String == "tok_cas_ext_winner"
+                   && reloaded3.entry["refreshToken"] as? String == "rt_cas_ext_winner",
+                   "Claude CAS writeback must preserve external rotation during serialization/backup")
     }
 
     private static func testCodexConcurrentRefreshDedupAndRescue() throws {
@@ -1571,6 +1601,46 @@ enum ParserSelfTests {
         let grokMerged = try JSONSerialization.jsonObject(with: try Data(contentsOf: grokURL)) as? [String: Any]
         try expect(grokMerged?["theme"] as? String == "midnight", "Grok theme should be preserved")
         try expect(grokMerged?["cli_extra"] as? String == "kept", "Grok in-flight cli_extra should be preserved")
+
+        // Subtest 5: Grok post-version-check external rotation (before RENAME_SWAP) must NOT overwrite fresher token on disk
+        let grokWinnerJWT = try makeJWT(expOffset: 10800)
+        try JSONSerialization.data(withJSONObject: grokSeed).write(to: grokURL, options: .atomic)
+        try expect(Darwin.chmod(grokPath, mode_t(0o600)) == 0, "chmod grok CAS seed failed")
+        let grokStoreCAS = try GrokProvider.loadStore(filePath: grokPath)
+        let grokCASResultAT = try runAsync {
+            let updated = try await GrokProvider.refreshAndPersist(
+                grokStoreCAS,
+                filePath: grokPath,
+                postForm: { _, _ in
+                    let resp: [String: Any] = [
+                        "access_token": freshJWT,
+                        "refresh_token": "grok_rt_stale_ours",
+                        "expires_in": 3600
+                    ]
+                    return (200, try JSONSerialization.data(withJSONObject: resp))
+                },
+                beforeWriteSwapForTest: { attempt in
+                    if attempt == 0 {
+                        let extSeed: [String: Any] = [
+                            "https://auth.x.ai::cli_client": [
+                                "key": grokWinnerJWT,
+                                "refresh_token": "grok_rt_ext_winner",
+                                "oidc_client_id": "cli_client",
+                                "email": "user@example.com",
+                                "expires_at": Date.toISOString(Date().addingTimeInterval(10800))
+                            ]
+                        ]
+                        try JSONSerialization.data(withJSONObject: extSeed).write(to: grokURL, options: .atomic)
+                    }
+                }
+            )
+            return updated.accessToken
+        }
+        let grokAfterCAS = try GrokProvider.loadStore(filePath: grokPath)
+        try expect(grokCASResultAT == grokWinnerJWT
+                   && grokAfterCAS.accessToken == grokWinnerJWT
+                   && grokAfterCAS.refreshToken == "grok_rt_ext_winner",
+                   "Grok CAS writeback must preserve external rotation during serialization/backup")
     }
 
     private static func testConcurrentISO8601Formatting() throws {

@@ -46,18 +46,150 @@ enum CodexProvider {
     static func chatgptClaims(idToken: String?) -> (accountId: String?, plan: String?, email: String?) {
         guard let idToken, let payload = jwtPayload(idToken) else { return (nil, nil, nil) }
         let auth = payload["https://api.openai.com/auth"] as? [String: Any]
+        let profile = payload["https://api.openai.com/profile"] as? [String: Any]
         return (
-            auth?["chatgpt_account_id"] as? String,
+            (auth?["chatgpt_account_id"] as? String) ?? (payload["chatgpt_account_id"] as? String),
             auth?["chatgpt_plan_type"] as? String,
-            payload["email"] as? String
+            (payload["email"] as? String) ?? (profile?["email"] as? String)
         )
+    }
+
+    private static func nonEmptyTrimmed(_ value: Any?) -> String? {
+        guard let raw = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        return raw
+    }
+
+    private struct AccountClaims {
+        var explicitAccountId: String?
+        var idAccountId: String?
+        var accessAccountId: String?
+        var idUserId: String?
+        var accessUserId: String?
+        var idSub: String?
+        var accessSub: String?
+        var idEmail: String?
+        var accessEmail: String?
+
+        var effectiveAccountId: String? { explicitAccountId ?? idAccountId ?? accessAccountId }
+        var effectiveUserId: String? { idUserId ?? accessUserId }
+        var effectiveSub: String? { idSub ?? accessSub }
+        var effectiveEmail: String? { idEmail ?? accessEmail }
+    }
+
+    private static func extractAccountClaims(_ tokens: [String: Any]) -> AccountClaims {
+        let explicit = nonEmptyTrimmed(tokens["account_id"])
+
+        let idPayload = (tokens["id_token"] as? String).flatMap { jwtPayload($0) }
+        let idAuth = idPayload?["https://api.openai.com/auth"] as? [String: Any]
+        let idProfile = idPayload?["https://api.openai.com/profile"] as? [String: Any]
+        let idAcct = nonEmptyTrimmed(idAuth?["chatgpt_account_id"]) ?? nonEmptyTrimmed(idPayload?["chatgpt_account_id"])
+        let idUser = nonEmptyTrimmed(idAuth?["chatgpt_user_id"] ?? idAuth?["user_id"])
+        let idSub = nonEmptyTrimmed(idPayload?["sub"])
+        let idEmail = (nonEmptyTrimmed(idPayload?["email"]) ?? nonEmptyTrimmed(idProfile?["email"]))?.lowercased()
+
+        let atPayload = (tokens["access_token"] as? String).flatMap { jwtPayload($0) }
+        let atAuth = atPayload?["https://api.openai.com/auth"] as? [String: Any]
+        let atProfile = atPayload?["https://api.openai.com/profile"] as? [String: Any]
+        let atAcct = nonEmptyTrimmed(atAuth?["chatgpt_account_id"]) ?? nonEmptyTrimmed(atPayload?["chatgpt_account_id"])
+        let atUser = nonEmptyTrimmed(atAuth?["chatgpt_user_id"] ?? atAuth?["user_id"])
+        let atSub = nonEmptyTrimmed(atPayload?["sub"])
+        let atEmail = (nonEmptyTrimmed(atPayload?["email"]) ?? nonEmptyTrimmed(atProfile?["email"]))?.lowercased()
+
+        return AccountClaims(
+            explicitAccountId: explicit,
+            idAccountId: idAcct,
+            accessAccountId: atAcct,
+            idUserId: idUser,
+            accessUserId: atUser,
+            idSub: idSub,
+            accessSub: atSub,
+            idEmail: idEmail,
+            accessEmail: atEmail
+        )
+    }
+
+    /// 比對兩份 `tokens` 是否屬於同一個可確認之 Codex 帳號身分。
+    /// 若任一方 `id_token`／`access_token` 內部衝突、任一對應欄位（`account_id`、JWT `chatgpt_account_id`、`user_id`、`sub`、`email`）不一致、
+    /// 或雙方皆缺乏任何可驗證身分（無法確認帳號），一律回傳 `false`。
+    static func isSameAccount(_ lhs: [String: Any], _ rhs: [String: Any]) -> Bool {
+        let l = extractAccountClaims(lhs)
+        let r = extractAccountClaims(rhs)
+
+        // 單份憑證內部之 id_token 與 access_token 若同時帶有 chatgpt_account_id，不得互相衝突
+        if let lia = l.idAccountId, let laa = l.accessAccountId, lia != laa { return false }
+        if let ria = r.idAccountId, let raa = r.accessAccountId, ria != raa { return false }
+
+        // 雙方對應帳號欄位若同時存在，必須完全一致（含 access_token 內之 chatgpt_account_id）
+        if let la = l.explicitAccountId, let ra = r.explicitAccountId, la != ra { return false }
+        if let la = l.idAccountId, let ra = r.idAccountId, la != ra { return false }
+        if let la = l.accessAccountId, let ra = r.accessAccountId, la != ra { return false }
+
+        // 若僅單方帶有 JWT chatgpt_account_id，亦不得與對方已知帳號識別衝突
+        if l.accessAccountId == nil, let ra = r.accessAccountId,
+           let lKnown = l.idAccountId ?? l.explicitAccountId, ra != lKnown {
+            return false
+        }
+        if r.accessAccountId == nil, let la = l.accessAccountId,
+           let rKnown = r.idAccountId ?? r.explicitAccountId, la != rKnown {
+            return false
+        }
+        if l.idAccountId == nil, let ra = r.idAccountId,
+           let lKnown = l.accessAccountId ?? l.explicitAccountId, ra != lKnown {
+            return false
+        }
+        if r.idAccountId == nil, let la = l.idAccountId,
+           let rKnown = r.accessAccountId ?? r.explicitAccountId, la != rKnown {
+            return false
+        }
+
+        if let lu = l.idUserId, let ru = r.idUserId, lu != ru { return false }
+        if let lu = l.accessUserId, let ru = r.accessUserId, lu != ru { return false }
+        if let lu = l.effectiveUserId, let ru = r.effectiveUserId, lu != ru { return false }
+
+        if let ls = l.idSub, let rs = r.idSub, ls != rs { return false }
+        if let ls = l.accessSub, let rs = r.accessSub, ls != rs { return false }
+        if let ls = l.effectiveSub, let rs = r.effectiveSub, ls != rs { return false }
+
+        if let le = l.idEmail, let re = r.idEmail, le != re { return false }
+        if let le = l.accessEmail, let re = r.accessEmail, le != re { return false }
+        if let le = l.effectiveEmail, let re = r.effectiveEmail, le != re { return false }
+
+        switch (l.effectiveAccountId, r.effectiveAccountId) {
+        case let (la?, ra?):
+            return la == ra
+        case (nil, nil):
+            let lFallback = l.effectiveSub ?? l.effectiveUserId ?? l.effectiveEmail
+            let rFallback = r.effectiveSub ?? r.effectiveUserId ?? r.effectiveEmail
+            guard let lf = lFallback, let rf = rFallback else { return false }
+            return lf == rf
+        default:
+            return false
+        }
+    }
+
+    /// 比對磁碟當前 `tokens` 是否仍為發起續期時的同一帳號與同一憑證版本（`access_token`、`refresh_token`、`id_token` 均未遭外部替換）。
+    static func isSameAccountAndCredentialVersion(_ origin: [String: Any], _ current: [String: Any]) -> Bool {
+        guard isSameAccount(origin, current) else { return false }
+        let origAT = origin["access_token"] as? String ?? ""
+        let curAT = current["access_token"] as? String ?? ""
+        guard origAT == curAT else { return false }
+
+        let origRT = origin["refresh_token"] as? String ?? ""
+        let curRT = current["refresh_token"] as? String ?? ""
+        guard origRT == curRT else { return false }
+
+        let origIDT = origin["id_token"] as? String
+        let curIDT = current["id_token"] as? String
+        return origIDT == curIDT
     }
 
     /// 用 refresh token 續期並以 0o600 原子寫回指定 canonical auth.json。
     static func refreshAndPersist(
         _ auth: Auth,
         path: String = authPath,
-        postToken: TokenRequester = { url, headers, body in try await Net.postJSON(url, headers: headers, body: body) }
+        postToken: TokenRequester = { url, headers, body in try await Net.postJSON(url, headers: headers, body: body) },
+        beforeWriteSwapForTest: ((Int) throws -> Void)? = nil
     ) async throws -> (String, Auth) {
         let resolved = (try? AtomicSecureFile.resolveTargetPath(path)) ?? path
         let gateKey = "codex:\(resolved)"
@@ -65,20 +197,22 @@ enum CodexProvider {
         defer { KeyedAsyncMutex.shared.unlock(key: gateKey) }
 
         let origAT = auth.tokens["access_token"] as? String ?? ""
-        var working = auth
 
-        // Step 1: 續期前重讀磁碟，避免與 codex CLI / Desktop 搶輪替單次有效 refresh_token
-        if let diskAuth = try? loadAuth(path: path) {
-            let diskAT = diskAuth.tokens["access_token"] as? String ?? ""
-            if !diskAT.isEmpty,
-               diskAT != origAT,
-               let exp = jwtExpiry(diskAT),
-               exp > Date().addingTimeInterval(300) {
-                AtomicSecureFile.tightenFilePermissionsIfNeeded(atPath: path)
-                return (diskAT, diskAuth)
-            }
-            working = diskAuth
+        // Step 1: 續期前強制重讀並核驗磁碟 auth.json：
+        // 若檔案已被移除（登出）、損毀、切換為其他帳號，或無法確認屬於同一帳號，一律拒絕送出續期請求（0 次網路呼叫）。
+        let diskAuth = try loadAuth(path: path)
+        guard isSameAccount(auth.tokens, diskAuth.tokens) else {
+            throw ProviderError.tokenExpired
         }
+        let diskAT = diskAuth.tokens["access_token"] as? String ?? ""
+        if !diskAT.isEmpty,
+           diskAT != origAT,
+           let exp = jwtExpiry(diskAT),
+           exp > Date().addingTimeInterval(300) {
+            AtomicSecureFile.tightenFilePermissionsIfNeeded(atPath: path)
+            return (diskAT, diskAuth)
+        }
+        let working = diskAuth
 
         let workingAT = working.tokens["access_token"] as? String ?? ""
         guard let rt = working.tokens["refresh_token"] as? String, !rt.isEmpty else {
@@ -98,7 +232,8 @@ enum CodexProvider {
               let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               let at = obj["access_token"] as? String, !at.isEmpty else {
             if code == 400 || code == 401 {
-                if let rescued = try? loadAuth(path: path) {
+                if let rescued = try? loadAuth(path: path),
+                   isSameAccount(working.tokens, rescued.tokens) {
                     let diskAT = rescued.tokens["access_token"] as? String ?? ""
                     if !diskAT.isEmpty,
                        diskAT != workingAT,
@@ -113,27 +248,61 @@ enum CodexProvider {
             throw ProviderError.http(code)
         }
 
-        // Step 3: 寫回前重讀最新根 JSON 合併，保留外部非 token 鍵與 tokens.account_id
-        var mergedRoot = working.root
-        var mergedTokens = working.tokens
-        if let latestData = FileManager.default.contents(atPath: path),
-           let latestRoot = try? JSONSerialization.jsonObject(with: latestData) as? [String: Any] {
-            mergedRoot = latestRoot
-            if let latestTokens = latestRoot["tokens"] as? [String: Any] {
-                mergedTokens = latestTokens
+        // Step 3: 寫回採 CAS 兩輪迴圈（讀取一致性快照 -> 驗證帳號與憑證版本 -> 預寫備份與 0o600 暫存檔 -> RENAME_SWAP 核對舊檔快照）；
+        // 若序列化／備份／交換期間外部行程完成輪替、切帳或刪除檔案，立即放棄覆寫並保留外部檔案完整。
+        for attempt in 0..<2 {
+            guard let currentResolved = try? AtomicSecureFile.resolveTargetPath(path),
+                  currentResolved == resolved,
+                  let snapshot = try? AtomicSecureFile.readSnapshot(at: resolved),
+                  let latestRoot = try? JSONSerialization.jsonObject(with: snapshot.data) as? [String: Any],
+                  let latestTokens = latestRoot["tokens"] as? [String: Any],
+                  isSameAccountAndCredentialVersion(working.tokens, latestTokens) else {
+                break
+            }
+
+            var mergedRoot = latestRoot
+            var mergedTokens = latestTokens
+            mergedTokens["access_token"] = at
+            if let nrt = obj["refresh_token"] as? String, !nrt.isEmpty { mergedTokens["refresh_token"] = nrt }
+            if let idt = obj["id_token"] as? String, !idt.isEmpty { mergedTokens["id_token"] = idt }
+            mergedRoot["tokens"] = mergedTokens
+            mergedRoot["last_refresh"] = Date.toISOString(Date())
+
+            let data = try JSONSerialization.data(withJSONObject: mergedRoot, options: [.prettyPrinted, .sortedKeys])
+            let stagedBackup = try FileBackups.stageBackupData(snapshot.data, forResolvedPath: resolved, tag: "codex")
+            let committed = try AtomicSecureFile.replacePrivateDataIfUnchanged(
+                data,
+                expecting: snapshot,
+                to: path,
+                beforeSwapHookForTest: beforeWriteSwapForTest.map { hook in { try hook(attempt) } }
+            )
+            if committed {
+                FileBackups.finalizeBackup(forResolvedPath: resolved, tag: "codex")
+                CodexStoreWatcher.noteSelfPersistedAuth(atPath: path, resolvedPath: resolved, writtenData: data)
+                return (at, Auth(root: mergedRoot, tokens: mergedTokens))
+            }
+            try? FileManager.default.removeItem(at: stagedBackup)
+        }
+
+        if let currentResolved = try? AtomicSecureFile.resolveTargetPath(path),
+           currentResolved == resolved,
+           let latestAuth = try? loadAuth(path: resolved),
+           isSameAccount(working.tokens, latestAuth.tokens) {
+            let latestAT = latestAuth.tokens["access_token"] as? String ?? ""
+            if !latestAT.isEmpty,
+               latestAT != workingAT,
+               let exp = jwtExpiry(latestAT),
+               exp > Date().addingTimeInterval(60) {
+                return (latestAT, latestAuth)
             }
         }
-        mergedTokens["access_token"] = at
-        if let nrt = obj["refresh_token"] as? String, !nrt.isEmpty { mergedTokens["refresh_token"] = nrt }
-        if let idt = obj["id_token"] as? String, !idt.isEmpty { mergedTokens["id_token"] = idt }
-        mergedRoot["tokens"] = mergedTokens
-        mergedRoot["last_refresh"] = Date.toISOString(Date())
-
-        let data = try JSONSerialization.data(withJSONObject: mergedRoot, options: [.prettyPrinted, .sortedKeys])
-        try FileBackups.backupBeforeWrite(path: path, tag: "codex")
-        try AtomicSecureFile.writePrivateData(data, to: path)
-        CodexStoreWatcher.noteSelfPersistedAuth(atPath: path, resolvedPath: resolved, writtenData: data)
-        return (at, Auth(root: mergedRoot, tokens: mergedTokens))
+        var ephemeralRoot = working.root
+        var ephemeralTokens = working.tokens
+        ephemeralTokens["access_token"] = at
+        if let nrt = obj["refresh_token"] as? String, !nrt.isEmpty { ephemeralTokens["refresh_token"] = nrt }
+        if let idt = obj["id_token"] as? String, !idt.isEmpty { ephemeralTokens["id_token"] = idt }
+        ephemeralRoot["tokens"] = ephemeralTokens
+        return (at, Auth(root: ephemeralRoot, tokens: ephemeralTokens))
     }
 
     // MARK: - Multi-account discovery
@@ -240,15 +409,17 @@ enum CodexProvider {
         let tokens = root["tokens"] as? [String: Any] ?? [:]
         guard tokens["access_token"] is String || tokens["refresh_token"] is String else { return nil }
         let claims = chatgptClaims(idToken: tokens["id_token"] as? String)
-        let rawId = tokens["account_id"] as? String
-        let accountId = (rawId?.isEmpty == false ? rawId : nil) ?? claims.accountId
-        guard let accountId, !accountId.isEmpty else { return nil }
+        let accessClaims = chatgptClaims(idToken: tokens["access_token"] as? String)
+        let accountId = nonEmptyTrimmed(tokens["account_id"])
+            ?? nonEmptyTrimmed(claims.accountId)
+            ?? nonEmptyTrimmed(accessClaims.accountId)
+        guard let accountId else { return nil }
 
         let isDefault = home.standardizedFileURL.path == defaultHome.standardizedFileURL.path
         return CodexAccount(
             accountId: accountId,
-            email: claims.email,
-            planHint: claims.plan,
+            email: claims.email ?? accessClaims.email,
+            planHint: claims.plan ?? accessClaims.plan,
             homePath: home.path,
             homeLabel: homeLabel(for: home, isDefault: isDefault),
             isDefault: isDefault,
@@ -335,9 +506,19 @@ enum CodexProvider {
     ) async throws -> ProviderUsage {
         let path = account.authPath
         var auth = try await BlockingDiscovery.runThrowing { try loadAuth(path: path) }
+        let loadedClaims = extractAccountClaims(auth.tokens)
+        if !account.accountId.isEmpty {
+            guard loadedClaims.effectiveAccountId == account.accountId,
+                  isSameAccount(auth.tokens, auth.tokens) else {
+                throw ProviderError.tokenExpired
+            }
+        } else {
+            guard isSameAccount(auth.tokens, auth.tokens) else {
+                throw ProviderError.tokenExpired
+            }
+        }
         var token = (auth.tokens["access_token"] as? String) ?? ""
-        let accountId = (auth.tokens["account_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            ?? account.accountId
+        let accountId = loadedClaims.explicitAccountId ?? (account.accountId.isEmpty ? (loadedClaims.effectiveAccountId ?? "") : account.accountId)
         let expired = token.isEmpty || (jwtExpiry(token).map { $0 <= Date().addingTimeInterval(300) } ?? true)
         if expired {   // 快過期 → 主動續期(Codex.app 沒幫忙時)
             (token, auth) = try await refreshAndPersist(auth, path: path, postToken: postToken)

@@ -1,9 +1,23 @@
 import Foundation
 import Darwin
 
+fileprivate func fnv1a64Hash(_ data: Data) -> UInt64 {
+    var fnv: UInt64 = 1_469_598_103_934_665_603
+    for b in data {
+        fnv ^= UInt64(b)
+        fnv = fnv &* 1_099_511_628_211
+    }
+    return fnv
+}
+
 /// 通用輕量目錄監聽器（複用 `AiswWatcher` 已驗證的 `O_EVTONLY` + `(st_dev, st_ino)` + `fdGroup` 機制）。
 /// 安全紅線：嚴禁對 `$HOME` 根目錄、`/` 或系統暫存根目錄開啟監聽，避免高頻 I/O 喚醒與 TCC 權限彈窗。
 final class DirectoryWatcher: @unchecked Sendable {
+    struct FileIdentity: Hashable, Sendable {
+        var dev: dev_t
+        var ino: ino_t
+    }
+
     struct DesiredWatchSet: Sendable {
         var watched: [String]
         var structural: Set<String> = []
@@ -52,22 +66,192 @@ final class DirectoryWatcher: @unchecked Sendable {
         stop()
     }
 
-    /// 驗證目錄是否安全可監聽（絕不監聽 `$HOME` 根路徑、系統根路徑或暫存根路徑）。
+    private static func resolvedCanonicalPaths(for rawPath: String) -> (lexical: String, resolved: String)? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        guard expanded.hasPrefix("/") else { return nil }
+        let lexical = URL(fileURLWithPath: expanded).standardizedFileURL.path
+        guard let target = try? AtomicSecureFile.resolveTargetPath(expanded) else {
+            return nil // ELOOP 或非法路徑直接拒絕
+        }
+        let resolved = URL(fileURLWithPath: target).resolvingSymlinksInPath().standardizedFileURL.path
+        return (lexical, resolved)
+    }
+
+    private static let baseSystemForbidden: (paths: Set<String>, realHome: String, identities: Set<FileIdentity>) = {
+        let realHome = NSHomeDirectory()
+        let rawCandidates = [
+            "/", "/Users", "/System", "/Library", "/Volumes",
+            "/var", "/private", "/private/var", "/tmp", "/private/tmp",
+            realHome, NSTemporaryDirectory(),
+        ]
+        var paths = Set<String>()
+        for raw in rawCandidates where !raw.isEmpty {
+            let url = URL(fileURLWithPath: raw)
+            paths.insert(url.standardizedFileURL.path)
+            paths.insert(url.resolvingSymlinksInPath().standardizedFileURL.path)
+            if let resolved = try? AtomicSecureFile.resolveTargetPath(raw) {
+                paths.insert(URL(fileURLWithPath: resolved).resolvingSymlinksInPath().standardizedFileURL.path)
+            }
+        }
+        let resolvedRealHome = URL(fileURLWithPath: realHome).resolvingSymlinksInPath().standardizedFileURL.path
+        var ids = Set<FileIdentity>()
+        for p in paths {
+            var st = stat()
+            if stat(p, &st) == 0 {
+                ids.insert(FileIdentity(dev: st.st_dev, ino: st.st_ino))
+            }
+        }
+        var cursor = (resolvedRealHome as NSString).deletingLastPathComponent
+        while !cursor.isEmpty {
+            var st = stat()
+            if stat(cursor, &st) == 0 {
+                ids.insert(FileIdentity(dev: st.st_dev, ino: st.st_ino))
+            }
+            if cursor == "/" { break }
+            let next = (cursor as NSString).deletingLastPathComponent
+            if next == cursor { break }
+            cursor = next
+        }
+        return (paths, resolvedRealHome, ids)
+    }()
+
+    private static func forbiddenPathStrings(homeDirectory: String) -> (paths: Set<String>, resolvedHomes: [String]) {
+        let expandedHome = (homeDirectory as NSString).expandingTildeInPath
+        var out = baseSystemForbidden.paths
+        var homes = [baseSystemForbidden.realHome]
+        if !expandedHome.isEmpty {
+            let url = URL(fileURLWithPath: expandedHome)
+            let std = url.standardizedFileURL.path
+            let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
+            out.insert(std)
+            out.insert(resolved)
+            if let target = try? AtomicSecureFile.resolveTargetPath(expandedHome) {
+                out.insert(URL(fileURLWithPath: target).resolvingSymlinksInPath().standardizedFileURL.path)
+            }
+            if !homes.contains(resolved) {
+                homes.append(resolved)
+            }
+        }
+        return (out, homes)
+    }
+
+    private static func forbiddenDirectoryIdentities(homeDirectory: String) -> Set<FileIdentity> {
+        var ids = baseSystemForbidden.identities
+        let expandedHome = (homeDirectory as NSString).expandingTildeInPath
+        guard !expandedHome.isEmpty else { return ids }
+        let resolvedHome = URL(fileURLWithPath: expandedHome).resolvingSymlinksInPath().standardizedFileURL.path
+        if resolvedHome == baseSystemForbidden.realHome {
+            return ids
+        }
+        var homeStat = stat()
+        if stat(resolvedHome, &homeStat) == 0 {
+            ids.insert(FileIdentity(dev: homeStat.st_dev, ino: homeStat.st_ino))
+        }
+        var cursor = (resolvedHome as NSString).deletingLastPathComponent
+        while !cursor.isEmpty {
+            var st = stat()
+            if stat(cursor, &st) == 0 {
+                ids.insert(FileIdentity(dev: st.st_dev, ino: st.st_ino))
+            }
+            if cursor == "/" { break }
+            let next = (cursor as NSString).deletingLastPathComponent
+            if next == cursor { break }
+            cursor = next
+        }
+        return ids
+    }
+
+    /// 驗證目錄是否安全可監聽（同時檢查字面路徑、解析符號連結後之實質路徑，以及磁碟實際 `(st_dev, st_ino)` 身分）。
     static func isSafeWatchPath(_ path: String, homeDirectory: String = NSHomeDirectory()) -> Bool {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.hasPrefix("/") else { return false }
-        let stdPath = URL(fileURLWithPath: trimmed).standardizedFileURL.path
-        let stdHome = URL(fileURLWithPath: (homeDirectory as NSString).expandingTildeInPath).standardizedFileURL.path
-        let stdRealHome = URL(fileURLWithPath: NSHomeDirectory()).standardizedFileURL.path
-        let stdTmp = URL(fileURLWithPath: NSTemporaryDirectory()).standardizedFileURL.path
-        let forbidden: Set<String> = [
-            "/", "/Users", "/var", "/private", "/private/var", "/tmp", "/private/tmp",
-            stdHome, stdRealHome, stdTmp,
-        ]
-        if forbidden.contains(stdPath) { return false }
-        // 至少要有兩層深度（例如 /Users/foo/.codex），避免監聽頂層目錄
-        let components = stdPath.split(separator: "/")
-        return components.count >= 2
+        guard !trimmed.isEmpty, trimmed.hasPrefix("/"),
+              let (stdPath, realPath) = resolvedCanonicalPaths(for: trimmed) else {
+            return false
+        }
+        let (forbidden, resolvedHomes) = forbiddenPathStrings(homeDirectory: homeDirectory)
+        if forbidden.contains(stdPath) || forbidden.contains(realPath) { return false }
+        for h in resolvedHomes where h != "/" && h.hasPrefix(realPath + "/") {
+            return false
+        }
+        if stdPath.split(separator: "/").count < 2 || realPath.split(separator: "/").count < 2 {
+            return false
+        }
+        var st = stat()
+        if stat(trimmed, &st) == 0 {
+            guard (st.st_mode & S_IFMT) == S_IFDIR else { return false }
+            let forbiddenIDs = forbiddenDirectoryIdentities(homeDirectory: homeDirectory)
+            if forbiddenIDs.contains(FileIdentity(dev: st.st_dev, ino: st.st_ino)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    static func kernelPath(forFD fd: Int32) -> String? {
+        var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        let rc = pathBuf.withUnsafeMutableBufferPointer { ptr -> Int32 in
+            guard let base = ptr.baseAddress else { return -1 }
+            return Darwin.fcntl(fd, F_GETPATH, base)
+        }
+        guard rc != -1, pathBuf[0] != 0 else { return nil }
+        return String(cString: pathBuf)
+    }
+
+    /// 對已開啟之 `O_EVTONLY` 目錄 FD 做最終實體身分與核心路徑複驗（`F_GETPATH` 取不到路徑時採 fail-closed 拒絕），
+    /// 防止檢查與 `open()` 之間的符號連結競態（TOCTOU）。
+    static func isSafeOpenedDirectory(
+        fd: Int32,
+        stat st: stat,
+        homeDirectory: String = NSHomeDirectory(),
+        kernelPathResolver: (Int32) -> String? = kernelPath(forFD:)
+    ) -> Bool {
+        guard (st.st_mode & S_IFMT) == S_IFDIR else { return false }
+        let forbiddenIDs = forbiddenDirectoryIdentities(homeDirectory: homeDirectory)
+        if forbiddenIDs.contains(FileIdentity(dev: st.st_dev, ino: st.st_ino)) {
+            return false
+        }
+        guard let kPath = kernelPathResolver(fd), !kPath.isEmpty else {
+            return false
+        }
+        let realPath = URL(fileURLWithPath: kPath).standardizedFileURL.path
+        let (forbidden, resolvedHomes) = forbiddenPathStrings(homeDirectory: homeDirectory)
+        if forbidden.contains(realPath) || realPath.split(separator: "/").count < 2 {
+            return false
+        }
+        for h in resolvedHomes where h != "/" && h.hasPrefix(realPath + "/") {
+            return false
+        }
+        return true
+    }
+
+    /// 對已開啟之 `O_EVTONLY` 一般檔 FD 強制驗證核心路徑與實體父目錄（`F_GETPATH` 失敗或實體父目錄不安全時一律 fail-closed 拒絕掛載）。
+    static func isSafeOpenedFile(
+        fd: Int32,
+        stat st: stat,
+        homeDirectory: String = NSHomeDirectory(),
+        kernelPathResolver: (Int32) -> String? = kernelPath(forFD:)
+    ) -> Bool {
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return false }
+        guard let kPath = kernelPathResolver(fd), !kPath.isEmpty else {
+            return false
+        }
+        let realFile = URL(fileURLWithPath: kPath).standardizedFileURL.path
+        let realParent = URL(fileURLWithPath: (realFile as NSString).deletingLastPathComponent).standardizedFileURL.path
+        guard isSafeWatchPath(realParent, homeDirectory: homeDirectory) else {
+            return false
+        }
+        var parentStat = stat()
+        guard stat(realParent, &parentStat) == 0,
+              (parentStat.st_mode & S_IFMT) == S_IFDIR else {
+            return false
+        }
+        let forbiddenIDs = forbiddenDirectoryIdentities(homeDirectory: homeDirectory)
+        if forbiddenIDs.contains(FileIdentity(dev: parentStat.st_dev, ino: parentStat.st_ino)) {
+            return false
+        }
+        return true
     }
 
     func start() {
@@ -164,13 +348,20 @@ final class DirectoryWatcher: @unchecked Sendable {
             }
         }
 
+        var armedAnyDirectory = false
         for path in validPaths where watches[path] == nil {
             armWatchOnQueue(path: path, isStructural: structuralStd.contains(path))
+            if watches[path] != nil {
+                armedAnyDirectory = true
+            }
         }
 
+        // 若剛剛新掛載了目錄（例如父目錄切換到剛建立的子目錄），於目錄 FD 已開啟後重掃一次 trackedFiles，
+        // 消除「掃描為空 -> 外部寫入首個檔案 -> 才完成目錄 FD 掛載」的競態空窗。
+        let trackedCandidates = armedAnyDirectory ? desiredProvider().trackedFiles : rawDesired.trackedFiles
         var validFiles: [String] = []
         var seenFiles = Set<String>()
-        for raw in rawDesired.trackedFiles {
+        for raw in trackedCandidates {
             let std = URL(fileURLWithPath: raw).standardizedFileURL.path
             let parent = URL(fileURLWithPath: (std as NSString).deletingLastPathComponent).standardizedFileURL.path
             guard Self.isSafeWatchPath(parent, homeDirectory: homeDirectory) else { continue }
@@ -205,7 +396,8 @@ final class DirectoryWatcher: @unchecked Sendable {
         guard fd >= 0 else { return }
 
         var st = stat()
-        guard Darwin.fstat(fd, &st) == 0 else {
+        guard Darwin.fstat(fd, &st) == 0,
+              Self.isSafeOpenedDirectory(fd: fd, stat: st, homeDirectory: homeDirectory) else {
             Darwin.close(fd)
             return
         }
@@ -241,7 +433,8 @@ final class DirectoryWatcher: @unchecked Sendable {
         guard fd >= 0 else { return }
 
         var st = stat()
-        guard Darwin.fstat(fd, &st) == 0 else {
+        guard Darwin.fstat(fd, &st) == 0,
+              Self.isSafeOpenedFile(fd: fd, stat: st, homeDirectory: homeDirectory) else {
             Darwin.close(fd)
             return
         }
@@ -285,6 +478,7 @@ final class DirectoryWatcher: @unchecked Sendable {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.isRunning else { return }
             self.debounceWork = nil
+            self.reconcileWatchesOnQueue()
             cbQueue.async {
                 callback()
             }
@@ -295,11 +489,21 @@ final class DirectoryWatcher: @unchecked Sendable {
 }
 
 /// 監聽 Grok Bot 本機快取目錄（`~/Library/Application Support/Grok Bot/sand-client-persistence`）。
-/// 若目標子目錄尚不存在但父目錄 `Grok Bot` 存在，先監聽父目錄，待子目錄建立時自動切換掛載。
+/// 若目標子目錄尚不存在但父目錄 `Grok Bot` 存在，先監聽父目錄，待子目錄建立時自動切換掛載；
+/// 檔案層僅追蹤與週用量相關之 `account-slot` 及 `*.weekly-usage.cache` `.blob`，忽略其餘無關設定 `.blob`。
 final class GrokBotStoreWatcher: @unchecked Sendable {
+    private struct BlobFingerprint: Equatable, Sendable {
+        var modifiedTimeInterval: TimeInterval?
+        var fileSize: UInt64
+        var contentHash: UInt64
+    }
+
     private let persistencePath: String
     private let parentPath: String
     private let homeDirectory: String
+    private let onRelevantChange: @Sendable () -> Void
+    private let stateLock = NSLock()
+    private var lastFingerprints: [String: BlobFingerprint] = [:]
     private var watcher: DirectoryWatcher!
 
     init(
@@ -314,6 +518,8 @@ final class GrokBotStoreWatcher: @unchecked Sendable {
         self.persistencePath = stdTarget
         self.parentPath = stdParent
         self.homeDirectory = homeDirectory
+        self.onRelevantChange = onChange
+        self.lastFingerprints = Self.captureRelevantFingerprints(at: stdTarget)
 
         let target = stdTarget
         let parent = stdParent
@@ -332,7 +538,7 @@ final class GrokBotStoreWatcher: @unchecked Sendable {
                         includingPropertiesForKeys: nil,
                         options: [.skipsHiddenFiles]
                     ) {
-                        for url in urls where url.pathExtension.lowercased() == "blob" {
+                        for url in urls where GrokBotProvider.isUsageRelevantBlobURL(url) {
                             blobs.append(url.path)
                         }
                     }
@@ -345,15 +551,68 @@ final class GrokBotStoreWatcher: @unchecked Sendable {
                 }
                 return DirectoryWatcher.DesiredWatchSet(watched: [], structural: [], trackedFiles: [])
             },
-            onChange: onChange
+            onChange: { [weak self] in
+                self?.handleDebouncedEvent()
+            }
         )
     }
 
-    func start() { watcher.start() }
+    func start() {
+        stateLock.lock()
+        lastFingerprints = Self.captureRelevantFingerprints(at: persistencePath)
+        stateLock.unlock()
+        watcher.start()
+    }
+
     func reconcile() { watcher.reconcile() }
     func stop() { watcher.stop() }
     var watchedPathCountForTest: Int { watcher.watchedPathCountForTest }
     var watchedPathsForTest: Set<String> { watcher.watchedPathsForTest }
+    var watchedFilePathsForTest: Set<String> { watcher.watchedFilePathsForTest }
+    var totalWatchedFDCountForTest: Int { watcher.watchedPathsForTest.count + watcher.watchedFilePathsForTest.count }
+
+    private func handleDebouncedEvent() {
+        let current = Self.captureRelevantFingerprints(at: persistencePath)
+        var changed = false
+        stateLock.lock()
+        if current != lastFingerprints {
+            lastFingerprints = current
+            changed = true
+        }
+        stateLock.unlock()
+        if changed {
+            onRelevantChange()
+        }
+    }
+
+    private static func captureRelevantFingerprints(
+        at directoryPath: String,
+        fileManager: FileManager = .default
+    ) -> [String: BlobFingerprint] {
+        var isDir: ObjCBool = false
+        guard fileManager.fileExists(atPath: directoryPath, isDirectory: &isDir), isDir.boolValue,
+              let urls = try? fileManager.contentsOfDirectory(
+                  at: URL(fileURLWithPath: directoryPath, isDirectory: true),
+                  includingPropertiesForKeys: nil,
+                  options: [.skipsHiddenFiles]
+              ) else {
+            return [:]
+        }
+        var out: [String: BlobFingerprint] = [:]
+        for url in urls where GrokBotProvider.isUsageRelevantBlobURL(url) {
+            let filePath = url.standardizedFileURL.path
+            guard let data = fileManager.contents(atPath: filePath) else { continue }
+            let attrs = try? fileManager.attributesOfItem(atPath: filePath)
+            let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970
+            let size = (attrs?[.size] as? NSNumber)?.uint64Value ?? UInt64(data.count)
+            out[filePath] = BlobFingerprint(
+                modifiedTimeInterval: mtime,
+                fileSize: size,
+                contentHash: fnv1a64Hash(data)
+            )
+        }
+        return out
+    }
 }
 
 /// 監聽已知存在的 `~/.codex` 與 `~/.codex-*` 憑證目錄（絕不監聽 `$HOME`），
@@ -564,12 +823,7 @@ final class CodexStoreWatcher: @unchecked Sendable {
     }
 
     private static func fnv1a64(_ data: Data) -> UInt64 {
-        var fnv: UInt64 = 1_469_598_103_934_665_603
-        for b in data {
-            fnv ^= UInt64(b)
-            fnv = fnv &* 1_099_511_628_211
-        }
-        return fnv
+        fnv1a64Hash(data)
     }
 
     static func discoverExistingHomeDirectories(
@@ -628,9 +882,10 @@ final class CodexStoreWatcher: @unchecked Sendable {
         var accountId: String? = nil
         if let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let tokens = root["tokens"] as? [String: Any] {
-            let rawId = tokens["account_id"] as? String
+            let rawId = (tokens["account_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             accountId = (rawId?.isEmpty == false ? rawId : nil)
                 ?? CodexProvider.chatgptClaims(idToken: tokens["id_token"] as? String).accountId
+                ?? CodexProvider.chatgptClaims(idToken: tokens["access_token"] as? String).accountId
         }
         return AuthFingerprint(
             exists: true,

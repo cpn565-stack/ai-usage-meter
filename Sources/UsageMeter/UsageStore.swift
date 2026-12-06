@@ -47,10 +47,12 @@ final class UsageStore: ObservableObject {
     private var wakeObserver: NSObjectProtocol?
     private var wakeTask: Task<Void, Never>?
     private var resetRefreshTask: Task<Void, Never>?
-    private var isExecutingResetWakeup = false
+    private var scheduledResetID: UUID?
+    private var inFlightResetCounts: [ProviderID: Int] = [:]
+    private var activeResetExecutionTasks: [UUID: Task<Void, Never>] = [:]
     private var scheduledResetTarget: (provider: ProviderID, fireDate: Date)?
     private var scheduledResetProviders: Set<ProviderID> = []
-    private var armedResetDeadlines: [ProviderID: Date] = [:]
+    private var armedResetDeadlines: [ProviderID: Set<Date>] = [:]
     private var lastResetTriggeredAt: [ProviderID: Date] = [:]
     private var settingsRefreshTasks: [ProviderID: Task<Void, Never>] = [:]
     var allowResetWakeupInFixtureForTest = false {
@@ -58,6 +60,9 @@ final class UsageStore: ObservableObject {
             if !allowResetWakeupInFixtureForTest && isFixture {
                 armedResetDeadlines.removeAll()
                 cancelResetWakeup()
+                for task in activeResetExecutionTasks.values { task.cancel() }
+                activeResetExecutionTasks.removeAll()
+                inFlightResetCounts.removeAll()
             }
         }
     }
@@ -159,6 +164,7 @@ final class UsageStore: ObservableObject {
         timer?.invalidate()
         wakeTask?.cancel()
         resetRefreshTask?.cancel()
+        for task in activeResetExecutionTasks.values { task.cancel() }
         for task in settingsRefreshTasks.values { task.cancel() }
         credentialPreparation?.cancel()
         codexDiscoveryTask?.cancel()
@@ -305,7 +311,7 @@ final class UsageStore: ObservableObject {
         defer {
             lastRoundAllTransportFailures = !roundAttempts.isEmpty &&
                 roundAttempts.values.allSatisfy { $0.total > 0 && $0.total == $0.transportFailures }
-            lastRefresh = Date()
+            lastRefresh = dependencies.now()
             isRefreshing = false
             scheduleNextResetWakeupIfNeeded()
             let waiters = roundWaiters
@@ -454,7 +460,7 @@ final class UsageStore: ObservableObject {
         if p == .grokBot, let gw = grokBotWatcher {
             Task.detached(priority: .utility) { gw.reconcile() }
         }
-        if let until = backoffUntil[slot], Date() < until { return }
+        if let until = backoffUntil[slot], dependencies.now() < until { return }
         do {
             let fetch = dependencies.singleFetch
             let usage = try await globalFetchGate.run {
@@ -464,7 +470,7 @@ final class UsageStore: ObservableObject {
             guard accepts(p, epoch: epoch) else { return }
             recordAttempt(p, error: nil)
             commitResult(usage, slot: slot)
-            lastSuccessfulRefresh = Date()
+            lastSuccessfulRefresh = dependencies.now()
             backoffStep[slot] = nil
             backoffUntil[slot] = nil
         } catch {
@@ -598,7 +604,7 @@ final class UsageStore: ObservableObject {
         await withTaskGroup(of: (String, ProviderUsage, Result<ProviderUsage, Error>).self) { group in
             for account in wanted {
                 let slot = CodexProvider.placeholder(account).slotID
-                if let until = backoffUntil[slot], Date() < until { continue }
+                if let until = backoffUntil[slot], dependencies.now() < until { continue }
                 let providerGate = codexFetchGate, globalGate = globalFetchGate
                 let fetch = dependencies.codexFetch
                 group.addTask {
@@ -622,7 +628,7 @@ final class UsageStore: ObservableObject {
                 case .success(let usage):
                     recordAttempt(.codex, error: nil)
                     commitResult(usage, slot: slot)
-                    lastSuccessfulRefresh = Date()
+                    lastSuccessfulRefresh = dependencies.now()
                     backoffStep[slot] = nil
                     backoffUntil[slot] = nil
                 case .failure(let error):
@@ -806,7 +812,7 @@ final class UsageStore: ObservableObject {
     private func fetchGeminiAccounts(_ accounts: [GeminiAccount], respectBackoff: Bool = true, epoch: Int) async {
         guard !accounts.isEmpty else { return }
         let includeKeyring = Prefs.shared.readAiswKeyringProfiles
-        let now = Date()
+        let now = dependencies.now()
         let eligible: [(GeminiAccount, String)] = accounts.compactMap { account in
             let slot = GeminiProvider.placeholder(account).slotID
             if respectBackoff, let until = backoffUntil[slot], now < until { return nil }
@@ -842,7 +848,7 @@ final class UsageStore: ObservableObject {
                     recordAttempt(.gemini, error: nil)
                     applyAccountMetadata(account, to: &usage)
                     commitResult(usage, slot: slot)
-                    lastSuccessfulRefresh = Date()
+                    lastSuccessfulRefresh = dependencies.now()
                     backoffStep[slot] = nil
                     backoffUntil[slot] = nil
                 case .providerError(let error):
@@ -916,15 +922,16 @@ final class UsageStore: ObservableObject {
     }
 
     private func applyFailure(slot: String, provider: ProviderID, existing: ProviderUsage, error: ProviderError) {
+        let now = dependencies.now()
         if case .rateLimited = error {
             let step = min((backoffStep[slot] ?? 300) * 2, 3600)
             backoffStep[slot] = step
-            backoffUntil[slot] = Date().addingTimeInterval(step)
+            backoffUntil[slot] = now.addingTimeInterval(step)
         }
         if !isFixture { MaintenanceNotifier.notifyIfNeeded(provider: provider, error: error) }
         var cur = existing
         cur.error = error.errorDescription
-        cur.updatedAt = Date()
+        cur.updatedAt = now
         commitResult(cur, slot: slot)
     }
 
@@ -1190,14 +1197,30 @@ final class UsageStore: ObservableObject {
         lastResetTriggeredAt[provider] = date
     }
 
+    var currentSleepingResetTaskForTest: Task<Void, Never>? {
+        resetRefreshTask
+    }
+
+    func awaitActiveResetExecutionsForTest() async {
+        let runningTasks = Array(activeResetExecutionTasks.values)
+        for task in runningTasks {
+            await task.value
+        }
+    }
+
     func awaitResetRefreshTaskForTest() async {
-        let task = resetRefreshTask
-        await task?.value
+        let sleepingTask = resetRefreshTask
+        let runningTasks = Array(activeResetExecutionTasks.values)
+        await sleepingTask?.value
+        for task in runningTasks {
+            await task.value
+        }
     }
 
     private func cancelResetWakeup() {
         resetRefreshTask?.cancel()
         resetRefreshTask = nil
+        scheduledResetID = nil
         scheduledResetTarget = nil
         scheduledResetProviders.removeAll()
     }
@@ -1347,17 +1370,18 @@ final class UsageStore: ObservableObject {
         now currentNow: Date,
         interval: PollInterval,
         includeArmedOverdue: Bool
-    ) -> (fireDates: [ProviderID: Date], earliestResets: [ProviderID: Date]) {
+    ) -> (fireDates: [ProviderID: Date], armedDeadlines: [ProviderID: Set<Date>]) {
         guard interval != .manual else { return ([:], [:]) }
         let routineNext = routineNextRefreshDate(now: currentNow, interval: interval)
         var lazyDriverSnapshot: MenuBarDriverSnapshot? = nil
 
         var earliestFireByProvider: [ProviderID: Date] = [:]
-        var earliestResetByProvider: [ProviderID: Date] = [:]
+        var deadlinesByProvider: [ProviderID: Set<Date>] = [:]
 
         for (slot, usage) in results {
             let p = usage.provider
             guard p != .grokBot, Prefs.shared.isProviderEnabled(p) else { continue }
+            if (inFlightResetCounts[p] ?? 0) > 0 { continue }
             if p == .codex, !usage.accountKey.isEmpty, !Prefs.shared.isCodexAccountEnabled(usage.accountKey) { continue }
             if p == .gemini, !usage.accountKey.isEmpty, !Prefs.shared.isGeminiAccountEnabled(usage.accountKey) { continue }
             if let until = backoffUntil[slot], until > currentNow { continue }
@@ -1368,8 +1392,8 @@ final class UsageStore: ObservableObject {
                 let isFutureReset = resetsAt > currentNow
                 let isArmedOverdue: Bool = {
                     guard includeArmedOverdue, !isFutureReset,
-                          let armed = armedResetDeadlines[p],
-                          abs(resetsAt.timeIntervalSince(armed)) < 0.001 else { return false }
+                          let armedSet = armedResetDeadlines[p],
+                          armedSet.contains(where: { abs(resetsAt.timeIntervalSince($0)) < 0.001 }) else { return false }
                     if let lastTrig = lastResetTriggeredAt[p], lastTrig >= resetsAt {
                         return false
                     }
@@ -1401,18 +1425,17 @@ final class UsageStore: ObservableObject {
                     continue
                 }
 
+                deadlinesByProvider[p, default: []].insert(resetsAt)
                 if let cur = earliestFireByProvider[p] {
                     if fireDate < cur {
                         earliestFireByProvider[p] = fireDate
-                        earliestResetByProvider[p] = resetsAt
                     }
                 } else {
                     earliestFireByProvider[p] = fireDate
-                    earliestResetByProvider[p] = resetsAt
                 }
             }
         }
-        return (earliestFireByProvider, earliestResetByProvider)
+        return (earliestFireByProvider, deadlinesByProvider)
     }
 
     func nextResetWakeupCandidate(now: Date? = nil, pollIntervalOverride: PollInterval? = nil) -> (provider: ProviderID, fireDate: Date)? {
@@ -1440,17 +1463,21 @@ final class UsageStore: ObservableObject {
             cancelResetWakeup()
             return
         }
-        guard !isExecutingResetWakeup else { return }
         let currentNow = now ?? dependencies.now()
-        let (fireDates, resetDates) = eligibleResetFireDatesByProvider(
+        let (fireDates, resetDeadlines) = eligibleResetFireDatesByProvider(
             now: currentNow,
             interval: interval,
             includeArmedOverdue: true
         )
-        // 同步維護已武裝的待重置期限：保留當前仍合格的項目（未來或尚未補抓之到期項），移除已失效／已關桶之供應商。
-        var nextArmed: [ProviderID: Date] = [:]
-        for (p, rDate) in resetDates {
-            nextArmed[p] = rDate
+        // 同步維護已武裝的待重置期限集合：即使部分供應商正在執行補抓，也保留其尚未觸發之次一窗口與其他供應商的新啟用窗口。
+        var nextArmed: [ProviderID: Set<Date>] = [:]
+        for (p, rDates) in resetDeadlines where !rDates.isEmpty {
+            nextArmed[p] = rDates
+        }
+        for (p, count) in inFlightResetCounts where count > 0 {
+            if let remaining = armedResetDeadlines[p], !remaining.isEmpty {
+                nextArmed[p] = remaining
+            }
         }
         armedResetDeadlines = nextArmed
 
@@ -1475,6 +1502,8 @@ final class UsageStore: ObservableObject {
         }
         cancelResetWakeup()
         let candidate = (provider: best.key, fireDate: best.value)
+        let wakeupID = UUID()
+        scheduledResetID = wakeupID
         scheduledResetTarget = candidate
         scheduledResetProviders = dueBatch
         let sleepOp = dependencies.sleepUntil
@@ -1485,7 +1514,9 @@ final class UsageStore: ObservableObject {
             } catch {
                 return
             }
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, self.scheduledResetID == wakeupID else { return }
+            let runningSelfTask = self.resetRefreshTask
+            self.scheduledResetID = nil
             self.scheduledResetTarget = nil
             self.scheduledResetProviders.removeAll()
             self.resetRefreshTask = nil
@@ -1514,25 +1545,52 @@ final class UsageStore: ObservableObject {
 
             let triggerStamp = wakeNow
             for p in readyProviders {
-                self.armedResetDeadlines[p] = nil
+                if let existingSet = self.armedResetDeadlines[p] {
+                    let remaining = existingSet.filter { $0.addingTimeInterval(5.0) > cutoff }
+                    self.armedResetDeadlines[p] = remaining.isEmpty ? nil : remaining
+                }
                 self.lastResetTriggeredAt[p] = triggerStamp
+                self.inFlightResetCounts[p, default: 0] += 1
+            }
+            if let runningSelfTask {
+                self.activeResetExecutionTasks[wakeupID] = runningSelfTask
+            }
+            var cleanedUpInFlight = false
+            defer {
+                if !cleanedUpInFlight {
+                    self.clearResetInFlight(providers: readyProviders, wakeupID: wakeupID)
+                }
             }
 
-            do {
-                self.isExecutingResetWakeup = true
-                defer { self.isExecutingResetWakeup = false }
-                if readyProviders.count == 1 {
-                    await self.refresh(readyProviders[0])
-                } else {
-                    await withTaskGroup(of: Void.self) { group in
-                        for p in readyProviders {
-                            group.addTask { await self.refresh(p) }
-                        }
+            // 立即為其他已啟用且待到期的供應商建立下一筆喚醒任務，避免被當前較慢的補抓請求拖延。
+            self.scheduleNextResetWakeupIfNeeded(now: wakeNow)
+
+            if readyProviders.count == 1 {
+                await self.refresh(readyProviders[0])
+            } else {
+                await withTaskGroup(of: Void.self) { group in
+                    for p in readyProviders {
+                        group.addTask { await self.refresh(p) }
                     }
                 }
             }
+            // 必須先解除 inFlight 標記再重算排程，確保同一供應商餘下的次一窗口（如 5h 補抓完後的週窗口）能立即排入喚醒。
+            cleanedUpInFlight = true
+            self.clearResetInFlight(providers: readyProviders, wakeupID: wakeupID)
+            guard !Task.isCancelled else { return }
             self.scheduleNextResetWakeupIfNeeded()
         }
+    }
+
+    private func clearResetInFlight(providers: [ProviderID], wakeupID: UUID) {
+        for p in providers {
+            if let c = inFlightResetCounts[p], c > 1 {
+                inFlightResetCounts[p] = c - 1
+            } else {
+                inFlightResetCounts.removeValue(forKey: p)
+            }
+        }
+        activeResetExecutionTasks[wakeupID] = nil
     }
 
     func activeErrorUsages() -> [ProviderUsage] {

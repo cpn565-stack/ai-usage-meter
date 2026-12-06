@@ -12,8 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **選單列使用中 Gemini 動態跟隨與 `all` 主力口徑對齊（OPT-01）**：多帳號 Gemini 新增 `Gemini(使用中)`（`gemini:__active__`）來源並支援選擇特定額度窗口（切換後若新帳號暫缺該桶則安全回退該帳號最高百分比，不洗掉原窗口設定）；`全部(最高)`（`all`）在多帳號 Gemini 存在使用中／實際登入帳號時僅納入主力帳號，不再被已切走的 `100%` 備用帳號卡住。
 - **多帳號 Gemini 備用卡片智慧收折（OPT-02）**：偏好設定新增「精簡收折備用帳號（點擊卡片可展開）」（預設關閉），將非使用中、無錯誤之備用帳號收折為單行微卡片（顯示最高百分比與語意色、展開箭頭及 `[切換]` 按鈕，100% 備用帳號仍醒目顯示紅字），支援點擊標題區獨立展開／收合且不攔截 `[切換]` 按鈕，緊湊態下純數值變動走原位更新（0 次卡片重建）。
-- **Grok Bot 與 Codex 輕量本機目錄與檔案監聽（OPT-03）**：新增 `LocalStoreWatcher`（目錄＋目標檔案雙層 `O_EVTONLY` vnode 監聽＋去抖動），即時捕捉 Grok Bot `sand-client-persistence` `*.blob` 快取與已知 `~/.codex`／`~/.codex-*` `auth.json` 的原子替換與原地覆寫（含父目錄自動掛載、目錄移除後重建自動重掛、自寫 token 精準比對不吞併發切換，嚴禁監聽 `$HOME` 根目錄，測試模式零啟動）。
-- **額度重置到期精準補抓（OPT-04）**：自動針對高用量桶（`≥50%`）或正決定選單列百分比之桶，於 `resetsAt + 5s` 精準補抓到期供應商（支援多家同時到期單次合併補抓、依計時器實際下次觸發時間比對、停用窗口即時取消排程與喚醒前二次資格驗證；嚴格排除手動模式、Grok Bot 與 429 退避，並附 60 秒防迴圈冷卻）。
+- **Grok Bot 與 Codex 輕量本機目錄與檔案監聽（OPT-03）**：新增 `LocalStoreWatcher`（目錄＋目標檔案雙層 `O_EVTONLY` vnode 監聽＋去抖動），即時捕捉 Grok Bot `sand-client-persistence` 用量相關 `.blob`（僅追蹤 `account-slot` 與 `*.weekly-usage.cache`，忽略無關設定 `.blob` 以節省 FD 與背景喚醒）及已知 `~/.codex`／`~/.codex-*` `auth.json` 的原子替換與原地覆寫（含父目錄自動掛載、目錄移除後重建自動重掛、自寫 token 精準比對不吞併發切換，並對字面路徑、符號連結解析路徑及已開啟目錄／檔案 FD 之 `F_GETPATH` 與 `(st_dev, st_ino)` 實體父目錄身分強制 fail-closed 核驗以阻擋 `$HOME` 及其上層目錄，測試模式零啟動）。
+- **額度重置到期精準補抓（OPT-04）**：自動針對高用量桶（`≥50%`）或正決定選單列百分比之桶，於 `resetsAt + 5s` 精準補抓到期供應商（支援多家同時到期單次合併補抓、同供應商補抓完成後立即續排次一到期窗口、跨供應商補抓飛行期間不延遲其他已啟用或新啟用窗口之喚醒、依計時器實際下次觸發時間比對、停用窗口即時取消排程與喚醒前二次資格驗證；嚴格排除手動模式、Grok Bot 與 429 退避，並附 60 秒防迴圈冷卻）。
 - **Grok Bot**：選單多一列，只讀 Grok Bot 寫在本機的週用量快取（`~/Library/Application Support/Grok Bot/sand-client-persistence` 裡的 `weekly-usage.cache`）。不打 API、不解密 Keychain。數字跟 Grok CLI 的額度分開；快取要等 Grok Bot 自己更新，過期仍顯示最後一次百分比。沒開過 Grok Bot 時提示先開啟。
 - **Codex 多帳號**：自動發現 `~/.codex` 與 `~/.codex-*`（`CODEX_HOME`，例如 `codex-work`），依 ChatGPT `account_id` 去重後並排顯示（`Codex · 預設` / `Codex · work`）。同一帳號的複本只認一份 canonical home（`~/.codex` 優先），refresh token 只寫回那份 `auth.json`。偏好設定可單獨開關帳號；選單列可鎖定其中一個或取 Codex 最高。
 - **Gemini / aisw 深度整合（Antigravity）**：
@@ -54,7 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Gemini 標籤被截斷**：用量列標籤欄從 74pt 放寬到 110pt（`Claude/GPT · 5 小時` 需約 106pt），並加上 tooltip。
 
 ### Security
-- **0600 原子憑證寫入、跨行程續期防競態與 Sparkle 由內而外簽章**：新增 `AtomicSecureFile`（`0700` 私有目錄、`0600` 原子寫入、保留符號連結並阻擋 symlink loop、啟動時自動收斂既有憑證與備份權限）；Claude、Codex 與 Grok 續期導入 `KeyedAsyncMutex` 單飛去重、續期前重讀與 400/401 救援；`package.sh` 改用 Sparkle 2 標準由內而外（Inside-Out）簽章並強制通過 `codesign --verify --deep --strict`。
+- **0600 原子憑證寫入、跨行程續期 CAS 防競態與 Sparkle 由內而外簽章**：新增 `AtomicSecureFile`（`0700` 私有目錄、`0600` 原子寫入、保留符號連結並阻擋 symlink loop、啟動時自動收斂既有憑證與備份權限）；Claude、Codex 與 Grok 續期導入 `KeyedAsyncMutex` 單飛去重、續期前強制磁碟重讀與完整帳號聲明核驗（含 `access_token` 內 `chatgpt_account_id` 衝突與登出缺檔阻擋，無法確認帳號時絕不送出續期請求）、400/401 同帳號救援，以及基於一致性快照＋`renamex_np(..., RENAME_SWAP)` 置換後舊檔核驗回滾之兩輪 CAS 寫回（消除版本檢查、序列化、備份至最終替換間的跨行程競態）；`package.sh` 改用 Sparkle 2 標準由內而外（Inside-Out）簽章並強制通過 `codesign --verify --deep --strict`。
 
 ## [0.2.8] - 2026-07-25
 
