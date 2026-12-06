@@ -732,6 +732,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         guard parts.count == 2 else { return }
         let all = store.usage(slotID: parts[0])?.buckets ?? []
         Prefs.shared.toggle(parts[0], parts[1], on: sender.state == .on, buckets: all)
+        store.scheduleNextResetWakeupIfNeeded()
     }
     @objc private func codexAccountToggled(_ sender: NSButton) {
         guard let raw = sender.identifier?.rawValue else { return }

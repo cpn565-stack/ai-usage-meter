@@ -212,14 +212,108 @@ enum ProviderError: LocalizedError {
         }
     }
 
-    var maintenanceHint: String? {
+    var maintenanceDedupeKey: String? {
         switch self {
         case .apiChanged(let s):
-            return s
+            return "apiChanged:\(s)"
         case .http(let c) where [404, 410, 422].contains(c):
-            return "endpoint 回傳 HTTP \(c)。"
+            return "http:\(c)"
         default:
             return nil
+        }
+    }
+
+    var maintenanceHint: String? {
+        maintenanceHint(lang: .zhHant)
+    }
+
+    func maintenanceHint(lang: AppLanguage) -> String? {
+        switch self {
+        case .apiChanged(let s):
+            return Self.localizedApiChangedDetail(s, lang: lang)
+        case .http(let c) where [404, 410, 422].contains(c):
+            return String(format: Loc.tr("notify.maintenance.http", lang), c)
+        default:
+            return nil
+        }
+    }
+
+    private static let apiChangedTranslations: [String: (ja: String, en: String)] = [
+        "Claude /api/oauth/usage 回應不是 JSON。": (
+            ja: "Claude /api/oauth/usage の応答が JSON ではありません。",
+            en: "Claude /api/oauth/usage response is not valid JSON."
+        ),
+        "Claude usage 回應缺少已知 quota 欄位。": (
+            ja: "Claude usage の応答に既知のクォータ項目がありません。",
+            en: "Claude usage response is missing expected quota fields."
+        ),
+        "Codex usage 回應缺少 rate_limit。": (
+            ja: "Codex usage の応答に rate_limit がありません。",
+            en: "Codex usage response is missing rate_limit."
+        ),
+        "Codex usage 回應沒有任何可用的 rate limit 窗口。": (
+            ja: "Codex usage の応答に利用可能なレート制限ウィンドウがありません。",
+            en: "Codex usage response contains no usable rate-limit windows."
+        ),
+        "Gemini retrieveUserQuotaSummary 缺少 groups。": (
+            ja: "Gemini retrieveUserQuotaSummary の応答に groups がありません。",
+            en: "Gemini retrieveUserQuotaSummary response is missing groups."
+        ),
+        "Gemini quota summary 沒有可辨識的額度桶。": (
+            ja: "Gemini クォータ概要に認識可能なクォータ項目がありません。",
+            en: "Gemini quota summary contains no recognizable quota buckets."
+        ),
+        "Gemini fetchAvailableModels 回應缺少 models。": (
+            ja: "Gemini fetchAvailableModels の応答に models がありません。",
+            en: "Gemini fetchAvailableModels response is missing models."
+        ),
+        "Gemini 模型清單沒有可辨識的 Gemini / Claude·GPT 額度。": (
+            ja: "Gemini モデル一覧に認識可能な Gemini / Claude·GPT クォータがありません。",
+            en: "Gemini model list contains no recognizable Gemini / Claude·GPT quotas."
+        ),
+        "Grok Bot 週用量快取不是 JSON。": (
+            ja: "Grok Bot の週間使用量キャッシュが JSON ではありません。",
+            en: "Grok Bot weekly usage cache is not valid JSON."
+        ),
+        "Grok Bot 週用量快取缺少 value。": (
+            ja: "Grok Bot の週間使用量キャッシュに value がありません。",
+            en: "Grok Bot weekly usage cache is missing value."
+        ),
+        "Grok Bot 週用量快取缺少 kind。": (
+            ja: "Grok Bot の週間使用量キャッシュに kind がありません。",
+            en: "Grok Bot weekly usage cache is missing kind."
+        ),
+        "Grok Bot 週用量快取缺少 reading.usage。": (
+            ja: "Grok Bot の週間使用量キャッシュに reading.usage がありません。",
+            en: "Grok Bot weekly usage cache is missing reading.usage."
+        ),
+        "Grok Bot 週用量快取缺少 percentUsed。": (
+            ja: "Grok Bot の週間使用量キャッシュに percentUsed がありません。",
+            en: "Grok Bot weekly usage cache is missing percentUsed."
+        ),
+        "Grok billing 回應不是 JSON。": (
+            ja: "Grok billing の応答が JSON ではありません。",
+            en: "Grok billing response is not valid JSON."
+        ),
+        "Grok billing 回應缺少 creditUsagePercent / productUsage。": (
+            ja: "Grok billing の応答に creditUsagePercent / productUsage がありません。",
+            en: "Grok billing response is missing creditUsagePercent / productUsage."
+        ),
+    ]
+
+    private static func localizedApiChangedDetail(_ raw: String, lang: AppLanguage) -> String {
+        let resolved = Loc.resolve(lang)
+        switch resolved {
+        case .zhHant:
+            return raw
+        case .ja:
+            if let mapped = apiChangedTranslations[raw]?.ja { return mapped }
+            if raw.unicodeScalars.allSatisfy({ $0.isASCII }) { return raw }
+            return Loc.tr("notify.maintenance.schema", .ja)
+        case .en, .system:
+            if let mapped = apiChangedTranslations[raw]?.en { return mapped }
+            if raw.unicodeScalars.allSatisfy({ $0.isASCII }) { return raw }
+            return Loc.tr("notify.maintenance.schema", .en)
         }
     }
 }

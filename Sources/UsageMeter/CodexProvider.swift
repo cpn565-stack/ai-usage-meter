@@ -132,6 +132,7 @@ enum CodexProvider {
         let data = try JSONSerialization.data(withJSONObject: mergedRoot, options: [.prettyPrinted, .sortedKeys])
         try FileBackups.backupBeforeWrite(path: path, tag: "codex")
         try AtomicSecureFile.writePrivateData(data, to: path)
+        CodexStoreWatcher.noteSelfPersistedAuth(atPath: path, resolvedPath: resolved, writtenData: data)
         return (at, Auth(root: mergedRoot, tokens: mergedTokens))
     }
 
@@ -348,20 +349,33 @@ enum CodexProvider {
 
         if includeResetCredits {
             let initialToken = token
-            async let usageCall = usageCaller(initialToken, accountId)
-            async let resetCall: (Int, Data)? = try? resetCreditsCaller(initialToken, accountId)
-            let firstUsage = try await usageCall
-            let firstReset = await resetCall
-            if firstUsage.0 == 401 {   // token 意外失效 → 續期一次後再次並行重試
+            let initialAccountId = accountId
+            let firstResetTask = Task<(Int, Data)?, Never> {
+                try? await resetCreditsCaller(initialToken, initialAccountId)
+            }
+            defer { firstResetTask.cancel() }
+            let firstUsage = try await usageCaller(initialToken, initialAccountId)
+            if firstUsage.0 == 401 {   // token 意外失效 → 立即取消舊副請求、不等其結束即續期重試
+                firstResetTask.cancel()
                 (token, auth) = try await refreshAndPersist(auth, path: path, postToken: postToken)
                 let refreshedToken = token
-                async let retryUsage = usageCaller(refreshedToken, accountId)
-                async let retryReset: (Int, Data)? = try? resetCreditsCaller(refreshedToken, accountId)
-                (code, body) = try await retryUsage
-                resetResponse = await retryReset
+                let retryResetTask = Task<(Int, Data)?, Never> {
+                    try? await resetCreditsCaller(refreshedToken, initialAccountId)
+                }
+                defer { retryResetTask.cancel() }
+                (code, body) = try await usageCaller(refreshedToken, initialAccountId)
+                if code == 200 {
+                    resetResponse = await retryResetTask.value
+                } else {
+                    retryResetTask.cancel()
+                }
             } else {
                 (code, body) = firstUsage
-                resetResponse = firstReset
+                if code == 200 {
+                    resetResponse = await firstResetTask.value
+                } else {
+                    firstResetTask.cancel()
+                }
             }
         } else {
             var singleUsage = try await usageCaller(token, accountId)

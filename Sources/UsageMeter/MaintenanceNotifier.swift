@@ -11,19 +11,25 @@ enum MaintenanceNotifier {
         return (title, body)
     }
 
+    static func formatNotice(provider: ProviderID, error: ProviderError, lang: AppLanguage) -> (title: String, body: String)? {
+        guard let hint = error.maintenanceHint(lang: lang) else { return nil }
+        return formatNotice(provider: provider, hint: hint, lang: lang)
+    }
+
     @MainActor
     static func notifyIfNeeded(provider: ProviderID, error: ProviderError) {
-        guard Bundle.main.bundleURL.pathExtension == "app", let hint = error.maintenanceHint else { return }
+        let lang = Prefs.shared.language
+        guard Bundle.main.bundleURL.pathExtension == "app",
+              let dedupeKey = error.maintenanceDedupeKey,
+              let notice = formatNotice(provider: provider, error: error, lang: lang) else { return }
 
-        let key = defaultsPrefix + provider.rawValue + "." + stableKey(hint)
+        let key = defaultsPrefix + provider.rawValue + "." + stableKey(dedupeKey)
         let defaults = UserDefaults.standard
         if let last = defaults.object(forKey: key) as? Date,
            Date().timeIntervalSince(last) < throttle {
             return
         }
         defaults.set(Date(), forKey: key)
-
-        let notice = formatNotice(provider: provider, hint: hint, lang: Prefs.shared.language)
         let content = UNMutableNotificationContent()
         content.title = notice.title
         content.body = notice.body

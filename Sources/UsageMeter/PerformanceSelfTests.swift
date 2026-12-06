@@ -445,6 +445,159 @@ enum PerformanceSelfTests {
         let throttled = guardStore.nextResetWakeupCandidate(now: baseNow)
         try expect(throttled?.provider == .claude && throttled?.fireDate == lastTrig.addingTimeInterval(60),
                    "N08 60s cooldown should push fireDate to lastTriggered+60s, got \(String(describing: throttled))")
+
+        // N08b: Simultaneous expiry (Claude + Grok both expiring at T) refreshes BOTH and leaves no stale 90%
+        final class ClockBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Date
+            init(_ initial: Date) { self.value = initial }
+            func get() -> Date { lock.lock(); defer { lock.unlock() }; return value }
+            func set(_ d: Date) { lock.lock(); value = d; lock.unlock() }
+        }
+        let simClock = ClockBox(baseNow)
+        let simTracker = ProviderCallTracker()
+        var simDeps = UsageStoreDependencies.offline
+        simDeps.now = { simClock.get() }
+        simDeps.sleepUntil = { target in
+            await simTracker.recordSleep(target)
+            simClock.set(target)
+        }
+        simDeps.singleFetch = { p in
+            await simTracker.recordFetch(p)
+            let key = (p == .grok) ? "week" : "5h"
+            let label = (p == .grok) ? "win.week" : "win.5h"
+            return ProviderUsage(
+                provider: p,
+                buckets: [UsageBucket(key: key, label: label, usedPercent: 0, resetsAt: simClock.get().addingTimeInterval(5 * 3600))],
+                plan: "Pro", error: nil, updatedAt: simClock.get()
+            )
+        }
+        let simStore = UsageStore(skipInitialRefresh: true, dependencies: simDeps)
+        let sharedReset = baseNow.addingTimeInterval(20)
+        simStore.replaceResultsForTest([
+            ProviderUsage(provider: .claude, buckets: [UsageBucket(key: "5h", label: "win.5h", usedPercent: 90, resetsAt: sharedReset)], plan: "Pro", error: nil, updatedAt: baseNow),
+            ProviderUsage(provider: .grok, buckets: [UsageBucket(key: "week", label: "win.week", usedPercent: 90, resetsAt: sharedReset)], plan: "SuperGrok", error: nil, updatedAt: baseNow),
+        ])
+        simStore.lastRefresh = baseNow
+        simStore.allowResetWakeupInFixtureForTest = true
+        simStore.scheduleNextResetWakeupIfNeeded(now: baseNow)
+        await simStore.awaitResetRefreshTaskForTest()
+        let (simCounts, simSleeps) = await simTracker.snapshot()
+        try expect(simCounts[.claude] == 1 && simCounts[.grok] == 1,
+                   "N08b simultaneous expiry must refresh both Claude and Grok, got \(simCounts)")
+        try expect(simSleeps == [sharedReset.addingTimeInterval(5)],
+                   "N08b simultaneous expiry should coalesce into a single wakeup sleep, got \(simSleeps)")
+        try expect(simStore.usage(slotID: "claude")?.buckets.first?.usedPercent == 0
+                   && simStore.usage(slotID: "grok")?.buckets.first?.usedPercent == 0,
+                   "N08b both Claude and Grok must update to 0% after simultaneous expiry")
+        try expect(simStore.nextResetWakeupCandidate() == nil,
+                   "N08b no remaining candidate expected after both reset")
+        simStore.allowResetWakeupInFixtureForTest = false
+
+        // N08c: Changing poll interval (9m after full refresh -> new 30m timer) must NOT skip a reset 25m after change
+        let pollClock = ClockBox(baseNow)
+        var pollDeps = UsageStoreDependencies.offline
+        pollDeps.now = { pollClock.get() }
+        let pollStore = UsageStore(skipInitialRefresh: true, dependencies: pollDeps)
+        defer { pollStore.applyPollIntervalForTest(.manual) }
+        prefs.pollInterval = .tenMin
+        pollStore.applyPollIntervalForTest(.tenMin)
+        let nineMinLater = baseNow.addingTimeInterval(9 * 60)
+        let reset25mFromChange = nineMinLater.addingTimeInterval(25 * 60)
+        pollStore.replaceResultsForTest([
+            ProviderUsage(provider: .claude, buckets: [UsageBucket(key: "5h", label: "win.5h", usedPercent: 92, resetsAt: reset25mFromChange)], plan: "Pro", error: nil, updatedAt: baseNow)
+        ])
+        pollStore.lastRefresh = baseNow
+        pollClock.set(nineMinLater)
+        prefs.pollInterval = .thirtyMin
+        pollStore.applyPollIntervalForTest(.thirtyMin)
+        let pollCand = pollStore.nextResetWakeupCandidate(now: nineMinLater)
+        try expect(pollCand?.provider == .claude && pollCand?.fireDate == reset25mFromChange.addingTimeInterval(5),
+                   "N08c poll interval change at +9m must select reset at +34m (< +39m timer), got \(String(describing: pollCand))")
+
+        // N08d: Disabling the last eligible bucket via Prefs.toggle cancels scheduled wakeup with 0 fetches
+        let sleepEntered = AsyncSignal()
+        let releaseSleep = AsyncSignal()
+        let cancelTracker = ProviderCallTracker()
+        var cancelDeps = UsageStoreDependencies.offline
+        cancelDeps.now = { baseNow }
+        cancelDeps.sleepUntil = { target in
+            await cancelTracker.recordSleep(target)
+            await sleepEntered.signal()
+            await releaseSleep.waitForAtLeast(1)
+            try Task.checkCancellation()
+        }
+        cancelDeps.singleFetch = { p in
+            await cancelTracker.recordFetch(p)
+            return .empty(p)
+        }
+        let cancelStore = UsageStore(skipInitialRefresh: true, dependencies: cancelDeps)
+        let claudeBuckets = [UsageBucket(key: "5h", label: "win.5h", usedPercent: 95, resetsAt: baseNow.addingTimeInterval(20))]
+        cancelStore.replaceResultsForTest([
+            ProviderUsage(provider: .claude, buckets: claudeBuckets, plan: "Pro", error: nil, updatedAt: baseNow)
+        ])
+        cancelStore.lastRefresh = baseNow
+        cancelStore.allowResetWakeupInFixtureForTest = true
+        cancelStore.scheduleNextResetWakeupIfNeeded(now: baseNow)
+        await sleepEntered.waitForAtLeast(1)
+        prefs.toggle("claude", "5h", on: false, buckets: claudeBuckets)
+        try expect(cancelStore.nextResetWakeupCandidate(now: baseNow) == nil,
+                   "N08d recomputed candidate must be nil after disabling last eligible bucket")
+        await releaseSleep.signal()
+        await cancelStore.awaitResetRefreshTaskForTest()
+        let (cancelCounts, _) = await cancelTracker.snapshot()
+        try expect(cancelCounts.isEmpty,
+                   "N08d disabling last eligible bucket must produce 0 fetches, got \(cancelCounts)")
+        cancelStore.allowResetWakeupInFixtureForTest = false
+        prefs.applyTestDisplay(enabledProviders: ProviderID.allCases, buckets: [
+            .claude: ["5h"], .codex: ["5h"], .gemini: ["5h"], .grok: ["week"], .grokBot: ["week"]
+        ])
+
+        // N08e: 8 Gemini + 2 Codex candidate evaluation stays sub-millisecond on MainActor
+        var manyUsages: [ProviderUsage] = []
+        for i in 0..<8 {
+            manyUsages.append(ProviderUsage(
+                provider: .gemini, accountKey: "g\(i)@example.com", accountLabel: "g\(i)",
+                buckets: [
+                    UsageBucket(key: "g5h", label: "win.5h", usedPercent: i == 0 ? 35 : 20, resetsAt: baseNow.addingTimeInterval(Double(300 + i * 10))),
+                    UsageBucket(key: "gw", label: "win.week", usedPercent: 15, resetsAt: baseNow.addingTimeInterval(7200)),
+                    UsageBucket(key: "c5h", label: "win.5h", usedPercent: 10, resetsAt: baseNow.addingTimeInterval(3600)),
+                    UsageBucket(key: "cw", label: "win.week", usedPercent: 5, resetsAt: baseNow.addingTimeInterval(9000)),
+                ],
+                plan: "Pro", error: nil, updatedAt: baseNow,
+                isActiveAccount: i == 0, isLiveAccount: i == 0, geminiSource: .aiswFile
+            ))
+        }
+        for i in 0..<2 {
+            manyUsages.append(ProviderUsage(
+                provider: .codex, accountKey: "c\(i)", accountLabel: i == 0 ? "default" : "work",
+                buckets: [
+                    UsageBucket(key: "5h", label: "win.5h", usedPercent: 25, resetsAt: baseNow.addingTimeInterval(500)),
+                    UsageBucket(key: "week", label: "win.week", usedPercent: 12, resetsAt: baseNow.addingTimeInterval(8000)),
+                ],
+                plan: "Plus", error: nil, updatedAt: baseNow
+            ))
+        }
+        prefs.applyTestDisplay(enabledProviders: [.gemini, .codex], buckets: [
+            .gemini: ["g5h", "gw", "c5h", "cw"], .codex: ["5h", "week"]
+        ])
+        let scaleStore = UsageStore(skipInitialRefresh: true, dependencies: deps)
+        scaleStore.replaceResultsForTest(manyUsages)
+        scaleStore.lastRefresh = baseNow
+        var evalSamplesMs: [Double] = []
+        for _ in 0..<20 {
+            let startNs = DispatchTime.now().uptimeNanoseconds
+            let c = scaleStore.nextResetWakeupCandidate(now: baseNow)
+            let dtMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+            evalSamplesMs.append(dtMs)
+            try expect(c?.provider == .gemini, "N08e active menu-driving Gemini slot should be selected")
+        }
+        evalSamplesMs.sort()
+        let p95EvalMs = evalSamplesMs[min(evalSamplesMs.count - 1, 18)]
+        try expect(p95EvalMs < 5.0, "N08e 8 Gemini + 2 Codex candidate eval p95 too slow: \(String(format: "%.2f", p95EvalMs)) ms")
+        prefs.applyTestDisplay(enabledProviders: ProviderID.allCases, buckets: [
+            .claude: ["5h"], .codex: ["5h"], .gemini: ["5h"], .grok: ["week"], .grokBot: ["week"]
+        ])
     }
 
     @MainActor private static func findCheckbox(in view: NSView, title: String) -> NSButton? {
@@ -609,6 +762,67 @@ enum PerformanceSelfTests {
                    "N10 expected 1 refreshAndPersist and 2 usage calls, got refreshes=\(refreshes) usageCalls=\(totalUsageCalls)")
         try expect(res401.buckets.first?.usedPercent == 34 && res401.planAccessory?.contains("3") == true,
                    "N10 401 retry did not recover usage + reset badge: \(res401)")
+
+        // N10b: Immediate 401 on usage must NOT wait for a slow (400ms) obsolete reset-credits request
+        actor StaleBadgeProbe {
+            var staleFinished = false
+            var staleFinishedWhenRenewStarted = false
+            var renewElapsedSeconds: TimeInterval = 999
+            var usageAttempt = 0
+            var resetAttempt = 0
+            func nextUsage() -> Int { usageAttempt += 1; return usageAttempt }
+            func nextReset() -> Int { resetAttempt += 1; return resetAttempt }
+            func markStaleFinished() { staleFinished = true }
+            func markRenewStart(since start: Date) {
+                staleFinishedWhenRenewStarted = staleFinished
+                renewElapsedSeconds = Date().timeIntervalSince(start)
+            }
+        }
+        // Reset seed file back to initial validJWT so pre-flight expiry check doesn't renew early
+        try JSONSerialization.data(withJSONObject: seedAuth).write(to: authURL, options: .atomic)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: authURL.path)
+        let slowProbe = StaleBadgeProbe()
+        let start401Fast = Date()
+        let res401Fast = try await CodexProvider.fetch(
+            account: account,
+            includeResetCredits: true,
+            usageCaller: { tok, _ in
+                let n = await slowProbe.nextUsage()
+                if n == 1 { return (401, Data()) }
+                if tok != refreshedJWT { throw Failure(message: "N10b retry must use refreshedJWT") }
+                return (200, usageBody)
+            },
+            resetCreditsCaller: { tok, _ in
+                let n = await slowProbe.nextReset()
+                if n == 1 {
+                    // Simulate non-cooperative or slow network response (ignores cancellation for 400ms)
+                    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                        DispatchQueue.global().asyncAfter(deadline: .now() + 0.40) {
+                            cont.resume()
+                        }
+                    }
+                    await slowProbe.markStaleFinished()
+                    return (401, Data())
+                }
+                if tok != refreshedJWT { throw Failure(message: "N10b reset retry must use refreshedJWT") }
+                return (200, creditsBody)
+            },
+            postToken: { _, _, _ in
+                await slowProbe.markRenewStart(since: start401Fast)
+                let resp: [String: Any] = [
+                    "access_token": refreshedJWT,
+                    "refresh_token": "rt_rotated_fast",
+                    "expires_in": 7200
+                ]
+                return (200, try JSONSerialization.data(withJSONObject: resp))
+            }
+        )
+        let staleDoneBeforeRenew = await slowProbe.staleFinishedWhenRenewStarted
+        let renewDelay = await slowProbe.renewElapsedSeconds
+        try expect(!staleDoneBeforeRenew && renewDelay < 0.15,
+                   "N10b 401 renewal waited for slow stale reset-credits request: staleDone=\(staleDoneBeforeRenew), delay=\(String(format: "%.3f", renewDelay))s")
+        try expect(res401Fast.buckets.first?.usedPercent == 34 && res401Fast.planAccessory?.contains("3") == true,
+                   "N10b fast 401 renewal must still return refreshed usage + reset badge")
     }
 
     @MainActor private static func collectTextFields(_ view: NSView) -> [NSTextField] {
@@ -835,6 +1049,25 @@ enum PerformanceSelfTests {
                    "N05 Grok Bot percent should update to 64%, got \(String(describing: grokStore.usage(slotID: "grokBot")))")
         try expect(grokWatcher.watchedPathsForTest == [grokPersistence.standardizedFileURL.path],
                    "N05 watcher should auto-switch to sand-client-persistence subdir: \(grokWatcher.watchedPathsForTest)")
+
+        // N05b: In-place overwrite of an ALREADY-EXISTING Grok Bot .blob file (without .atomic) triggers 1 reload
+        let existingBlobURL = grokPersistence.appendingPathComponent(
+            GrokBotProvider.encodePersistenceKey("sand.client.slice.account.grok%7Cuser1.weekly-usage.cache") + ".blob"
+        )
+        let inPlaceGrokJSON = """
+        {"schemaVersion":2,"value":{"kind":"present","reading":{"usage":{"percentUsed":81,"nextResetMs":1893456000000,"grokPlanLabel":"SuperGrok"},"readAtMs":300}}}
+        """
+        let grokBeforeInPlace = await grokDone.currentCount()
+        let grokHandle = try FileHandle(forWritingTo: existingBlobURL)
+        try grokHandle.truncate(atOffset: 0)
+        try grokHandle.write(contentsOf: Data(inPlaceGrokJSON.utf8))
+        try grokHandle.close()
+        await grokDone.waitForAtLeast(grokBeforeInPlace + 1)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let (grokCountsAfterInPlace, _) = await grokFetchCounter.snapshot()
+        try expect(grokCountsAfterInPlace[.grokBot] == 2 && grokStore.usage(slotID: "grokBot")?.buckets.first?.usedPercent == 81,
+                   "N05b in-place overwrite of existing Grok Bot blob must reload 81%, got counts=\(grokCountsAfterInPlace) usage=\(String(describing: grokStore.usage(slotID: "grokBot")))")
+
         grokWatcher.stop()
         try expect(grokWatcher.watchedPathCountForTest == 0, "N05 grokWatcher.stop() must close watched FDs")
 
@@ -912,9 +1145,144 @@ enum PerformanceSelfTests {
         try expect(codexStore.usage(slotID: "codex:acct_n06")?.buckets.first?.usedPercent == 27,
                    "N06 Codex slot should update after auth.json change")
 
-        // Step 3: stop() releases all FDs cleanly
+        // Step 2b: In-place overwrite of existing auth.json (no .atomic) switching to acct_inplace -> 1 callback
+        let jwtInPlace = try makeCodexJWT(expOffset: 10800, accountId: "acct_inplace")
+        let inPlaceRoot: [String: Any] = [
+            "last_refresh": "2026-12-06T02:00:00Z",
+            "tokens": [
+                "access_token": jwtInPlace,
+                "refresh_token": "rt_inplace",
+                "account_id": "acct_inplace"
+            ]
+        ]
+        let inPlaceData = try JSONSerialization.data(withJSONObject: inPlaceRoot)
+        let codexAuthURL = dotCodex.appendingPathComponent("auth.json")
+        let eventsBeforeInPlace = await codexEvents.currentCount()
+        let authHandle = try FileHandle(forWritingTo: codexAuthURL)
+        try authHandle.truncate(atOffset: 0)
+        try authHandle.write(contentsOf: inPlaceData)
+        try authHandle.close()
+        await codexEvents.waitForAtLeast(eventsBeforeInPlace + 1)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        try expect(codexStore.usage(slotID: "codex:acct_inplace")?.buckets.first?.usedPercent == 27,
+                   "N06b in-place overwrite of existing Codex auth.json must switch to acct_inplace")
+
+        // Step 2c: Self-persisted renewal via CodexProvider.refreshAndPersist must NOT re-trigger watcher
+        let jwtSelfRenew = try makeCodexJWT(expOffset: 14400, accountId: "acct_inplace")
+        let eventsBeforeSelfRenew = await codexEvents.currentCount()
+        let currentLoaded = try CodexProvider.loadAuth(path: codexAuthURL.path)
+        _ = try await CodexProvider.refreshAndPersist(
+            currentLoaded,
+            path: codexAuthURL.path,
+            postToken: { _, _, _ in
+                let resp: [String: Any] = [
+                    "access_token": jwtSelfRenew,
+                    "refresh_token": "rt_self_renew",
+                    "expires_in": 7200
+                ]
+                return (200, try JSONSerialization.data(withJSONObject: resp))
+            }
+        )
+        try await Task.sleep(nanoseconds: 260_000_000)
+        let eventsAfterSelfRenew = await codexEvents.currentCount()
+        try expect(eventsAfterSelfRenew == eventsBeforeSelfRenew,
+                   "N06c self-persisted Codex renewal must trigger 0 watcher callbacks, got \(eventsAfterSelfRenew - eventsBeforeSelfRenew)")
+
+        // Step 2d: External atomic account switch right before an in-flight refresh(.codex) finishes must NOT be swallowed
+        let fetchEntered = AsyncSignal()
+        let releaseFetch = AsyncSignal()
+        actor RaceGate {
+            var armed = true
+            func consumeArm() -> Bool {
+                if armed { armed = false; return true }
+                return false
+            }
+        }
+        let raceGate = RaceGate()
+        var raceDeps = UsageStoreDependencies.offline
+        raceDeps.codexDiscovery = { CodexProvider.discover(homeDirectory: fakeHomePath) }
+        raceDeps.codexFetch = { acct, _ in
+            if await raceGate.consumeArm() {
+                await fetchEntered.signal()
+                await releaseFetch.waitForAtLeast(1)
+            }
+            return ProviderUsage(
+                provider: .codex, accountKey: acct.accountId, accountLabel: acct.homeLabel,
+                buckets: [UsageBucket(key: "5h", label: "win.5h", usedPercent: 42, resetsAt: nil)],
+                plan: "Plus", error: nil, updatedAt: Date()
+            )
+        }
+        let raceStore = UsageStore(skipInitialRefresh: true, dependencies: raceDeps)
+        let raceEvents = AsyncSignal()
         codexWatcher.stop()
-        try expect(codexWatcher.watchedPathCountForTest == 0, "N06 codexWatcher.stop() must clear all watched paths")
+        let raceWatcher = CodexStoreWatcher(
+            homeDirectory: fakeHome.path,
+            debounceSeconds: 0.15,
+            onAuthChange: {
+                Task { @MainActor in
+                    await raceStore.refresh(.codex)
+                    await raceEvents.signal()
+                }
+            }
+        )
+        raceWatcher.start()
+        raceStore.attachCodexWatcherForTest(raceWatcher)
+        defer {
+            raceStore.attachCodexWatcherForTest(nil)
+            raceWatcher.stop()
+        }
+
+        let inFlightRefresh = Task { @MainActor in
+            await raceStore.refresh(.codex)
+        }
+        await fetchEntered.waitForAtLeast(1)
+        // External atomic switch to acct_race_z occurs right before refresh(.codex) completes!
+        let jwtRaceZ = try makeCodexJWT(expOffset: 10800, accountId: "acct_race_z")
+        let raceZRoot: [String: Any] = [
+            "last_refresh": "2026-12-06T03:00:00Z",
+            "tokens": [
+                "access_token": jwtRaceZ,
+                "refresh_token": "rt_race_z",
+                "account_id": "acct_race_z"
+            ]
+        ]
+        try JSONSerialization.data(withJSONObject: raceZRoot).write(to: codexAuthURL, options: .atomic)
+        await releaseFetch.signal()
+        await inFlightRefresh.value
+        await raceEvents.waitForAtLeast(1)
+        try expect(raceStore.usage(slotID: "codex:acct_race_z")?.buckets.first?.usedPercent == 42,
+                   "N06d external account switch right before refresh end must not be swallowed, slots=\(raceStore.results.keys.sorted())")
+
+        // Step 2e: Moving/removing .codex away -> watch count 0; recreating + syncKnownHomes -> watch count 1 & notifies on later update
+        try fm.removeItem(at: dotCodex)
+        try await Task.sleep(nanoseconds: 250_000_000)
+        try expect(raceWatcher.watchedPathCountForTest == 0,
+                   "N06e watch count after removing .codex must be 0, got \(raceWatcher.watchedPathCountForTest)")
+        try fm.createDirectory(at: dotCodex, withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: raceZRoot).write(to: codexAuthURL, options: .atomic)
+        raceWatcher.syncKnownHomes([dotCodex.path])
+        try expect(raceWatcher.watchedPathCountForTest == 1,
+                   "N06e watch count after recreating .codex + syncKnownHomes must be 1, got \(raceWatcher.watchedPathCountForTest)")
+
+        let beforeRecreatedUpdate = await raceEvents.currentCount()
+        let jwtRecreated2 = try makeCodexJWT(expOffset: 12000, accountId: "acct_recreated_2")
+        let recreated2Root: [String: Any] = [
+            "last_refresh": "2026-12-06T04:00:00Z",
+            "tokens": [
+                "access_token": jwtRecreated2,
+                "refresh_token": "rt_recreated_2",
+                "account_id": "acct_recreated_2"
+            ]
+        ]
+        try JSONSerialization.data(withJSONObject: recreated2Root).write(to: codexAuthURL, options: .atomic)
+        await raceEvents.waitForAtLeast(beforeRecreatedUpdate + 1)
+        try expect(raceStore.usage(slotID: "codex:acct_recreated_2")?.buckets.first?.usedPercent == 42,
+                   "N06e recreated .codex must deliver callback on subsequent auth.json update")
+        raceWatcher.stop()
+
+        // Step 3: stop() releases all FDs cleanly
+        try expect(codexWatcher.watchedPathCountForTest == 0 && raceWatcher.watchedPathCountForTest == 0,
+                   "N06 stop() must clear all watched paths")
         let afterFDs = (try? fm.contentsOfDirectory(atPath: "/dev/fd").count) ?? -1
         if baselineFDs > 0 && afterFDs > 0 {
             try expect(afterFDs <= baselineFDs + 1,

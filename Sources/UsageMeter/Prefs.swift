@@ -48,30 +48,55 @@ enum AppearanceMode: String, CaseIterable, Identifiable {
 final class Prefs: ObservableObject {
     static let shared = Prefs()
     private let d: UserDefaults
+    let pollIntervalDidChange = PassthroughSubject<PollInterval, Never>()
+    let resetInputsDidChange = PassthroughSubject<Void, Never>()
 
     @Published var language: AppLanguage {
         didSet { d.set(language.rawValue, forKey: "language") }
     }
     @Published var pollInterval: PollInterval {
-        didSet { d.set(pollInterval.rawValue, forKey: "pollInterval") }
+        didSet {
+            d.set(pollInterval.rawValue, forKey: "pollInterval")
+            if pollInterval != oldValue {
+                pollIntervalDidChange.send(pollInterval)
+            }
+        }
     }
     /// 選單列顯示哪一家:"all"(全部取最高)或 ProviderID 的 rawValue。
     @Published var menuProvider: String {
-        didSet { d.set(menuProvider, forKey: "menuProvider") }
+        didSet {
+            d.set(menuProvider, forKey: "menuProvider")
+            if menuProvider != oldValue {
+                resetInputsDidChange.send()
+            }
+        }
     }
     /// 選單列顯示該家哪個 bucket 的 key;""=該家最高。
     @Published var menuBucketKey: String {
-        didSet { d.set(menuBucketKey, forKey: "menuBucketKey") }
+        didSet {
+            d.set(menuBucketKey, forKey: "menuBucketKey")
+            if menuBucketKey != oldValue {
+                resetInputsDidChange.send()
+            }
+        }
     }
     /// 暫停讀取的 provider rawValue 清單。
     @Published private var disabledProviders: [String] {
-        didSet { d.set(disabledProviders, forKey: "disabledProviders") }
+        didSet {
+            d.set(disabledProviders, forKey: "disabledProviders")
+            if disabledProviders != oldValue {
+                resetInputsDidChange.send()
+            }
+        }
     }
     /// 各家要顯示的 bucket key 清單(nil/未設 = 用各 bucket 的 defaultOn)。
     @Published private var enabled: [String: [String]] {
         didSet {
             if let data = try? JSONSerialization.data(withJSONObject: enabled) {
                 d.set(data, forKey: "enabledBuckets")
+            }
+            if enabled != oldValue {
+                resetInputsDidChange.send()
             }
         }
     }
@@ -91,11 +116,21 @@ final class Prefs: ObservableObject {
     }
     /// 停用的 Codex account_id。空 = 發現到的帳號都讀。
     @Published private var disabledCodexAccounts: [String] {
-        didSet { d.set(disabledCodexAccounts, forKey: "disabledCodexAccounts") }
+        didSet {
+            d.set(disabledCodexAccounts, forKey: "disabledCodexAccounts")
+            if disabledCodexAccounts != oldValue {
+                resetInputsDidChange.send()
+            }
+        }
     }
     /// 停用的 Gemini accountKey（email 或 aisw profile 名）。空 = 掃到的都讀。
     @Published private var disabledGeminiAccounts: [String] {
-        didSet { d.set(disabledGeminiAccounts, forKey: "disabledGeminiAccounts") }
+        didSet {
+            d.set(disabledGeminiAccounts, forKey: "disabledGeminiAccounts")
+            if disabledGeminiAccounts != oldValue {
+                resetInputsDidChange.send()
+            }
+        }
     }
     /// 多帳號 Gemini（Antigravity）排序方式。
     @Published var geminiSortOrder: GeminiSortOrder {

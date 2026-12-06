@@ -643,6 +643,30 @@ enum PanelLayoutSelfTests {
             try expect(!notice.title.isEmpty && notice.body.contains("Gemini") && notice.body.contains("HTTP 404"),
                        "[\(lang.rawValue)] MaintenanceNotifier 格式化錯誤：\(notice)")
         }
+
+        let prodErrors: [ProviderError] = [
+            .http(404),
+            .http(410),
+            .http(422),
+            .apiChanged("Codex usage 回應缺少 rate_limit。"),
+            .apiChanged("Grok Bot 週用量快取不是 JSON。"),
+            .apiChanged("未知結構欄位變更"),
+        ]
+        for err in prodErrors {
+            let enOpt = MaintenanceNotifier.formatNotice(provider: .codex, error: err, lang: .en)
+            let jaOpt = MaintenanceNotifier.formatNotice(provider: .codex, error: err, lang: .ja)
+            let zhOpt = MaintenanceNotifier.formatNotice(provider: .codex, error: err, lang: .zhHant)
+            try expect(enOpt != nil && jaOpt != nil && zhOpt != nil,
+                       "MaintenanceNotifier.formatNotice returned nil for \(err)")
+            let enNotice = enOpt!, jaNotice = jaOpt!, zhNotice = zhOpt!
+            try expect(!enNotice.body.contains("回傳") && enNotice.title.unicodeScalars.allSatisfy(\.isASCII)
+                       && enNotice.body.unicodeScalars.allSatisfy(\.isASCII),
+                       "[en] 維護通知不得夾雜中文或非 ASCII 字元：\(enNotice)")
+            try expect(!jaNotice.body.contains("回傳"),
+                       "[ja] 日文維護通知不得夾雜繁中『回傳』：\(jaNotice)")
+            try expect(!zhNotice.title.isEmpty && !zhNotice.body.isEmpty,
+                       "[zh-Hant] 繁中維護通知不得為空：\(zhNotice)")
+        }
     }
 
     /// 5) 選單列指針對照表與 SF Symbol 存在性。

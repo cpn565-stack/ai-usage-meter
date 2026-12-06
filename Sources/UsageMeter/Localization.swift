@@ -139,5 +139,15 @@ enum Loc {
             .ja: "%@ の使用量を読み取れませんでした。API の仕様が変更された可能性があります。%@",
             .en: "Failed to read %@ usage; the provider API may have changed. %@",
         ],
+        "notify.maintenance.http": [
+            .zhHant: "端點回傳 HTTP %d。",
+            .ja: "エンドポイントが HTTP %d を返しました。",
+            .en: "Endpoint returned HTTP %d.",
+        ],
+        "notify.maintenance.schema": [
+            .zhHant: "回應結構與預期不符。",
+            .ja: "応答データの形式が想定と異なります。",
+            .en: "Response format did not match the expected schema.",
+        ],
     ]
 }

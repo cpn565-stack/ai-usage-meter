@@ -7,6 +7,7 @@ final class DirectoryWatcher: @unchecked Sendable {
     struct DesiredWatchSet: Sendable {
         var watched: [String]
         var structural: Set<String> = []
+        var trackedFiles: [String] = []
     }
 
     private struct WatchEntry {
@@ -28,6 +29,7 @@ final class DirectoryWatcher: @unchecked Sendable {
 
     private var isRunning = false
     private var watches: [String: WatchEntry] = [:]
+    private var fileWatches: [String: WatchEntry] = [:]
     private var debounceWork: DispatchWorkItem?
 
     init(
@@ -107,6 +109,12 @@ final class DirectoryWatcher: @unchecked Sendable {
         return paths
     }
 
+    var watchedFilePathsForTest: Set<String> {
+        var paths = Set<String>()
+        onQueueSync { paths = Set(self.fileWatches.keys) }
+        return paths
+    }
+
     private func onQueueSync(_ block: () -> Void) {
         if DispatchQueue.getSpecific(key: queueKey) != nil {
             block()
@@ -120,8 +128,13 @@ final class DirectoryWatcher: @unchecked Sendable {
         debounceWork?.cancel()
         debounceWork = nil
         let existing = watches.values
+        let existingFiles = fileWatches.values
         watches.removeAll()
+        fileWatches.removeAll()
         for entry in existing {
+            entry.source.cancel()
+        }
+        for entry in existingFiles {
             entry.source.cancel()
         }
     }
@@ -154,6 +167,31 @@ final class DirectoryWatcher: @unchecked Sendable {
         for path in validPaths where watches[path] == nil {
             armWatchOnQueue(path: path, isStructural: structuralStd.contains(path))
         }
+
+        var validFiles: [String] = []
+        var seenFiles = Set<String>()
+        for raw in rawDesired.trackedFiles {
+            let std = URL(fileURLWithPath: raw).standardizedFileURL.path
+            let parent = URL(fileURLWithPath: (std as NSString).deletingLastPathComponent).standardizedFileURL.path
+            guard Self.isSafeWatchPath(parent, homeDirectory: homeDirectory) else { continue }
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: std, isDirectory: &isDir), !isDir.boolValue else { continue }
+            if seenFiles.insert(std).inserted {
+                validFiles.append(std)
+            }
+        }
+        let desiredFileSet = Set(validFiles)
+
+        for (path, entry) in Array(fileWatches) {
+            if !desiredFileSet.contains(path) || !inodeMatches(path: path, dev: entry.dev, ino: entry.ino) {
+                fileWatches.removeValue(forKey: path)
+                entry.source.cancel()
+            }
+        }
+
+        for path in validFiles where fileWatches[path] == nil {
+            armFileWatchOnQueue(path: path)
+        }
     }
 
     private func inodeMatches(path: String, dev: dev_t, ino: ino_t) -> Bool {
@@ -180,10 +218,49 @@ final class DirectoryWatcher: @unchecked Sendable {
         )
 
         let watchedPath = path
+        _ = isStructural
         source.setEventHandler { [weak self] in
             guard let self, self.isRunning else { return }
-            let flags = self.watches[watchedPath]?.source.data ?? []
-            if isStructural || flags.contains(.delete) || flags.contains(.rename) {
+            self.reconcileWatchesOnQueue()
+            self.scheduleDebouncedNotifyOnQueue()
+        }
+
+        let group = self.fdGroup
+        group.enter()
+        source.setCancelHandler {
+            Darwin.close(fd)
+            group.leave()
+        }
+
+        watches[watchedPath] = WatchEntry(path: watchedPath, dev: st.st_dev, ino: st.st_ino, source: source)
+        source.resume()
+    }
+
+    private func armFileWatchOnQueue(path: String) {
+        let fd = Darwin.open(path, O_EVTONLY)
+        guard fd >= 0 else { return }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0 else {
+            Darwin.close(fd)
+            return
+        }
+
+        let mask: DispatchSource.FileSystemEvent = [.write, .extend, .attrib, .delete, .rename, .link, .revoke]
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: mask,
+            queue: queue
+        )
+
+        let watchedFile = path
+        let initialDev = st.st_dev
+        let initialIno = st.st_ino
+        source.setEventHandler { [weak self] in
+            guard let self, self.isRunning else { return }
+            let flags = self.fileWatches[watchedFile]?.source.data ?? []
+            if flags.contains(.delete) || flags.contains(.rename) || flags.contains(.revoke)
+                || !self.inodeMatches(path: watchedFile, dev: initialDev, ino: initialIno) {
                 self.reconcileWatchesOnQueue()
             }
             self.scheduleDebouncedNotifyOnQueue()
@@ -196,7 +273,7 @@ final class DirectoryWatcher: @unchecked Sendable {
             group.leave()
         }
 
-        watches[watchedPath] = WatchEntry(path: watchedPath, dev: st.st_dev, ino: st.st_ino, source: source)
+        fileWatches[watchedFile] = WatchEntry(path: watchedFile, dev: st.st_dev, ino: st.st_ino, source: source)
         source.resume()
     }
 
@@ -249,13 +326,24 @@ final class GrokBotStoreWatcher: @unchecked Sendable {
                 let fm = FileManager.default
                 var isDir: ObjCBool = false
                 if fm.fileExists(atPath: target, isDirectory: &isDir), isDir.boolValue {
-                    return DirectoryWatcher.DesiredWatchSet(watched: [target], structural: [])
+                    var blobs: [String] = []
+                    if let urls = try? fm.contentsOfDirectory(
+                        at: URL(fileURLWithPath: target, isDirectory: true),
+                        includingPropertiesForKeys: nil,
+                        options: [.skipsHiddenFiles]
+                    ) {
+                        for url in urls where url.pathExtension.lowercased() == "blob" {
+                            blobs.append(url.path)
+                        }
+                    }
+                    blobs.sort()
+                    return DirectoryWatcher.DesiredWatchSet(watched: [target], structural: [], trackedFiles: blobs)
                 }
                 if DirectoryWatcher.isSafeWatchPath(parent, homeDirectory: home),
                    fm.fileExists(atPath: parent, isDirectory: &isDir), isDir.boolValue {
-                    return DirectoryWatcher.DesiredWatchSet(watched: [parent], structural: [parent])
+                    return DirectoryWatcher.DesiredWatchSet(watched: [parent], structural: [parent], trackedFiles: [])
                 }
-                return DirectoryWatcher.DesiredWatchSet(watched: [], structural: [])
+                return DirectoryWatcher.DesiredWatchSet(watched: [], structural: [], trackedFiles: [])
             },
             onChange: onChange
         )
@@ -279,9 +367,18 @@ final class CodexStoreWatcher: @unchecked Sendable {
         var contentHash: UInt64?
     }
 
+    private final class WeakInstance {
+        weak var value: CodexStoreWatcher?
+        init(_ value: CodexStoreWatcher) { self.value = value }
+    }
+
+    private static let instancesLock = NSLock()
+    private static var activeInstances: [WeakInstance] = []
+
     private let homeDirectory: String
     private let onAuthChange: @Sendable () -> Void
     private let stateLock = NSLock()
+    private var registeredHomes: Set<String> = []
     private var knownHomes: Set<String> = []
     private var lastFingerprints: [String: AuthFingerprint] = [:]
     private var watcher: DirectoryWatcher!
@@ -296,7 +393,16 @@ final class CodexStoreWatcher: @unchecked Sendable {
         self.homeDirectory = stdHome
         self.onAuthChange = onAuthChange
 
-        let discovered = Self.discoverExistingHomeDirectories(homeDirectory: stdHome, extraHomes: initialHomes)
+        var reg = Set<String>()
+        for raw in initialHomes {
+            let std = URL(fileURLWithPath: (raw as NSString).expandingTildeInPath).standardizedFileURL.path
+            if DirectoryWatcher.isSafeWatchPath(std, homeDirectory: stdHome) {
+                reg.insert(std)
+            }
+        }
+        self.registeredHomes = reg
+
+        let discovered = Self.discoverExistingHomeDirectories(homeDirectory: stdHome, extraHomes: Array(reg))
         self.knownHomes = Set(discovered)
         self.lastFingerprints = Self.captureFingerprints(for: self.knownHomes)
 
@@ -307,12 +413,18 @@ final class CodexStoreWatcher: @unchecked Sendable {
             desiredProvider: { [weak self] in
                 guard let self else { return DirectoryWatcher.DesiredWatchSet(watched: []) }
                 let homes = self.currentHomesSnapshot()
-                return DirectoryWatcher.DesiredWatchSet(watched: homes, structural: [])
+                let authFiles = homes.map { ($0 as NSString).appendingPathComponent("auth.json") }
+                return DirectoryWatcher.DesiredWatchSet(watched: homes, structural: [], trackedFiles: authFiles)
             },
             onChange: { [weak self] in
                 self?.handleDebouncedDirectoryEvent()
             }
         )
+        Self.registerInstance(self)
+    }
+
+    deinit {
+        Self.unregisterAllCleaned()
     }
 
     func start() {
@@ -324,38 +436,77 @@ final class CodexStoreWatcher: @unchecked Sendable {
         watcher.stop()
     }
 
-    /// 動態同步 `discoverCodex` 發現的 `~/.codex*` 目錄集合；
-    /// 當 `recordCurrentAsBaseline == true` 時（例如剛完成一次 Codex 續期或刷新），同步更新指紋基準避免自我寫回重觸發。
-    func syncKnownHomes(_ paths: [String], recordCurrentAsBaseline: Bool = false) {
-        let discovered = Self.discoverExistingHomeDirectories(homeDirectory: homeDirectory, extraHomes: paths)
-        var shouldReconcile = false
-        stateLock.lock()
-        let nextSet = knownHomes.union(discovered).filter {
-            DirectoryWatcher.isSafeWatchPath($0, homeDirectory: homeDirectory)
+    /// 當 `CodexProvider.refreshAndPersist` 由本程式寫回新 token 時，僅在磁碟檔案內容與寫入位元組完全一致時更新基準，
+    /// 避免把併發外部帳號切換（如 `codex login`）誤認成自寫而吞掉通知。
+    static func noteSelfPersistedAuth(atPath authPath: String, resolvedPath: String? = nil, writtenData: Data) {
+        let writtenHash = fnv1a64(writtenData)
+        var candidateHomes = Set<String>()
+        for raw in [authPath, resolvedPath].compactMap({ $0 }) {
+            let dir = URL(fileURLWithPath: (raw as NSString).deletingLastPathComponent).standardizedFileURL.path
+            candidateHomes.insert(dir)
         }
-        if nextSet != knownHomes {
-            knownHomes = nextSet
-            shouldReconcile = true
+        let watchers = liveInstancesSnapshot()
+        for instance in watchers {
+            instance.recordSelfWriteIfMatching(candidateHomes: candidateHomes, writtenHash: writtenHash)
+        }
+    }
+
+    private func recordSelfWriteIfMatching(candidateHomes: Set<String>, writtenHash: UInt64) {
+        stateLock.lock()
+        let matching = knownHomes.intersection(candidateHomes)
+        stateLock.unlock()
+        guard !matching.isEmpty else { return }
+        for home in matching {
+            let fp = Self.readFingerprint(forHome: home)
+            guard fp.exists, fp.contentHash == writtenHash else { continue }
+            stateLock.lock()
+            if knownHomes.contains(home) {
+                lastFingerprints[home] = fp
+            }
+            stateLock.unlock()
+        }
+    }
+
+    /// 動態同步 `discoverCodex` 發現的 `~/.codex*` 目錄集合；
+    /// 一律觸發底層 `watcher.reconcile()`，確保曾被移除後重建於同路徑的目錄與 `auth.json` 立即重新掛載。
+    func syncKnownHomes(_ paths: [String], recordCurrentAsBaseline: Bool = false) {
+        stateLock.lock()
+        for raw in paths {
+            let std = URL(fileURLWithPath: (raw as NSString).expandingTildeInPath).standardizedFileURL.path
+            if DirectoryWatcher.isSafeWatchPath(std, homeDirectory: homeDirectory) {
+                registeredHomes.insert(std)
+            }
+        }
+        let extra = Array(registeredHomes)
+        stateLock.unlock()
+
+        let discovered = Set(Self.discoverExistingHomeDirectories(homeDirectory: homeDirectory, extraHomes: extra))
+        stateLock.lock()
+        knownHomes = discovered
+        for staleHome in Array(lastFingerprints.keys) where !discovered.contains(staleHome) {
+            lastFingerprints.removeValue(forKey: staleHome)
         }
         if recordCurrentAsBaseline {
             lastFingerprints = Self.captureFingerprints(for: knownHomes)
         } else {
-            // 為新增監聽的目錄補齊初始指紋（避免掛載本身誤觸發）
+            // 為新增或重建後重新納入監聽的目錄補齊初始指紋（避免掛載本身誤觸發）
             for h in knownHomes where lastFingerprints[h] == nil {
                 lastFingerprints[h] = Self.readFingerprint(forHome: h)
             }
         }
         stateLock.unlock()
-        if shouldReconcile {
-            watcher.reconcile()
-        }
+        watcher.reconcile()
     }
 
     var watchedPathCountForTest: Int { watcher.watchedPathCountForTest }
     var watchedPathsForTest: Set<String> { watcher.watchedPathsForTest }
+    var watchedFilePathsForTest: Set<String> { watcher.watchedFilePathsForTest }
 
     private func refreshBaselineBeforeStart() {
-        let discovered = Self.discoverExistingHomeDirectories(homeDirectory: homeDirectory, extraHomes: Array(currentHomesSnapshot()))
+        stateLock.lock()
+        let extra = Array(registeredHomes)
+        stateLock.unlock()
+        let discovered = Self.discoverExistingHomeDirectories(homeDirectory: homeDirectory, extraHomes: extra)
         stateLock.lock()
         knownHomes = Set(discovered)
         lastFingerprints = Self.captureFingerprints(for: knownHomes)
@@ -370,17 +521,55 @@ final class CodexStoreWatcher: @unchecked Sendable {
 
     private func handleDebouncedDirectoryEvent() {
         let homes = currentHomesSnapshot()
-        let current = Self.captureFingerprints(for: Set(homes))
+        let fm = FileManager.default
+        let current = Self.captureFingerprints(for: Set(homes), fileManager: fm)
         var changed = false
         stateLock.lock()
         if current != lastFingerprints {
             lastFingerprints = current
             changed = true
         }
+        for h in homes {
+            var isDir: ObjCBool = false
+            if !fm.fileExists(atPath: h, isDirectory: &isDir) || !isDir.boolValue {
+                knownHomes.remove(h)
+                lastFingerprints.removeValue(forKey: h)
+            }
+        }
         stateLock.unlock()
         if changed {
             onAuthChange()
         }
+    }
+
+    private static func registerInstance(_ watcher: CodexStoreWatcher) {
+        instancesLock.lock()
+        activeInstances.removeAll { $0.value == nil }
+        activeInstances.append(WeakInstance(watcher))
+        instancesLock.unlock()
+    }
+
+    private static func unregisterAllCleaned() {
+        instancesLock.lock()
+        activeInstances.removeAll { $0.value == nil }
+        instancesLock.unlock()
+    }
+
+    private static func liveInstancesSnapshot() -> [CodexStoreWatcher] {
+        instancesLock.lock()
+        activeInstances.removeAll { $0.value == nil }
+        let live = activeInstances.compactMap(\.value)
+        instancesLock.unlock()
+        return live
+    }
+
+    private static func fnv1a64(_ data: Data) -> UInt64 {
+        var fnv: UInt64 = 1_469_598_103_934_665_603
+        for b in data {
+            fnv ^= UInt64(b)
+            fnv = fnv &* 1_099_511_628_211
+        }
+        return fnv
     }
 
     static func discoverExistingHomeDirectories(
@@ -435,11 +624,7 @@ final class CodexStoreWatcher: @unchecked Sendable {
         guard let data = fileManager.contents(atPath: authPath) else {
             return AuthFingerprint(exists: true, modifiedTimeInterval: mtime, fileSize: size, accountId: nil, contentHash: nil)
         }
-        var fnv: UInt64 = 1_469_598_103_934_665_603
-        for b in data {
-            fnv ^= UInt64(b)
-            fnv = fnv &* 1_099_511_628_211
-        }
+        let fnv = fnv1a64(data)
         var accountId: String? = nil
         if let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let tokens = root["tokens"] as? [String: Any] {
