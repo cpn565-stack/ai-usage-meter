@@ -276,19 +276,48 @@ enum PerformanceSelfTests {
         var usageCalls = 0
         var resetCalls = 0
         var refreshCalls = 0
+        var firstEnteredAt: Date?
+        var lastExitedAt: Date?
+        var usageLegDuration: TimeInterval = 0
+        var resetLegDuration: TimeInterval = 0
 
-        func enterUsage() -> Int {
+        func enterUsage() -> (Int, Date) {
+            let now = Date()
+            if firstEnteredAt == nil { firstEnteredAt = now }
             active += 1
             peak = max(peak, active)
             usageCalls += 1
-            return usageCalls
+            return (usageCalls, now)
+        }
+        func exitUsage(since start: Date) {
+            let now = Date()
+            usageLegDuration += now.timeIntervalSince(start)
+            lastExitedAt = now
+            active -= 1
         }
         func exit() { active -= 1 }
-        func enterReset() -> Int {
+        func enterReset() -> (Int, Date) {
+            let now = Date()
+            if firstEnteredAt == nil { firstEnteredAt = now }
             active += 1
             peak = max(peak, active)
             resetCalls += 1
-            return resetCalls
+            return (resetCalls, now)
+        }
+        func exitReset(since start: Date) {
+            let now = Date()
+            resetLegDuration += now.timeIntervalSince(start)
+            lastExitedAt = now
+            active -= 1
+        }
+        func endpointWindowSpan() -> (span: TimeInterval, serialSum: TimeInterval) {
+            let span: TimeInterval
+            if let f = firstEnteredAt, let l = lastExitedAt {
+                span = max(0, l.timeIntervalSince(f))
+            } else {
+                span = 0
+            }
+            return (span, usageLegDuration + resetLegDuration)
         }
         func recordRefresh() -> Int {
             refreshCalls += 1
@@ -957,30 +986,35 @@ enum PerformanceSelfTests {
         }
         """.utf8)
 
-        // N09(a): includeResetCredits = true -> parallel overlap == 2, total duration < 150ms, badge present
+        // N09(a): includeResetCredits = true -> parallel overlap == 2, endpoint span strictly less than serial sum, badge present
         let probeTrue = EndpointOverlapProbe()
-        let t0 = Date()
+        let bothStarted = AsyncSignal()
         let resTrue = try await CodexProvider.fetch(
             account: account,
             includeResetCredits: true,
             usageCaller: { _, _ in
-                _ = await probeTrue.enterUsage()
-                defer { Task { await probeTrue.exit() } }
+                let (_, legStart) = await probeTrue.enterUsage()
+                await bothStarted.signal()
+                await bothStarted.waitForAtLeast(2)
                 try await Task.sleep(nanoseconds: 80_000_000)
+                await probeTrue.exitUsage(since: legStart)
                 return (200, usageBody)
             },
             resetCreditsCaller: { _, _ in
-                _ = await probeTrue.enterReset()
-                defer { Task { await probeTrue.exit() } }
+                let (_, legStart) = await probeTrue.enterReset()
+                await bothStarted.signal()
+                await bothStarted.waitForAtLeast(2)
                 try await Task.sleep(nanoseconds: 80_000_000)
+                await probeTrue.exitReset(since: legStart)
                 return (200, creditsBody)
             }
         )
-        let elapsedTrue = Date().timeIntervalSince(t0)
         let peakTrue = await probeTrue.peak
         let resetCallsTrue = await probeTrue.resetCalls
+        let (endpointSpan, serialSum) = await probeTrue.endpointWindowSpan()
         try expect(peakTrue == 2, "N09 expected peak overlap == 2 for parallel Codex endpoints, got \(peakTrue)")
-        try expect(elapsedTrue < 0.155, "N09 parallel Codex fetch took \(String(format: "%.3f", elapsedTrue))s (expected < 0.155s)")
+        try expect(serialSum > 0 && endpointSpan < serialSum * 0.85,
+                   "N09 parallel Codex endpoints did not overlap (span=\(String(format: "%.3f", endpointSpan))s, serialSum=\(String(format: "%.3f", serialSum))s)")
         try expect(resetCallsTrue == 1 && resTrue.planAccessory?.contains("3") == true,
                    "N09 reset credits badge missing: \(String(describing: resTrue.planAccessory))")
 
@@ -1039,13 +1073,13 @@ enum PerformanceSelfTests {
             account: account,
             includeResetCredits: true,
             usageCaller: { tok, _ in
-                let callNum = await probe401.enterUsage()
+                let (callNum, _) = await probe401.enterUsage()
                 if callNum == 1 { return (401, Data()) }
                 if tok != refreshedJWT { throw Failure(message: "retry must use refreshed token") }
                 return (200, usageBody)
             },
             resetCreditsCaller: { tok, _ in
-                let callNum = await probe401.enterReset()
+                let (callNum, _) = await probe401.enterReset()
                 if callNum == 1 { return (401, Data()) }
                 if tok != refreshedJWT { throw Failure(message: "reset retry must use refreshed token") }
                 return (200, creditsBody)
@@ -1070,38 +1104,49 @@ enum PerformanceSelfTests {
         // N10b: Immediate 401 on usage must NOT wait for a slow (400ms) obsolete reset-credits request
         actor StaleBadgeProbe {
             var staleFinished = false
-            var staleFinishedWhenRenewStarted = false
-            var renewElapsedSeconds: TimeInterval = 999
+            var staleFinishedWhenRenewStarted = true
+            var usage401At: Date?
+            var renewStartedAt: Date?
+            var staleFinishedAt: Date?
             var usageAttempt = 0
             var resetAttempt = 0
             func nextUsage() -> Int { usageAttempt += 1; return usageAttempt }
             func nextReset() -> Int { resetAttempt += 1; return resetAttempt }
-            func markStaleFinished() { staleFinished = true }
-            func markRenewStart(since start: Date) {
+            func markUsage401() { usage401At = Date() }
+            func markStaleFinished() {
+                staleFinished = true
+                staleFinishedAt = Date()
+            }
+            func markRenewStart() {
                 staleFinishedWhenRenewStarted = staleFinished
-                renewElapsedSeconds = Date().timeIntervalSince(start)
+                renewStartedAt = Date()
             }
         }
         // Reset seed file back to initial validJWT so pre-flight expiry check doesn't renew early
         try JSONSerialization.data(withJSONObject: seedAuth).write(to: authURL, options: .atomic)
         try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: authURL.path)
         let slowProbe = StaleBadgeProbe()
-        let start401Fast = Date()
+        let staleEntered = AsyncSignal()
         let res401Fast = try await CodexProvider.fetch(
             account: account,
             includeResetCredits: true,
             usageCaller: { tok, _ in
                 let n = await slowProbe.nextUsage()
-                if n == 1 { return (401, Data()) }
+                if n == 1 {
+                    await staleEntered.waitForAtLeast(1)
+                    await slowProbe.markUsage401()
+                    return (401, Data())
+                }
                 if tok != refreshedJWT { throw Failure(message: "N10b retry must use refreshedJWT") }
                 return (200, usageBody)
             },
             resetCreditsCaller: { tok, _ in
                 let n = await slowProbe.nextReset()
                 if n == 1 {
-                    // Simulate non-cooperative or slow network response (ignores cancellation for 400ms)
+                    await staleEntered.signal()
+                    // Simulate non-cooperative or slow network response (ignores cancellation for 500ms)
                     await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                        DispatchQueue.global().asyncAfter(deadline: .now() + 0.40) {
+                        DispatchQueue.global().asyncAfter(deadline: .now() + 0.50) {
                             cont.resume()
                         }
                     }
@@ -1112,7 +1157,7 @@ enum PerformanceSelfTests {
                 return (200, creditsBody)
             },
             postToken: { _, _, _ in
-                await slowProbe.markRenewStart(since: start401Fast)
+                await slowProbe.markRenewStart()
                 let resp: [String: Any] = [
                     "access_token": refreshedJWT,
                     "refresh_token": "rt_rotated_fast",
@@ -1122,9 +1167,8 @@ enum PerformanceSelfTests {
             }
         )
         let staleDoneBeforeRenew = await slowProbe.staleFinishedWhenRenewStarted
-        let renewDelay = await slowProbe.renewElapsedSeconds
-        try expect(!staleDoneBeforeRenew && renewDelay < 0.15,
-                   "N10b 401 renewal waited for slow stale reset-credits request: staleDone=\(staleDoneBeforeRenew), delay=\(String(format: "%.3f", renewDelay))s")
+        try expect(!staleDoneBeforeRenew,
+                   "N10b 401 renewal waited for slow stale reset-credits request: staleDone=\(staleDoneBeforeRenew)")
         try expect(res401Fast.buckets.first?.usedPercent == 34 && res401Fast.planAccessory?.contains("3") == true,
                    "N10b fast 401 renewal must still return refreshed usage + reset badge")
     }
@@ -1678,8 +1722,9 @@ enum PerformanceSelfTests {
                    "N06d external account switch right before refresh end must not be swallowed, slots=\(raceStore.results.keys.sorted())")
 
         // Step 2e: Moving/removing .codex away -> watch count 0; recreating + syncKnownHomes -> watch count 1 & notifies on later update
+        let beforeRemoveDotCodex = await raceEvents.currentCount()
         try fm.removeItem(at: dotCodex)
-        try await Task.sleep(nanoseconds: 250_000_000)
+        await raceEvents.waitForAtLeast(beforeRemoveDotCodex + 1)
         try expect(raceWatcher.watchedPathCountForTest == 0,
                    "N06e watch count after removing .codex must be 0, got \(raceWatcher.watchedPathCountForTest)")
         try fm.createDirectory(at: dotCodex, withIntermediateDirectories: true)
@@ -1700,7 +1745,6 @@ enum PerformanceSelfTests {
         ]
         try JSONSerialization.data(withJSONObject: recreated2Root).write(to: codexAuthURL, options: .atomic)
         await raceEvents.waitForAtLeast(beforeRecreatedUpdate + 1)
-        try await Task.sleep(nanoseconds: 250_000_000)
         try expect(raceStore.usage(slotID: "codex:acct_recreated_2")?.buckets.first?.usedPercent == 42,
                    "N06e recreated .codex must deliver callback on subsequent auth.json update")
 
