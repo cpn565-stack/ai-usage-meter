@@ -114,7 +114,7 @@ final class Prefs: ObservableObject {
     @Published var showCodexResetCredits: Bool {
         didSet { d.set(showCodexResetCredits, forKey: "showCodexResetCredits") }
     }
-    /// 停用的 Codex account_id。空 = 發現到的帳號都讀。
+    /// 停用的 Codex accountKey（含多人 workspace 席位鍵）。空 = 發現到的帳號都讀。
     @Published private var disabledCodexAccounts: [String] {
         didSet {
             d.set(disabledCodexAccounts, forKey: "disabledCodexAccounts")
@@ -153,6 +153,9 @@ final class Prefs: ObservableObject {
         // Self-test processes must not write the installed app's preference domain.
         if CommandLine.arguments.contains(where: { $0.hasPrefix("--self-test") || $0 == "--render-preview" }) {
             d = UserDefaults(suiteName: "com.mike.usagemeter.tests." + UUID().uuidString)!
+        } else if Bundle.main.bundleIdentifier == nil,
+                  let appDefaults = UserDefaults(suiteName: "com.mike.usagemeter") {
+            d = appDefaults
         } else {
             d = .standard
         }
@@ -203,17 +206,17 @@ final class Prefs: ObservableObject {
         }
     }
 
-    func isCodexAccountEnabled(_ accountId: String) -> Bool {
-        guard !accountId.isEmpty else { return true }
-        return !disabledCodexAccounts.contains(accountId)
+    func isCodexAccountEnabled(_ accountKey: String) -> Bool {
+        guard !accountKey.isEmpty else { return true }
+        return !disabledCodexAccounts.contains(accountKey)
     }
 
-    func setCodexAccount(_ accountId: String, enabled isEnabled: Bool) {
-        guard !accountId.isEmpty else { return }
+    func setCodexAccount(_ accountKey: String, enabled isEnabled: Bool) {
+        guard !accountKey.isEmpty else { return }
         var set = Set(disabledCodexAccounts)
-        if isEnabled { set.remove(accountId) } else { set.insert(accountId) }
+        if isEnabled { set.remove(accountKey) } else { set.insert(accountKey) }
         disabledCodexAccounts = Array(set).sorted()
-        if !isEnabled, menuProvider == "codex:\(accountId)" {
+        if !isEnabled, menuProvider == "codex:\(accountKey)" {
             menuProvider = "all"
             menuBucketKey = ""
         }
@@ -235,12 +238,24 @@ final class Prefs: ObservableObject {
         }
     }
 
-    /// `codex:<accountId>` 沒存過時沿用舊的 `codex` 細項選擇。
-    private func legacyPrefsKey(_ provider: String) -> String {
-        if let idx = provider.firstIndex(of: ":") {
-            return String(provider[..<idx])
+    /// `codex:<accountId>:<seat>` 沒存過時依序回退 `codex:<accountId>` 與 `codex` 細項選擇。
+    private func fallbackPrefsKeys(_ slotID: String) -> [String] {
+        guard let firstColon = slotID.firstIndex(of: ":") else { return [] }
+        let base = String(slotID[..<firstColon])
+        let rest = slotID[slotID.index(after: firstColon)...]
+        if base == ProviderID.codex.rawValue, let secondColon = rest.firstIndex(of: ":") {
+            let workspaceSlot = "\(base):\(rest[..<secondColon])"
+            return [workspaceSlot, base]
         }
-        return provider
+        return [base]
+    }
+
+    private func firstSavedValue(in map: [String: [String]], for slotID: String) -> [String]? {
+        if let direct = map[slotID] { return direct }
+        for key in fallbackPrefsKeys(slotID) {
+            if let fallback = map[key] { return fallback }
+        }
+        return nil
     }
 
     /// 該家目前實際啟用的 bucket key 集合(沒存過就用 defaultOn)。
@@ -250,10 +265,9 @@ final class Prefs: ObservableObject {
     func effectiveEnabled(_ provider: String, buckets: [UsageBucket]) -> Set<String> {
         guard !buckets.isEmpty else { return [] }
         let available = Set(buckets.map(\.key))
-        let legacy = legacyPrefsKey(provider)
-        let seen = Set(seenBuckets[provider] ?? seenBuckets[legacy] ?? [])
+        let seen = Set(firstSavedValue(in: seenBuckets, for: provider) ?? [])
         let defaults = Set(buckets.filter { $0.defaultOn }.map(\.key))
-        guard let saved = enabled[provider] ?? enabled[legacy] else { return defaults }
+        guard let saved = firstSavedValue(in: enabled, for: provider) else { return defaults }
         guard !saved.isEmpty else { return [] }
         return Set(saved).intersection(available).union(available.subtracting(seen).intersection(defaults))
     }
@@ -262,11 +276,11 @@ final class Prefs: ObservableObject {
     /// with affirmative full-schema evidence may request destructive migration.
     func reconcileBuckets(slotID: String, buckets: [UsageBucket], authoritativeSchemaChange: Bool = false) {
         guard !buckets.isEmpty else { return }
-        let legacy = legacyPrefsKey(slotID)
+        let hasFallbacks = !fallbackPrefsKeys(slotID).isEmpty
         let available = Set(buckets.map(\.key))
-        let seen = Set(seenBuckets[slotID] ?? seenBuckets[legacy] ?? [])
+        let seen = Set(firstSavedValue(in: seenBuckets, for: slotID) ?? [])
         let defaults = Set(buckets.filter { $0.defaultOn }.map(\.key))
-        if let prior = enabled[slotID] ?? enabled[legacy], !prior.isEmpty {
+        if let prior = firstSavedValue(in: enabled, for: slotID), !prior.isEmpty {
             let saved = Set(prior)
             let next: Set<String>
             if authoritativeSchemaChange && saved.isDisjoint(with: available) && !defaults.isEmpty {
@@ -275,7 +289,7 @@ final class Prefs: ObservableObject {
                 next = saved.union(available.subtracting(seen).intersection(defaults))
             }
             // Do not turn a temporary response into an explicit "all off".
-            if !next.isEmpty && (next != saved || (enabled[slotID] == nil && slotID != legacy)) {
+            if !next.isEmpty && (next != saved || (enabled[slotID] == nil && hasFallbacks)) {
                 enabled[slotID] = next.sorted()
                 PerfMetrics.count("prefsWrite")
             }
@@ -294,8 +308,7 @@ final class Prefs: ObservableObject {
     func toggle(_ provider: String, _ key: String, on: Bool, buckets: [UsageBucket]) {
         guard !buckets.isEmpty else { return }
         reconcileBuckets(slotID: provider, buckets: buckets)
-        let legacy = legacyPrefsKey(provider)
-        var set = Set(enabled[provider] ?? enabled[legacy] ?? [])
+        var set = Set(firstSavedValue(in: enabled, for: provider) ?? [])
             .union(effectiveEnabled(provider, buckets: buckets))
         if on { set.insert(key) } else { set.remove(key) }
         let next = set.sorted()

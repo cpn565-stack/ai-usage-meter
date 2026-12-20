@@ -150,17 +150,40 @@ if CommandLine.arguments.contains("--once") {
                 print("\(name)\(plan)  \(cols)")
             }
         }
+        let includeDisabled = CommandLine.arguments.contains("--all")
         for p in ProviderID.allCases {
+            if !includeDisabled {
+                let enabled = await MainActor.run { Prefs.shared.isProviderEnabled(p) }
+                if !enabled { continue }
+            }
             if p == .codex {
                 let showCodexReset = await MainActor.run { Prefs.shared.showCodexResetCredits }
-                let usages = await CodexProvider.fetchAll(includeResetCredits: showCodexReset)
+                let allAccounts = CodexProvider.discoverAccounts()
+                let accounts: [CodexAccount]
+                if includeDisabled {
+                    accounts = allAccounts
+                } else {
+                    accounts = await MainActor.run {
+                        allAccounts.filter { Prefs.shared.isCodexAccountEnabled($0.accountKey) }
+                    }
+                }
+                if !allAccounts.isEmpty && accounts.isEmpty { continue }
+                let usages = await CodexProvider.fetchAll(accounts: accounts, includeResetCredits: showCodexReset)
                 let multi = usages.filter { !$0.accountKey.isEmpty }.count > 1
                 for u in usages { await printUsage(u, multiCodex: multi) }
             } else if p == .gemini {
                 let readKeyring = await MainActor.run { Prefs.shared.readAiswKeyringProfiles }
                 let usages = await GeminiProvider.fetchAll(includeSystemKeyring: readKeyring)
-                let multi = usages.filter { !$0.accountKey.isEmpty }.count > 1
-                for u in usages { await printUsage(u, multiCodex: false, multiGemini: multi) }
+                let visible: [ProviderUsage]
+                if includeDisabled {
+                    visible = usages
+                } else {
+                    visible = await MainActor.run {
+                        usages.filter { $0.accountKey.isEmpty || Prefs.shared.isGeminiAccountEnabled($0.accountKey) }
+                    }
+                }
+                let multi = visible.filter { !$0.accountKey.isEmpty }.count > 1
+                for u in visible { await printUsage(u, multiCodex: false, multiGemini: multi) }
             } else {
                 do {
                     await printUsage(try await fetchProvider(p), multiCodex: false)
@@ -171,7 +194,9 @@ if CommandLine.arguments.contains("--once") {
         }
         sem.signal()
     }
-    sem.wait()
+    while sem.wait(timeout: .now() + 0.02) == .timedOut {
+        RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+    }
 } else {
     let app = NSApplication.shared
     let delegate = AppDelegate()

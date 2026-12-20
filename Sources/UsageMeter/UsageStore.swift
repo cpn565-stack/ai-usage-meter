@@ -564,14 +564,15 @@ final class UsageStore: ObservableObject {
         if let cw = codexWatcher {
             await BlockingDiscovery.run { cw.syncKnownHomes(discoveredHomes, recordCurrentAsBaseline: false) }
         }
-        let paths = Dictionary(uniqueKeysWithValues: discovery.accounts.map {
-            (CodexProvider.placeholder($0).slotID, $0.authPath)
-        })
+        let paths = Dictionary(
+            discovery.accounts.map { (CodexProvider.placeholder($0).slotID, $0.authPath) },
+            uniquingKeysWith: { first, _ in first }
+        )
         guard let stale = await retainMissingAccounts(.codex, discovered: paths, epoch: epoch) else { return }
         if !stale.isEmpty { recordAttempt(.codex, error: ProviderError.noCredentials("Codex")) }
         if codexDiscovery != discovery { codexDiscovery = discovery }
-        let wanted = discovery.accounts.filter { Prefs.shared.isCodexAccountEnabled($0.accountId) }
-        let wantedIDs = Set(wanted.map(\.accountId))
+        let wanted = discovery.accounts.filter { Prefs.shared.isCodexAccountEnabled($0.accountKey) }
+        let wantedIDs = Set(wanted.map(\.accountKey))
 
         var next = results
         for key in Array(next.keys) {
@@ -579,6 +580,8 @@ final class UsageStore: ObservableObject {
             let accountKey = next[key]?.accountKey ?? ""
             if (accountKey.isEmpty || !wantedIDs.contains(accountKey)) && !stale.contains(key) {
                 next[key] = nil
+                backoffUntil[key] = nil
+                backoffStep[key] = nil
             }
         }
 
@@ -595,15 +598,21 @@ final class UsageStore: ObservableObject {
         }
 
         for account in wanted {
-            let usage = CodexProvider.placeholder(account)
-            if next[usage.slotID] == nil { next[usage.slotID] = usage }
+            let placeholder = CodexProvider.placeholder(account)
+            if var existing = next[placeholder.slotID] {
+                applyCodexAccountMetadata(account, to: &existing)
+                next[placeholder.slotID] = existing
+            } else {
+                next[placeholder.slotID] = placeholder
+            }
         }
         commitResults(next)
 
         let includeReset = Prefs.shared.showCodexResetCredits
-        await withTaskGroup(of: (String, ProviderUsage, Result<ProviderUsage, Error>).self) { group in
+        await withTaskGroup(of: (CodexAccount, String, ProviderUsage, Result<ProviderUsage, Error>).self) { group in
             for account in wanted {
-                let slot = CodexProvider.placeholder(account).slotID
+                let placeholder = CodexProvider.placeholder(account)
+                let slot = placeholder.slotID
                 if let until = backoffUntil[slot], dependencies.now() < until { continue }
                 let providerGate = codexFetchGate, globalGate = globalFetchGate
                 let fetch = dependencies.codexFetch
@@ -615,18 +624,19 @@ final class UsageStore: ObservableObject {
                                 return try await fetch(account, includeReset)
                             }
                         }
-                        return (slot, CodexProvider.placeholder(account), .success(usage))
+                        return (account, slot, placeholder, .success(usage))
                     } catch {
-                        return (slot, CodexProvider.placeholder(account), .failure(error))
+                        return (account, slot, placeholder, .failure(error))
                     }
                 }
             }
-            for await (slot, fallback, outcome) in group {
+            for await (account, slot, fallback, outcome) in group {
                 guard accepts(.codex, epoch: epoch),
                       Prefs.shared.isCodexAccountEnabled(fallback.accountKey) else { continue }
                 switch outcome {
-                case .success(let usage):
+                case .success(var usage):
                     recordAttempt(.codex, error: nil)
+                    applyCodexAccountMetadata(account, to: &usage)
                     commitResult(usage, slot: slot)
                     lastSuccessfulRefresh = dependencies.now()
                     backoffStep[slot] = nil
@@ -634,7 +644,8 @@ final class UsageStore: ObservableObject {
                 case .failure(let error):
                     if error is CancellationError || (error as? URLError)?.code == .cancelled { continue }
                     recordAttempt(.codex, error: error)
-                    let previous = results[slot] ?? fallback
+                    var previous = results[slot] ?? fallback
+                    applyCodexAccountMetadata(account, to: &previous)
                     if let typed = error as? ProviderError {
                         applyFailure(slot: slot, provider: .codex, existing: previous, error: typed)
                     } else {
@@ -887,6 +898,15 @@ final class UsageStore: ObservableObject {
         commitResult(existing, slot: slot)
     }
 
+    private func applyCodexAccountMetadata(_ account: CodexAccount, to usage: inout ProviderUsage) {
+        usage.accountKey = account.accountKey
+        usage.accountLabel = account.displayLabel
+        if let email = account.email, !email.isEmpty {
+            usage.accountEmail = email
+        }
+        usage.isActiveAccount = account.isDefault
+    }
+
     private func applyAccountMetadata(_ account: GeminiAccount, to usage: inout ProviderUsage) {
         usage.accountKey = account.accountKey
         usage.accountLabel = account.displayLabel
@@ -1026,7 +1046,7 @@ final class UsageStore: ObservableObject {
 
     private static func codexDisplayOrder(_ a: ProviderUsage, _ b: ProviderUsage) -> Bool {
         func rank(_ usage: ProviderUsage) -> (Int, String) {
-            if usage.accountLabel == "default" || usage.accountKey.isEmpty { return (0, "") }
+            if usage.isActiveAccount || usage.accountLabel == "default" || usage.accountKey.isEmpty { return (0, "") }
             return (1, usage.accountLabel ?? usage.accountKey)
         }
         let ra = rank(a), rb = rank(b)

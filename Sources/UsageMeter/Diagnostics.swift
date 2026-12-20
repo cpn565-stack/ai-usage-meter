@@ -118,12 +118,13 @@ enum Diagnostics {
             do {
                 let auth = try CodexProvider.loadAuth(path: account.authPath)
                 let token = auth.tokens["access_token"] as? String ?? ""
-                let label = account.homeLabel == "default" ? "Codex · default" : "Codex · \(account.homeLabel)"
+                let baseLabel = account.displayLabel == "default" ? "Codex · default" : "Codex · \(account.displayLabel)"
+                let label = (account.isDefault && account.aliasLabel != nil) ? "\(baseLabel) (~/.codex)" : baseLabel
                 let email = account.email.map { "\($0), " } ?? ""
                 let accountBit = account.accountId.isEmpty ? "no account id" : "account id present"
                 lines.append(ok(label, "\(email)\(accountBit), access token \(expiryText(CodexProvider.jwtExpiry(token)))"))
             } catch {
-                lines.append(fail("Codex · \(account.homeLabel)", error.localizedDescription))
+                lines.append(fail("Codex · \(account.displayLabel)", error.localizedDescription))
             }
         }
         for skipped in discovery.skipped {

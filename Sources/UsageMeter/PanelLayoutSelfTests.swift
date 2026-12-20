@@ -70,6 +70,7 @@ enum PanelLayoutSelfTests {
         // 週額度被過濾掉。舊子集 + 新桶 → 新桶要自動顯示；親手關的 → 維持關閉。
         try testStaleSubsetReshowsNewBuckets()
         try testTwoCodexRowsLayout()
+        try testMultiSeatCodexPreferencesAndVisibility()
         try testMultiGeminiLayoutWithBadgesAndSwitch()
         try testGeminiSortOrderActiveThenLowestUsage()
         try testGeminiTransientErrorPreservesBuckets()
@@ -94,6 +95,7 @@ enum PanelLayoutSelfTests {
             "✓ Bar labels (+ Gemini model dot) fit label column",
             "✓ Stale bucket subset still shows new buckets",
             "✓ Two Codex account rows layout",
+            "✓ Multi-seat Codex discovery, Preferences toggles & independent visibility",
             "✓ Multi-account Gemini badges + switch button fit panelWidth",
             "✓ Gemini sort order (active + lowest usage + nil last)",
             "✓ Gemini transient error preserves existing buckets",
@@ -191,6 +193,97 @@ enum PanelLayoutSelfTests {
                    "default account title")
         try expect(work.rowTitle(multiCodex: true, lang: .zhHant) == "Codex · work",
                    "work account title")
+    }
+
+    /// 同一 Team/Business workspace 多席位 + 跨方案多組 Codex 帳號：偏好設定可逐一勾選隱藏，不連坐同 workspace 其他帳號。
+    @MainActor
+    private static func testMultiSeatCodexPreferencesAndVisibility() throws {
+        let reset = Date().addingTimeInterval(3600)
+        func buckets(_ p: Double) -> [UsageBucket] {
+            [
+                UsageBucket(key: "5h", label: "win.5h", usedPercent: p, resetsAt: reset, defaultOn: true),
+                UsageBucket(key: "week", label: "win.week", usedPercent: max(1, p - 10), resetsAt: reset, defaultOn: true),
+            ]
+        }
+
+        let sharedTeam = "6fb443ea-team"
+        let accounts: [CodexAccount] = [
+            CodexAccount(accountId: sharedTeam, seatIdentity: "user-jimmy", userId: "user-jimmy",
+                         email: "jimmy@example.com", planHint: "team", homePath: "/Users/test/.codex",
+                         homeLabel: "default", aliasLabel: "jimmy", alternateHomePaths: ["/Users/test/.codex-jimmy"],
+                         isDefault: true, lastRefresh: Date()),
+            CodexAccount(accountId: sharedTeam, seatIdentity: "user-doris", userId: "user-doris",
+                         email: "doris@example.com", planHint: "team", homePath: "/Users/test/.codex-doris",
+                         homeLabel: "doris", isDefault: false, lastRefresh: Date()),
+            CodexAccount(accountId: sharedTeam, seatIdentity: "user-mike", userId: "user-mike",
+                         email: "mike@example.com", planHint: "team", homePath: "/Users/test/.codex-mikehuang333",
+                         homeLabel: "mikehuang333", isDefault: false, lastRefresh: Date()),
+            CodexAccount(accountId: "6c7052b2-plus", seatIdentity: "user-mike", userId: "user-mike",
+                         email: "mike@example.com", planHint: "plus", homePath: "/Users/test/.codex-personal",
+                         homeLabel: "personal", isDefault: false, lastRefresh: Date()),
+            CodexAccount(accountId: "d0b87716-work", seatIdentity: "user-work", userId: "user-work",
+                         email: "work@example.com", planHint: "team", homePath: "/Users/test/.codex-work",
+                         homeLabel: "work", isDefault: false, lastRefresh: Date()),
+        ]
+        let usages: [ProviderUsage] = zip(accounts, [99.0, 20.0, 5.0, 78.0, 65.0]).map { acct, pct in
+            var u = CodexProvider.placeholder(acct)
+            u.buckets = buckets(pct)
+            u.updatedAt = Date()
+            return u
+        }
+
+        let store = UsageStore(skipInitialRefresh: true)
+        store.codexDiscovery = CodexDiscovery(accounts: accounts, skipped: [])
+        store.replaceResultsForTest(usages)
+        Prefs.shared.applyTestDisplay(enabledProviders: [.codex], buckets: [.codex: ["5h", "week"]])
+        Prefs.shared.language = .zhHant
+
+        let panel = PanelViewController(store: store, openSettings: {})
+        let probeAll = panel.probeLayoutForTest()
+        try assertBasicLayout(probeAll, label: "five-codex-all")
+        try expect(store.visibleCodexCount == 5, "all 5 Codex seats should be visible initially, got \(store.visibleCodexCount)")
+
+        let wc = SettingsWindowController(store: store)
+        defer { wc.close() }
+        guard let rootView = wc.window?.contentView else {
+            throw Failure(message: "SettingsWindowController missing contentView")
+        }
+        func collectButtons(_ v: NSView) -> [NSButton] {
+            var res: [NSButton] = []
+            if let b = v as? NSButton { res.append(b) }
+            for sub in v.subviews { res.append(contentsOf: collectButtons(sub)) }
+            return res
+        }
+        let codexCheckboxes = collectButtons(rootView).filter {
+            ($0.identifier?.rawValue ?? "").hasPrefix("codexAccount|")
+        }
+        try expect(codexCheckboxes.count == 5,
+                   "Preferences must render 5 Codex account checkboxes, got \(codexCheckboxes.map(\.title))")
+        try expect(codexCheckboxes.map(\.title) == [
+            "jimmy · Business",
+            "doris · Business",
+            "mikehuang333 · Business",
+            "personal · Plus",
+            "work · Business",
+        ], "unexpected Codex checkbox titles: \(codexCheckboxes.map(\.title))")
+
+        // Uncheck doris (which shares `sharedTeam` accountId with jimmy & mikehuang333)
+        let dorisKey = accounts[1].accountKey
+        guard let dorisCb = codexCheckboxes.first(where: { $0.identifier?.rawValue == "codexAccount|\(dorisKey)" }) else {
+            throw Failure(message: "missing doris checkbox")
+        }
+        dorisCb.state = .off
+        _ = dorisCb.target?.perform(dorisCb.action, with: dorisCb)
+
+        try expect(!Prefs.shared.isCodexAccountEnabled(dorisKey), "doris should be disabled in Prefs")
+        try expect(Prefs.shared.isCodexAccountEnabled(accounts[0].accountKey)
+                   && Prefs.shared.isCodexAccountEnabled(accounts[2].accountKey),
+                   "disabling doris must NOT disable jimmy or mikehuang333 in the same Team workspace")
+        try expect(store.visibleCodexCount == 4,
+                   "visibleCodexCount should drop from 5 to 4 after unchecking doris, got \(store.visibleCodexCount)")
+
+        let probeAfter = panel.probeLayoutForTest()
+        try assertBasicLayout(probeAfter, label: "five-codex-hide-doris")
     }
 
     /// 多帳號 Gemini 含長 profile 名（longprofilename）、使用中/實際登入徽章與一鍵切換按鈕時，

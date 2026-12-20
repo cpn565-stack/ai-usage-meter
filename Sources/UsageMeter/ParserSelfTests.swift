@@ -227,6 +227,8 @@ enum ParserSelfTests {
         let work = discovery.accounts.first { $0.accountId == workId }
         try expect(plus?.isDefault == true, "Plus canonical should be ~/.codex even if personal is newer")
         try expect(plus?.homeLabel == "default", "default home label")
+        try expect(plus?.aliasLabel == "personal" && plus?.displayLabel == "personal",
+                   "named duplicate home should supply displayLabel alias for default home")
         try expect(plus?.homePath == root.appendingPathComponent(".codex").path, "canonical Plus path")
         try expect(work?.homeLabel == "work", "work home label")
         try expect(work?.email == "work@example.com", "work email from id_token")
@@ -238,18 +240,150 @@ enum ParserSelfTests {
         try expect(!discovery.accounts.contains(where: { $0.homeLabel == "apikey" || $0.homeLabel == "empty" }),
                    "API-key and empty homes should be skipped")
         try expect(discovery.accounts.first?.isDefault == true, "default account sorts first")
+
+        // Multi-seat shared ChatGPT Business/Team workspace + same user across Plus & Business + alternate-home rescue
+        let multiRoot = fm.temporaryDirectory.appendingPathComponent("um-codex-multiseat-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: multiRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: multiRoot) }
+
+        let sharedTeamId = "6fb443ea-shared-team"
+        let personalPlusId = "6c7052b2-personal-plus"
+        let otherTeamId = "d0b87716-other-team"
+
+        try writeFakeCodexAuth(
+            home: multiRoot.appendingPathComponent(".codex"),
+            accountId: sharedTeamId,
+            lastRefresh: "2026-12-12T03:00:00Z",
+            email: "jimmy@example.com",
+            plan: "team",
+            userId: "user-jimmy",
+            sub: "google-oauth2|111111"
+        )
+        try writeFakeCodexAuth(
+            home: multiRoot.appendingPathComponent(".codex-jimmy"),
+            accountId: sharedTeamId,
+            lastRefresh: "2026-12-11T09:00:00Z",
+            email: "jimmy@example.com",
+            plan: "team",
+            userId: "user-jimmy",
+            sub: "google-oauth2|111111"
+        )
+        try writeFakeCodexAuth(
+            home: multiRoot.appendingPathComponent(".codex-mikehuang333"),
+            accountId: sharedTeamId,
+            lastRefresh: "2026-12-12T05:30:00Z",
+            email: "mike@example.com",
+            plan: "team",
+            userId: "user-mike",
+            sub: "auth0|222222"
+        )
+        try writeFakeCodexAuth(
+            home: multiRoot.appendingPathComponent(".codex-doris"),
+            accountId: sharedTeamId,
+            lastRefresh: "2026-12-12T05:45:00Z",
+            email: "doris@example.com",
+            plan: "team",
+            userId: "user-doris",
+            sub: "auth0|333333"
+        )
+        try writeFakeCodexAuth(
+            home: multiRoot.appendingPathComponent(".codex-personal"),
+            accountId: personalPlusId,
+            lastRefresh: "2026-12-12T00:15:00Z",
+            email: "mike@example.com",
+            plan: "plus",
+            userId: "user-mike",
+            sub: "auth0|222222"
+        )
+        try writeFakeCodexAuth(
+            home: multiRoot.appendingPathComponent(".codex-work"),
+            accountId: otherTeamId,
+            lastRefresh: "2026-12-03T09:00:00Z",
+            email: "work@example.com",
+            plan: "team",
+            userId: "user-work",
+            sub: "apple|444444"
+        )
+
+        let multi = CodexProvider.discover(homeDirectory: multiRoot.path, fileManager: fm)
+        try expect(multi.accounts.count == 5,
+                   "expected all 5 seats (jimmy, doris, mikehuang333, personal, work), got \(multi.accounts.map(\.displayLabel))")
+        try expect(multi.accounts.map(\.displayLabel) == ["jimmy", "doris", "mikehuang333", "personal", "work"],
+                   "unexpected multi-seat displayLabel order: \(multi.accounts.map(\.displayLabel))")
+        let uniqueKeys = Set(multi.accounts.map(\.accountKey))
+        try expect(uniqueKeys.count == 5 && uniqueKeys.allSatisfy({ !$0.contains("|") }),
+                   "all 5 Codex seats must have distinct pipe-free accountKeys: \(multi.accounts.map(\.accountKey))")
+        try expect(multi.skipped.count == 1 && multi.skipped.first?.homeLabel == "jimmy",
+                   "only duplicate .codex-jimmy home should be skipped, got \(multi.skipped)")
+
+        // Rescue test: if canonical ~/.codex token is revoked (401 + refresh 400) while ~/.codex-jimmy has a valid JWT, fetch rescues from ~/.codex-jimmy
+        let validJimmyJWT = fakeJWT(email: "jimmy@example.com", accountId: sharedTeamId, plan: "team", userId: "user-jimmy", sub: "google-oauth2|111111")
+        try writeFakeCodexAuth(
+            home: multiRoot.appendingPathComponent(".codex"),
+            accountId: sharedTeamId,
+            lastRefresh: "2026-12-12T03:00:00Z",
+            email: "jimmy@example.com",
+            plan: "team",
+            userId: "user-jimmy",
+            sub: "google-oauth2|111111",
+            accessTokenOverride: "revoked_default_at"
+        )
+        try writeFakeCodexAuth(
+            home: multiRoot.appendingPathComponent(".codex-jimmy"),
+            accountId: sharedTeamId,
+            lastRefresh: "2026-12-12T06:00:00Z",
+            email: "jimmy@example.com",
+            plan: "team",
+            userId: "user-jimmy",
+            sub: "google-oauth2|111111",
+            accessTokenOverride: validJimmyJWT
+        )
+        let rescueAccount = CodexProvider.discover(homeDirectory: multiRoot.path, fileManager: fm)
+            .accounts
+            .first { $0.displayLabel == "jimmy" }
+        guard let rescueAccount else {
+            throw Failure(message: "missing jimmy account for rescue test")
+        }
+        let rescuedUsage = try runAsync {
+            try await CodexProvider.fetch(
+                account: rescueAccount,
+                includeResetCredits: false,
+                usageCaller: { tok, acctId in
+                    try expect(acctId == sharedTeamId, "ChatGPT-Account-Id must remain raw workspace UUID, got \(acctId)")
+                    if tok == validJimmyJWT {
+                        let ok = Data("""
+                        {"plan_type":"team","rate_limit":{"primary_window":{"used_percent":41,"limit_window_seconds":18000}}}
+                        """.utf8)
+                        return (200, ok)
+                    }
+                    return (401, Data())
+                },
+                postToken: { _, _, _ in
+                    (400, Data(#"{"error":"invalid_grant"}"#.utf8))
+                }
+            )
+        }
+        try expect(rescuedUsage.accountLabel == "jimmy"
+                   && rescuedUsage.accountKey == rescueAccount.accountKey
+                   && Int(rescuedUsage.buckets.first?.usedPercent ?? -1) == 41,
+                   "alternate home rescue should recover jimmy usage: \(rescuedUsage)")
     }
 
     private static func writeFakeCodexAuth(home: URL, accountId: String, lastRefresh: String?,
-                                           email: String? = nil, plan: String? = nil) throws {
+                                           email: String? = nil, plan: String? = nil,
+                                           userId: String? = nil, sub: String? = nil,
+                                           accessTokenOverride: String? = nil) throws {
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        let jwt = email.map {
+            fakeJWT(email: $0, accountId: accountId, plan: plan ?? "plus", userId: userId, sub: sub)
+        }
         var tokens: [String: Any] = [
-            "access_token": "at-\(accountId)",
+            "access_token": accessTokenOverride ?? jwt ?? "at-\(accountId)",
             "refresh_token": "rt-\(accountId)",
             "account_id": accountId,
         ]
-        if let email {
-            tokens["id_token"] = fakeJWT(email: email, accountId: accountId, plan: plan ?? "plus")
+        if let jwt {
+            tokens["id_token"] = jwt
         }
         var root: [String: Any] = ["auth_mode": "chatgpt", "tokens": tokens]
         if let lastRefresh { root["last_refresh"] = lastRefresh }
@@ -258,7 +392,8 @@ enum ParserSelfTests {
                                               ofItemAtPath: home.appendingPathComponent("auth.json").path)
     }
 
-    private static func fakeJWT(email: String, accountId: String, plan: String) -> String {
+    private static func fakeJWT(email: String, accountId: String, plan: String,
+                                userId: String? = nil, sub: String? = nil) -> String {
         func b64(_ obj: Any) -> String {
             let data = try! JSONSerialization.data(withJSONObject: obj)
             return data.base64EncodedString()
@@ -267,14 +402,17 @@ enum ParserSelfTests {
                 .replacingOccurrences(of: "=", with: "")
         }
         let header = ["alg": "none", "typ": "JWT"]
-        let payload: [String: Any] = [
+        var authBlock: [String: Any] = [
+            "chatgpt_account_id": accountId,
+            "chatgpt_plan_type": plan,
+        ]
+        if let userId { authBlock["chatgpt_user_id"] = userId }
+        var payload: [String: Any] = [
             "email": email,
             "exp": Date().addingTimeInterval(86_400).timeIntervalSince1970,
-            "https://api.openai.com/auth": [
-                "chatgpt_account_id": accountId,
-                "chatgpt_plan_type": plan,
-            ],
+            "https://api.openai.com/auth": authBlock,
         ]
+        if let sub { payload["sub"] = sub }
         return "\(b64(header)).\(b64(payload)).x"
     }
 

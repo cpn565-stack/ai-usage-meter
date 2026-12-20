@@ -34,18 +34,73 @@ enum ProviderID: String, CaseIterable, Identifiable {
     }
 }
 
-/// 本機一個獨立的 Codex ChatGPT 帳號（已依 account_id 去重）。
+/// 本機一個獨立的 Codex ChatGPT 帳號席位（依 workspace `account_id` + 個人席位去重）。
 struct CodexAccount: Equatable {
+    /// 偏好設定與 `UsageStore` slot 的穩定唯一鍵（多人共用 Team/Business workspace 時含席位識別）。
+    var accountKey: String
+    /// OpenAI workspace / ChatGPT account UUID（API header `ChatGPT-Account-Id` 用）。
     var accountId: String
+    /// JWT 內的個人席位識別（`chatgpt_user_id` / `user_id` -> `sub` -> lowercased `email`）。
+    var seatIdentity: String?
+    var userId: String?
     var email: String?
     var planHint: String?
     var homePath: String
     var homeLabel: String
+    /// 當 canonical 為 `~/.codex`（`default`）且同時存在同席位的具名 `~/.codex-<name>` 時，保留該具名標籤供 UI 顯示。
+    var aliasLabel: String?
+    /// 同席位的其他備援 home 路徑（依 `lastRefresh` 由新到舊排序），僅在主路徑憑證失效時供救援嘗試。
+    var alternateHomePaths: [String]
     var isDefault: Bool
     var lastRefresh: Date
 
+    init(
+        accountKey: String? = nil,
+        accountId: String,
+        seatIdentity: String? = nil,
+        userId: String? = nil,
+        email: String? = nil,
+        planHint: String? = nil,
+        homePath: String,
+        homeLabel: String,
+        aliasLabel: String? = nil,
+        alternateHomePaths: [String] = [],
+        isDefault: Bool,
+        lastRefresh: Date
+    ) {
+        self.accountKey = accountKey ?? Self.makeAccountKey(accountId: accountId, seatIdentity: seatIdentity)
+        self.accountId = accountId
+        self.seatIdentity = seatIdentity
+        self.userId = userId
+        self.email = email
+        self.planHint = planHint
+        self.homePath = homePath
+        self.homeLabel = homeLabel
+        self.aliasLabel = aliasLabel
+        self.alternateHomePaths = alternateHomePaths
+        self.isDefault = isDefault
+        self.lastRefresh = lastRefresh
+    }
+
+    /// UI 顯示用短名：優先採用具名 profile（如 `jimmy`），無具名對應時回退 `homeLabel`（如 `default`）。
+    var displayLabel: String {
+        if let aliasLabel, !aliasLabel.isEmpty { return aliasLabel }
+        return homeLabel
+    }
+
     var authPath: String {
         (homePath as NSString).appendingPathComponent("auth.json")
+    }
+
+    static func makeAccountKey(accountId: String, seatIdentity: String?) -> String {
+        guard let rawSeat = seatIdentity?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawSeat.isEmpty else {
+            return accountId
+        }
+        // 避免與 SettingsView identifier 分隔符 `|` 衝突（例如 OAuth sub `google-oauth2|...`）。
+        let safeSeat = rawSeat.replacingOccurrences(of: "|", with: "_")
+        if accountId.isEmpty { return safeSeat }
+        return "\(accountId):\(safeSeat)"
     }
 }
 

@@ -227,7 +227,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private func buildProviderBlock(_ provider: ProviderID) -> NSView {
         let isEnabled = Prefs.shared.isProviderEnabled(provider)
         let providerUsages = store.usages(for: provider)
-        let planText = providerUsages.compactMap(\.plan).first
+        let distinctPlans = Set(providerUsages.compactMap(\.plan).filter { !$0.isEmpty })
+        let planText = distinctPlans.count == 1 ? distinctPlans.first : nil
 
         let nameLabel = makeLabel(provider.displayName, size: 13, weight: .semibold)
         let titleStack = NSStackView(views: [nameLabel])
@@ -274,9 +275,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                         action: #selector(codexAccountToggled)
                     )
                     cb.font = .systemFont(ofSize: 12)
-                    cb.state = Prefs.shared.isCodexAccountEnabled(account.accountId) ? .on : .off
-                    cb.identifier = NSUserInterfaceItemIdentifier("codexAccount|\(account.accountId)")
-                    cb.toolTip = account.email
+                    cb.state = Prefs.shared.isCodexAccountEnabled(account.accountKey) ? .on : .off
+                    cb.identifier = NSUserInterfaceItemIdentifier("codexAccount|\(account.accountKey)")
+                    cb.toolTip = codexAccountTooltip(account)
                     return cb
                 }
                 addSubGroup(title: Loc.tr("set.accounts", lang), flowItems: accountBoxes, to: col)
@@ -382,8 +383,15 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             }
 
             if all.isEmpty {
-                let loading = makeLabel(Loc.tr("row.loading", lang), size: 11, color: .tertiaryLabelColor)
-                col.addArrangedSubview(loading)
+                if let err = usage.error, !err.isEmpty {
+                    let errLabel = makeLabel(err, size: 11, color: .secondaryLabelColor)
+                    errLabel.lineBreakMode = .byTruncatingTail
+                    errLabel.toolTip = err
+                    col.addArrangedSubview(errLabel)
+                } else {
+                    let loading = makeLabel(Loc.tr("row.loading", lang), size: 11, color: .tertiaryLabelColor)
+                    col.addArrangedSubview(loading)
+                }
             }
             if !items.isEmpty {
                 let flow = FlowWrapView(items: items, maxWidth: settingsCardInnerWidth, hSpacing: 14, vSpacing: 6)
@@ -563,11 +571,29 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func codexAccountTitle(_ account: CodexAccount) -> String {
-        let label = account.homeLabel == "default" ? Loc.tr("codex.home.default", lang) : account.homeLabel
+        let rawLabel = account.displayLabel
+        let label = rawLabel == "default" ? Loc.tr("codex.home.default", lang) : rawLabel
         if let plan = CodexProvider.displayPlan(account.planHint) {
             return "\(label) · \(plan)"
         }
         return label
+    }
+
+    private func codexAccountTooltip(_ account: CodexAccount) -> String? {
+        var parts: [String] = []
+        if let email = account.email, !email.isEmpty {
+            parts.append(email)
+        }
+        let shortHome = (account.homePath as NSString).abbreviatingWithTildeInPath
+        if !account.alternateHomePaths.isEmpty {
+            let alts = account.alternateHomePaths
+                .map { ($0 as NSString).abbreviatingWithTildeInPath }
+                .joined(separator: ", ")
+            parts.append("\(shortHome) (\(alts))")
+        } else {
+            parts.append(shortHome)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private func geminiAccountTitle(_ account: GeminiAccount) -> String {

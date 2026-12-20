@@ -75,6 +75,7 @@ enum CodexProvider {
         var effectiveUserId: String? { idUserId ?? accessUserId }
         var effectiveSub: String? { idSub ?? accessSub }
         var effectiveEmail: String? { idEmail ?? accessEmail }
+        var effectiveSeatIdentity: String? { effectiveUserId ?? effectiveSub ?? effectiveEmail }
     }
 
     private static func extractAccountClaims(_ tokens: [String: Any]) -> AccountClaims {
@@ -307,25 +308,77 @@ enum CodexProvider {
 
     // MARK: - Multi-account discovery
 
+    private struct DiscoveredHome {
+        var account: CodexAccount
+        var tokens: [String: Any]
+        var claims: AccountClaims
+    }
+
+    private static func canMergeDiscoveredHomes(_ lhs: DiscoveredHome, _ rhs: DiscoveredHome) -> Bool {
+        let lhsHasSeat = lhs.claims.effectiveSeatIdentity != nil
+        let rhsHasSeat = rhs.claims.effectiveSeatIdentity != nil
+        guard lhsHasSeat == rhsHasSeat else { return false }
+        return isSameAccount(lhs.tokens, rhs.tokens)
+    }
+
     static func discover(homeDirectory: String = NSHomeDirectory(),
                          fileManager: FileManager = .default) -> CodexDiscovery {
         let root = URL(fileURLWithPath: homeDirectory, isDirectory: true)
         let defaultHome = root.appendingPathComponent(".codex", isDirectory: true)
-        var groups: [String: [CodexAccount]] = [:]
+        var groups: [[DiscoveredHome]] = []
 
         for home in candidateHomes(root: root, defaultHome: defaultHome, fileManager: fileManager) {
-            guard let account = readAccount(fromHome: home, defaultHome: defaultHome, fileManager: fileManager) else {
+            guard let discovered = readDiscoveredHome(fromHome: home, defaultHome: defaultHome, fileManager: fileManager) else {
                 continue
             }
-            groups[account.accountId, default: []].append(account)
+            if let idx = groups.firstIndex(where: { group in
+                group.contains { canMergeDiscoveredHomes($0, discovered) }
+            }) {
+                groups[idx].append(discovered)
+            } else {
+                groups.append([discovered])
+            }
         }
 
         var accounts: [CodexAccount] = []
         var skipped: [CodexSkippedHome] = []
-        for (_, group) in groups {
-            let canonical = pickCanonical(group)
+        for group in groups {
+            let groupAccounts = group.map(\.account)
+            var canonical = pickCanonical(groupAccounts)
+            if canonical.userId == nil {
+                canonical.userId = group.compactMap(\.claims.effectiveUserId).first
+            }
+            if canonical.email == nil {
+                canonical.email = groupAccounts.compactMap(\.email).first
+            }
+            if canonical.planHint == nil {
+                canonical.planHint = groupAccounts.compactMap(\.planHint).first
+            }
+            if canonical.seatIdentity == nil || canonical.userId != nil {
+                canonical.seatIdentity = canonical.userId
+                    ?? group.compactMap(\.claims.effectiveSub).first
+                    ?? canonical.email?.lowercased()
+                    ?? group.compactMap(\.claims.effectiveSeatIdentity).first
+            }
+            canonical.accountKey = CodexAccount.makeAccountKey(
+                accountId: canonical.accountId,
+                seatIdentity: canonical.seatIdentity
+            )
+
+            let duplicates = groupAccounts
+                .filter { $0.homePath != canonical.homePath }
+                .sorted { a, b in
+                    if a.lastRefresh != b.lastRefresh { return a.lastRefresh > b.lastRefresh }
+                    return a.homeLabel.localizedStandardCompare(b.homeLabel) == .orderedAscending
+                }
+            canonical.alternateHomePaths = duplicates.map(\.homePath)
+            if canonical.isDefault,
+               let namedAlias = duplicates.first(where: { !$0.isDefault && $0.homeLabel != "default" })?.homeLabel {
+                canonical.aliasLabel = namedAlias
+            }
+
             accounts.append(canonical)
-            for extra in group where extra.homePath != canonical.homePath {
+            for extra in groupAccounts where extra.homePath != canonical.homePath {
                 skipped.append(CodexSkippedHome(
                     homePath: extra.homePath,
                     homeLabel: extra.homeLabel,
@@ -333,8 +386,17 @@ enum CodexProvider {
                 ))
             }
         }
+
+        var keyCounts: [String: Int] = [:]
+        for a in accounts { keyCounts[a.accountKey, default: 0] += 1 }
+        for i in accounts.indices where (keyCounts[accounts[i].accountKey] ?? 0) > 1 {
+            accounts[i].accountKey = "\(accounts[i].accountKey):home-\(accounts[i].homeLabel)"
+        }
+
         accounts.sort { a, b in
             if a.isDefault != b.isDefault { return a.isDefault }
+            let cmp = a.displayLabel.localizedStandardCompare(b.displayLabel)
+            if cmp != .orderedSame { return cmp == .orderedAscending }
             return a.homeLabel.localizedStandardCompare(b.homeLabel) == .orderedAscending
         }
         skipped.sort { $0.homeLabel.localizedStandardCompare($1.homeLabel) == .orderedAscending }
@@ -359,14 +421,15 @@ enum CodexProvider {
     static func placeholder(_ account: CodexAccount) -> ProviderUsage {
         ProviderUsage(
             provider: .codex,
-            accountKey: account.accountId,
-            accountLabel: account.homeLabel,
+            accountKey: account.accountKey,
+            accountLabel: account.displayLabel,
             accountEmail: account.email,
             buckets: [],
             plan: displayPlan(account.planHint),
             planAccessory: nil,
             error: nil,
-            updatedAt: nil
+            updatedAt: nil,
+            isActiveAccount: account.isDefault
         )
     }
 
@@ -400,7 +463,7 @@ enum CodexProvider {
         return unique
     }
 
-    private static func readAccount(fromHome home: URL, defaultHome: URL, fileManager: FileManager) -> CodexAccount? {
+    private static func readDiscoveredHome(fromHome home: URL, defaultHome: URL, fileManager: FileManager) -> DiscoveredHome? {
         let path = home.appendingPathComponent("auth.json").path
         guard let data = fileManager.contents(atPath: path),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -408,23 +471,29 @@ enum CodexProvider {
         }
         let tokens = root["tokens"] as? [String: Any] ?? [:]
         guard tokens["access_token"] is String || tokens["refresh_token"] is String else { return nil }
+        let extracted = extractAccountClaims(tokens)
+        if let lia = extracted.idAccountId, let laa = extracted.accessAccountId, lia != laa {
+            return nil
+        }
         let claims = chatgptClaims(idToken: tokens["id_token"] as? String)
         let accessClaims = chatgptClaims(idToken: tokens["access_token"] as? String)
-        let accountId = nonEmptyTrimmed(tokens["account_id"])
-            ?? nonEmptyTrimmed(claims.accountId)
-            ?? nonEmptyTrimmed(accessClaims.accountId)
-        guard let accountId else { return nil }
+        guard let accountId = extracted.effectiveAccountId else { return nil }
 
         let isDefault = home.standardizedFileURL.path == defaultHome.standardizedFileURL.path
-        return CodexAccount(
+        let rawEmail = nonEmptyTrimmed(claims.email) ?? nonEmptyTrimmed(accessClaims.email)
+        let seatIdentity = extracted.effectiveSeatIdentity
+        let account = CodexAccount(
             accountId: accountId,
-            email: claims.email ?? accessClaims.email,
-            planHint: claims.plan ?? accessClaims.plan,
+            seatIdentity: seatIdentity,
+            userId: extracted.effectiveUserId,
+            email: rawEmail,
+            planHint: nonEmptyTrimmed(claims.plan) ?? nonEmptyTrimmed(accessClaims.plan),
             homePath: home.path,
             homeLabel: homeLabel(for: home, isDefault: isDefault),
             isDefault: isDefault,
             lastRefresh: Date.fromISO(root["last_refresh"] as? String) ?? .distantPast
         )
+        return DiscoveredHome(account: account, tokens: tokens, claims: extracted)
     }
 
     private static func pickCanonical(_ group: [CodexAccount]) -> CodexAccount {
@@ -497,6 +566,25 @@ enum CodexProvider {
         }
     }
 
+    private static func matchesAccountSeat(_ account: CodexAccount, loadedClaims: AccountClaims) -> Bool {
+        if !account.accountId.isEmpty {
+            guard loadedClaims.effectiveAccountId == account.accountId else { return false }
+        }
+        if let expectedUser = account.userId, let actualUser = loadedClaims.effectiveUserId,
+           expectedUser != actualUser {
+            return false
+        }
+        if let expectedEmail = account.email?.lowercased(), let actualEmail = loadedClaims.effectiveEmail,
+           expectedEmail != actualEmail {
+            return false
+        }
+        if let expectedSeat = account.seatIdentity, let actualSeat = loadedClaims.effectiveSeatIdentity,
+           account.userId == nil, account.email == nil, expectedSeat != actualSeat {
+            return false
+        }
+        return true
+    }
+
     static func fetch(
         account: CodexAccount,
         includeResetCredits: Bool = true,
@@ -504,18 +592,54 @@ enum CodexProvider {
         resetCreditsCaller: @escaping EndpointCaller = { token, accountId in try await callResetCredits(token, accountId) },
         postToken: @escaping TokenRequester = { url, headers, body in try await Net.postJSON(url, headers: headers, body: body) }
     ) async throws -> ProviderUsage {
-        let path = account.authPath
+        do {
+            return try await fetchFromAuthPath(
+                account: account,
+                authPath: account.authPath,
+                includeResetCredits: includeResetCredits,
+                usageCaller: usageCaller,
+                resetCreditsCaller: resetCreditsCaller,
+                postToken: postToken
+            )
+        } catch let primaryError as ProviderError {
+            let canRescue: Bool
+            switch primaryError {
+            case .tokenExpired, .noCredentials:
+                canRescue = !account.alternateHomePaths.isEmpty
+            default:
+                canRescue = false
+            }
+            guard canRescue else { throw primaryError }
+            for altHome in account.alternateHomePaths {
+                let altAuthPath = (altHome as NSString).appendingPathComponent("auth.json")
+                if let rescued = try? await fetchFromAuthPath(
+                    account: account,
+                    authPath: altAuthPath,
+                    includeResetCredits: includeResetCredits,
+                    usageCaller: usageCaller,
+                    resetCreditsCaller: resetCreditsCaller,
+                    postToken: postToken
+                ) {
+                    return rescued
+                }
+            }
+            throw primaryError
+        }
+    }
+
+    private static func fetchFromAuthPath(
+        account: CodexAccount,
+        authPath path: String,
+        includeResetCredits: Bool,
+        usageCaller: @escaping EndpointCaller,
+        resetCreditsCaller: @escaping EndpointCaller,
+        postToken: @escaping TokenRequester
+    ) async throws -> ProviderUsage {
         var auth = try await BlockingDiscovery.runThrowing { try loadAuth(path: path) }
         let loadedClaims = extractAccountClaims(auth.tokens)
-        if !account.accountId.isEmpty {
-            guard loadedClaims.effectiveAccountId == account.accountId,
-                  isSameAccount(auth.tokens, auth.tokens) else {
-                throw ProviderError.tokenExpired
-            }
-        } else {
-            guard isSameAccount(auth.tokens, auth.tokens) else {
-                throw ProviderError.tokenExpired
-            }
+        guard matchesAccountSeat(account, loadedClaims: loadedClaims),
+              isSameAccount(auth.tokens, auth.tokens) else {
+            throw ProviderError.tokenExpired
         }
         var token = (auth.tokens["access_token"] as? String) ?? ""
         let accountId = loadedClaims.explicitAccountId ?? (account.accountId.isEmpty ? (loadedClaims.effectiveAccountId ?? "") : account.accountId)
@@ -572,9 +696,10 @@ enum CodexProvider {
         guard code == 200 else { throw ProviderError.http(code) }
 
         var usage = try parseUsageResponse(body)
-        usage.accountKey = account.accountId
-        usage.accountLabel = account.homeLabel
-        usage.accountEmail = account.email
+        usage.accountKey = account.accountKey
+        usage.accountLabel = account.displayLabel
+        usage.accountEmail = account.email ?? usage.accountEmail
+        usage.isActiveAccount = account.isDefault
         if usage.plan == nil {
             usage.plan = displayPlan(account.planHint)
         }
@@ -645,6 +770,7 @@ enum CodexProvider {
 
         return ProviderUsage(
             provider: .codex,
+            accountEmail: nonEmptyTrimmed(obj["email"]),
             buckets: buckets,
             plan: displayPlan(obj["plan_type"] as? String),
             planAccessory: accessory,
