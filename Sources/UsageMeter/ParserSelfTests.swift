@@ -15,6 +15,7 @@ enum ParserSelfTests {
         try testCodexAccountDiscovery()
         try testGeminiAccountDiscovery()
         try testGeminiAiswAdvancedDiscoveryAndFormats()
+        try testGeminiUnifiedSessionSelectionAndDiscovery()
         try testAiswSwitchValidationAndRunner()
         try testAiswWatcherDebounceAndCleanup()
         try testGeminiModelsParsing()
@@ -33,6 +34,7 @@ enum ParserSelfTests {
             "✓ Codex multi-account discovery",
             "✓ Gemini aisw profile discovery",
             "✓ Gemini aisw config/hex/jetski/live union & dedupe",
+            "✓ Gemini unified vs legacy session selection & isolation",
             "✓ Gemini aisw switch validation & process runner",
             "✓ AiswWatcher debounce, re-arm & FD cleanup",
             "✓ Gemini parser fixture",
@@ -706,6 +708,134 @@ enum ParserSelfTests {
                    "aiswFile must win canonical over jetskiStandalone")
     }
 
+    private static func testGeminiUnifiedSessionSelectionAndDiscovery() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("um-agy-unified-\(UUID().uuidString)", isDirectory: true)
+        let geminiDir = root.appendingPathComponent(".gemini", isDirectory: true)
+        let agyCliDir = geminiDir.appendingPathComponent("antigravity-cli", isDirectory: true)
+        try fm.createDirectory(at: agyCliDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        func makeTokenData(email: String, tag: String) throws -> Data {
+            let obj: [String: Any] = [
+                "id_token_email": email,
+                "token": [
+                    "access_token": "at-\(tag)",
+                    "refresh_token": "rt-\(tag)",
+                    "expiry": "2099-01-01T00:00:00Z",
+                ],
+            ]
+            return try JSONSerialization.data(withJSONObject: obj)
+        }
+
+        let legacyCliFile = agyCliDir.appendingPathComponent("antigravity-oauth-token")
+        let unifiedCliFile = agyCliDir.appendingPathComponent("antigravity-oauth-token-unified")
+        let legacyJetskiFile = geminiDir.appendingPathComponent("jetski-standalone-oauth-token")
+        let unifiedJetskiFile = geminiDir.appendingPathComponent("jetski-standalone-oauth-token-unified")
+        let markerURL = geminiDir.appendingPathComponent(GeminiProvider.unifiedSessionMarkerName)
+
+        try makeTokenData(email: "legacy-cli@example.com", tag: "lcli").write(to: legacyCliFile)
+        try makeTokenData(email: "unified-cli@example.com", tag: "ucli").write(to: unifiedCliFile)
+
+        // 1) Without marker file: always legacy, even if AGY_UNIFIED_LOGIN=true
+        try expect(!GeminiProvider.isUnifiedSessionActive(homeDirectory: root.path, environment: [:], fileManager: fm),
+                   "missing marker must select legacy session")
+        try expect(!GeminiProvider.isUnifiedSessionActive(homeDirectory: root.path, environment: ["AGY_UNIFIED_LOGIN": "true"], fileManager: fm),
+                   "AGY_UNIFIED_LOGIN=true without marker must still select legacy session")
+        try expect(GeminiProvider.activeLiveKeychainAccount(homeDirectory: root.path, environment: [:], fileManager: fm) == "antigravity",
+                   "legacy keychain account must be 'antigravity'")
+
+        let legacyDiscovery = GeminiProvider.discover(
+            homeDirectory: root.path,
+            includeLiveKeychain: false,
+            includeSystemKeyring: false,
+            livePayloadOverride: (email: "live-legacy@example.com", expiry: nil, hasRefresh: true),
+            environment: [:],
+            fileManager: fm
+        )
+        try expect(legacyDiscovery.accounts.map(\.accountKey) == ["live-legacy@example.com", "legacy-cli@example.com"],
+                   "legacy session must ignore unified token files: \(legacyDiscovery.accounts.map(\.accountKey))")
+        let legacyLive = legacyDiscovery.accounts.first { $0.source == .liveKeychain }
+        try expect(legacyLive?.secretPath == "keychain://gemini/antigravity",
+                   "legacy live secretPath mismatch: \(legacyLive?.secretPath ?? "nil")")
+
+        // 2) Directory or symlink at marker path must be rejected (fail-closed to legacy)
+        try fm.createDirectory(at: markerURL, withIntermediateDirectories: true)
+        try expect(!GeminiProvider.isUnifiedSessionActive(homeDirectory: root.path, environment: [:], fileManager: fm),
+                   "directory marker must be rejected")
+        try fm.removeItem(at: markerURL)
+
+        let outsideTarget = root.appendingPathComponent("fake-marker")
+        try Data().write(to: outsideTarget)
+        try fm.createSymbolicLink(at: markerURL, withDestinationURL: outsideTarget)
+        try expect(!GeminiProvider.isUnifiedSessionActive(homeDirectory: root.path, environment: [:], fileManager: fm),
+                   "symlink marker must be rejected")
+        try fm.removeItem(at: markerURL)
+
+        // 3) Regular 0-byte marker file activates unified session by default and for truthy flags
+        try Data().write(to: markerURL)
+        for flag in ["", "true", "1", "on", "  TRUE  "] {
+            let env = flag.isEmpty ? [String: String]() : ["AGY_UNIFIED_LOGIN": flag]
+            try expect(GeminiProvider.isUnifiedSessionActive(homeDirectory: root.path, environment: env, fileManager: fm),
+                       "marker with flag '\(flag)' must select unified session")
+            try expect(GeminiProvider.activeLiveKeychainAccount(homeDirectory: root.path, environment: env, fileManager: fm) == "antigravity-unified",
+                       "unified keychain account must be 'antigravity-unified'")
+        }
+        for disabledFlag in ["false", "0", "off"] {
+            let env = ["AGY_UNIFIED_LOGIN": disabledFlag]
+            try expect(!GeminiProvider.isUnifiedSessionActive(homeDirectory: root.path, environment: env, fileManager: fm),
+                       "explicit AGY_UNIFIED_LOGIN='\(disabledFlag)' must select legacy session")
+            try expect(GeminiProvider.activeLiveKeychainAccount(homeDirectory: root.path, environment: env, fileManager: fm) == "antigravity",
+                       "disabled unified flag must revert to 'antigravity'")
+        }
+
+        // 4) Unified discovery reads only unified token files and never falls back to stale legacy files
+        try makeTokenData(email: "legacy-jetski@example.com", tag: "ljetski").write(to: legacyJetskiFile)
+        let unifiedDiscovery = GeminiProvider.discover(
+            homeDirectory: root.path,
+            includeLiveKeychain: false,
+            includeSystemKeyring: false,
+            livePayloadOverride: (email: "live-unified@example.com", expiry: nil, hasRefresh: true),
+            environment: [:],
+            fileManager: fm
+        )
+        try expect(unifiedDiscovery.accounts.map(\.accountKey) == ["live-unified@example.com", "unified-cli@example.com"],
+                   "unified session must isolate from legacy token files: \(unifiedDiscovery.accounts.map(\.accountKey))")
+        let unifiedLive = unifiedDiscovery.accounts.first { $0.source == .liveKeychain }
+        try expect(unifiedLive?.secretPath == "keychain://gemini/antigravity-unified",
+                   "unified live secretPath mismatch: \(unifiedLive?.secretPath ?? "nil")")
+
+        // 5) Explicit AGY_UNIFIED_LOGIN=false with marker present switches back to legacy files & keychain slot
+        let forcedLegacy = GeminiProvider.discover(
+            homeDirectory: root.path,
+            includeLiveKeychain: false,
+            includeSystemKeyring: false,
+            livePayloadOverride: (email: "live-forced@example.com", expiry: nil, hasRefresh: true),
+            environment: ["AGY_UNIFIED_LOGIN": "false"],
+            fileManager: fm
+        )
+        try expect(forcedLegacy.accounts.contains { $0.accountKey == "legacy-cli@example.com" },
+                   "forced legacy must read legacy CLI token file")
+        try expect(!forcedLegacy.accounts.contains { $0.accountKey == "unified-cli@example.com" },
+                   "forced legacy must ignore unified CLI token file")
+        try expect(forcedLegacy.accounts.first { $0.source == .liveKeychain }?.secretPath == "keychain://gemini/antigravity",
+                   "forced legacy must use 'keychain://gemini/antigravity'")
+
+        // 6) Symlinked unified token file must be rejected
+        try fm.removeItem(at: unifiedCliFile)
+        try fm.createSymbolicLink(at: unifiedCliFile, withDestinationURL: legacyCliFile)
+        try makeTokenData(email: "unified-jetski@example.com", tag: "ujetski").write(to: unifiedJetskiFile)
+        let symlinkSafeDiscovery = GeminiProvider.discover(
+            homeDirectory: root.path,
+            includeLiveKeychain: false,
+            includeSystemKeyring: false,
+            environment: [:],
+            fileManager: fm
+        )
+        try expect(symlinkSafeDiscovery.accounts.map(\.accountKey) == ["unified-jetski@example.com"],
+                   "symlinked token file must be rejected while valid unified jetski file is accepted: \(symlinkSafeDiscovery.accounts.map(\.accountKey))")
+    }
+
     private static func testAiswSwitchValidationAndRunner() throws {
         try expect(GeminiProvider.isValidAiswProfileName("profile12345"), "alphanumeric profile name valid")
         try expect(GeminiProvider.isValidAiswProfileName("work_1-test"), "underscore/hyphen profile name valid")
@@ -1001,6 +1131,57 @@ enum ParserSelfTests {
                    "Gemini models fallback keys: \(fallback.buckets.map(\.key))")
         try expect(Int(fallback.buckets[0].usedPercent.rounded()) == 75, "fallback gemini %")
         try expect(Int(fallback.buckets[1].usedPercent.rounded()) == 60, "fallback partner %")
+
+        // AICode routing: X-Aicode-Account-Track header & fetchQuotaStatus quotaSummary/refreshWindowLabel schema
+        let defaultHdrs = GeminiProvider.authHeaders("tok-1")
+        try expect(defaultHdrs["X-Aicode-Account-Track"] == "consumer",
+                   "default X-Aicode-Account-Track must be 'consumer'")
+        try expect(defaultHdrs["User-Agent"]?.contains("auth_method=consumer") == true,
+                   "default User-Agent must include auth_method=consumer")
+        let oauthFallbackHdrs = GeminiProvider.authHeaders("tok-2", authMethod: "o_auth")
+        try expect(oauthFallbackHdrs["X-Aicode-Account-Track"] == "consumer",
+                   "aisw 'o_auth' authMethod must normalize to 'consumer'")
+        let bizHdrs = GeminiProvider.authHeaders("tok-3", authMethod: "business")
+        try expect(bizHdrs["X-Aicode-Account-Track"] == "business",
+                   "explicit business track must be preserved")
+        try expect(bizHdrs["User-Agent"]?.contains("auth_method=business") == true,
+                   "business User-Agent must include auth_method=business")
+
+        let credData = Data("""
+        {"auth_method":"consumer","id_token_email":"u@example.com","token":{"access_token":"at","refresh_token":"rt"}}
+        """.utf8)
+        let decodedPayload = try GeminiProvider.decodeAntigravityPayload(credData)
+        try expect(decodedPayload.creds.authMethod == "consumer", "decodeAntigravityPayload must capture auth_method")
+
+        let aicodeQuotaStatus = Data("""
+        {
+          "quotaSummary": {
+            "groups": [
+              {
+                "displayName": "Gemini Models",
+                "buckets": [
+                  {"bucketId": "gemini-weekly", "refreshWindowLabel": "weekly", "remainingFraction": 0.82, "resetTime": "2026-12-27T01:08:43Z"},
+                  {"bucketId": "gemini-5h", "refreshWindowLabel": "5h", "remainingFraction": 0.36, "resetTime": "2026-12-20T15:10:15Z"}
+                ]
+              },
+              {
+                "displayName": "Claude and GPT models",
+                "buckets": [
+                  {"bucketId": "3p-weekly", "refreshWindowLabel": "weekly", "remainingFraction": 0.14, "resetTime": "2026-12-20T13:37:44Z"},
+                  {"bucketId": "3p-5h", "refreshWindowLabel": "5h", "remainingFraction": 1.0}
+                ]
+              }
+            ]
+          }
+        }
+        """.utf8)
+        let aicodeUsage = try GeminiProvider.parseQuotaSummaryResponse(aicodeQuotaStatus)
+        try expect(aicodeUsage.buckets.map(\.key) == ["gemini.week", "gemini.5h", "partner.week", "partner.5h"],
+                   "AICode fetchQuotaStatus keys mismatch: \(aicodeUsage.buckets.map(\.key))")
+        try expect(Int(aicodeUsage.buckets[0].usedPercent.rounded()) == 18, "AICode Gemini week used%")
+        try expect(Int(aicodeUsage.buckets[1].usedPercent.rounded()) == 64, "AICode Gemini 5h used%")
+        try expect(Int(aicodeUsage.buckets[2].usedPercent.rounded()) == 86, "AICode Partner week used%")
+        try expect(Int(aicodeUsage.buckets[3].usedPercent.rounded()) == 0, "AICode Partner 5h used%")
     }
 
     private static func testGrokBillingParsing() throws {

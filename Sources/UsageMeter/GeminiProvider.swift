@@ -5,9 +5,9 @@ import Darwin
 /// Gemini / Antigravity:讀 Antigravity 的 Google OAuth token（支援 go-keyring-base64 / go-keyring-encoded / 原始 JSON）。
 /// 探索並集包含：
 /// 1) aisw file profiles（`$AISW_HOME` 或 `~/.aisw` 下的 `profiles/antigravity/<name>/keyring-secret.json`）
-/// 2) `~/.gemini/jetski-standalone-oauth-token`（純讀檔）
+/// 2) 當前生效 session 對應的 standalone / CLI fallback OAuth token（純讀檔：legacy 為 `antigravity-oauth-token` / `jetski-standalone-oauth-token`，unified 為 `-unified` 後綴）
 /// 3) aisw `system_keyring` profiles（僅在使用者啟用 Keychain 讀取選項時，讀 `service="aisw", account="profile:agy:<name>"`）
-/// 4) 共用 Keychain `gemini/antigravity`（僅在使用者啟用 Keychain 讀取選項時納入並集／救援，附拒絕存取防連環彈窗守衛）
+/// 4) 共用 Keychain `gemini/antigravity` 或 `gemini/antigravity-unified`（依 `~/.gemini/antigravity-unified-session` 與 `AGY_UNIFIED_LOGIN` 嚴格擇一；僅在使用者啟用 Keychain 讀取選項時納入並集／救援，附拒絕存取防連環彈窗守衛）
 /// 依小寫 email 去重，續期只寫 UsageMeter 自己的 0600 檔案快取，絕不寫回 aisw 檔、jetski 檔或共用 Keychain。
 /// 優先 `v1internal:retrieveUserQuotaSummary`（官方 Model Quota：Gemini Models、Gemini 4 Argon、
 /// Claude and GPT models）；失敗再退回 `fetchAvailableModels` 依 modelProvider 歸池推斷。
@@ -19,12 +19,16 @@ enum GeminiProvider {
     // Antigravity 官方 UI 與 agy CLI 走 daily channel；stable host 的 Gemini 池會與官方不符
     //（3p 池兩邊一致，只有 Gemini 池不同），故跟官方用同一個 host。
     static let base = "https://daily-cloudcode-pa.googleapis.com"
-    // 2026-10-17 起，daily 的 retrieveUserQuotaSummary 依 User-Agent 的 subclient 過濾群組。
-    // 舊的 `antigravity/windows/amd64` 只回 Claude/GPT；`cli`（或 `hub`）才回 Gemini Models
-    // 與 Gemini 4 Argon。路徑裡要有 cli/hub，版本號本身不是門檻。
-    static let userAgent = "antigravity/cli/1.4.0 (aidev_client; os_type=darwin; arch=arm64)"
+    static let aicodeBase = "https://aicode.googleapis.com"
+    static let defaultAccountTrack = "consumer"
+    // 2026-10-17 起，daily 的 retrieveUserQuotaSummary 依 User-Agent 的 subclient 過濾群組；
+    // 2026-12 起，CCPA 路由至 AICode 的帳號還必須附帶 `X-Aicode-Account-Track`（如 `consumer`），
+    // 否則 `retrieveUserQuotaSummary` 只會回傳無時間窗的 `All Models` 佔位清單（remainingFraction 全為 1）。
+    static let userAgent = "antigravity/cli/1.6.1 (aidev_client; os_type=darwin; arch=arm64; auth_method=consumer)"
     static let keychainService = "gemini"
     static let keychainAccount = "antigravity"
+    static let unifiedKeychainAccount = "antigravity-unified"
+    static let unifiedSessionMarkerName = "antigravity-unified-session"
     static let aiswKeyringService = "aisw"
     /// 舊版曾把 token 放 Keychain（每次 refresh 易彈密碼）；改存 Application Support 檔案。
     static let cacheKeychainService = "com.mike.usagemeter.gemini"
@@ -36,6 +40,7 @@ enum GeminiProvider {
         var refreshToken: String?
         var expiry: Date?
         var email: String? = nil
+        var authMethod: String? = nil
     }
 
     struct AntigravityPayload {
@@ -48,6 +53,7 @@ enum GeminiProvider {
         var refreshToken: String?
         var expiry: String?
         var email: String? = nil
+        var authMethod: String? = nil
     }
 
     private struct AiswProfileConfig {
@@ -99,8 +105,9 @@ enum GeminiProvider {
     private static var projectIDs: [String: String] = [:]
     private static let liveProjectKey = "__live__"
     /// Session 內 Keychain 拒絕存取守衛與 mdat 內容快取，避免使用者點「允許（單次）」或拒絕後每輪重整反覆彈窗。
-    private static var liveKeychainDenied = false
-    private static var liveKeychainCache: KeychainCacheEntry?
+    private static var liveKeychainDeniedAccounts = Set<String>()
+    private static var liveKeychainSessionCanceled = false
+    private static var liveKeychainCache: [String: KeychainCacheEntry] = [:]
     private static var aiswKeyringDeniedAccounts = Set<String>()
     private static var aiswKeyringSessionCanceled = false
     private static var aiswKeyringCache: [String: KeychainCacheEntry] = [:]
@@ -126,6 +133,75 @@ enum GeminiProvider {
             .appendingPathComponent(".aisw", isDirectory: true)
     }
 
+    /// 依據 `~/.gemini/antigravity-unified-session` 一般檔案標記與 `AGY_UNIFIED_LOGIN` 判斷 `agy` 目前選用的 OAuth session。
+    /// 為避免跨帳號誤讀／污染，統一與舊版 session 嚴格擇一，絕不把未選用槽位當作 fallback。
+    static func isUnifiedSessionActive(
+        homeDirectory: String = NSHomeDirectory(),
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fileManager: FileManager = .default
+    ) -> Bool {
+        let markerPath = URL(fileURLWithPath: homeDirectory, isDirectory: true)
+            .appendingPathComponent(".gemini", isDirectory: true)
+            .appendingPathComponent(unifiedSessionMarkerName)
+            .path
+        guard (try? fileManager.attributesOfItem(atPath: markerPath)[.type] as? FileAttributeType) == .typeRegular else {
+            return false
+        }
+        let rawFlag = environment["AGY_UNIFIED_LOGIN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        switch rawFlag {
+        case "", "true", "1", "on":
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func activeLiveKeychainAccount(
+        homeDirectory: String = NSHomeDirectory(),
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fileManager: FileManager = .default
+    ) -> String {
+        isUnifiedSessionActive(
+            homeDirectory: homeDirectory,
+            environment: environment,
+            fileManager: fileManager
+        ) ? unifiedKeychainAccount : keychainAccount
+    }
+
+    static func activeStandaloneTokenFileURLs(
+        homeDirectory: String = NSHomeDirectory(),
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fileManager: FileManager = .default
+    ) -> [URL] {
+        let unified = isUnifiedSessionActive(
+            homeDirectory: homeDirectory,
+            environment: environment,
+            fileManager: fileManager
+        )
+        let geminiDir = URL(fileURLWithPath: homeDirectory, isDirectory: true)
+            .appendingPathComponent(".gemini", isDirectory: true)
+        let agyCliDir = geminiDir.appendingPathComponent("antigravity-cli", isDirectory: true)
+        if unified {
+            return [
+                agyCliDir.appendingPathComponent("antigravity-oauth-token-unified"),
+                geminiDir.appendingPathComponent("jetski-standalone-oauth-token-unified"),
+            ]
+        }
+        return [
+            agyCliDir.appendingPathComponent("antigravity-oauth-token"),
+            geminiDir.appendingPathComponent("jetski-standalone-oauth-token"),
+        ]
+    }
+
+    private static func liveKeychainAccount(fromSecretPath secretPath: String) -> String? {
+        let prefix = "keychain://\(keychainService)/"
+        guard secretPath.hasPrefix(prefix) else { return nil }
+        let acct = String(secretPath.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return acct.isEmpty ? nil : acct
+    }
+
     private static func isKeychainDenial(_ status: OSStatus) -> Bool {
         status == errSecUserCanceled
             || status == errSecAuthFailed
@@ -133,38 +209,42 @@ enum GeminiProvider {
             || status == errSecNoAccessForItem
     }
 
-    private static func readLiveKeychainData() -> (Data?, OSStatus) {
-        let (mdat, attrStatus) = Keychain.genericPasswordModificationDate(service: keychainService, account: keychainAccount)
+    private static func readLiveKeychainData(account: String? = nil) -> (data: Data?, status: OSStatus, account: String) {
+        let resolvedAccount = account ?? activeLiveKeychainAccount()
+        let (mdat, attrStatus) = Keychain.genericPasswordModificationDate(service: keychainService, account: resolvedAccount)
         if attrStatus == errSecItemNotFound {
             memLock.lock()
-            liveKeychainCache = nil
+            liveKeychainCache[resolvedAccount] = nil
             memLock.unlock()
-            return (nil, errSecItemNotFound)
+            return (nil, errSecItemNotFound, resolvedAccount)
         }
 
         memLock.lock()
-        if let mdat, let cached = liveKeychainCache, cached.mdat == mdat {
+        if let mdat, let cached = liveKeychainCache[resolvedAccount], cached.mdat == mdat {
             let data = cached.data
             memLock.unlock()
-            return (data, errSecSuccess)
+            return (data, errSecSuccess, resolvedAccount)
         }
-        let denied = liveKeychainDenied
+        let denied = liveKeychainSessionCanceled || liveKeychainDeniedAccounts.contains(resolvedAccount)
         memLock.unlock()
-        if denied { return (nil, errSecAuthFailed) }
+        if denied { return (nil, errSecAuthFailed, resolvedAccount) }
 
-        let (data, status) = Keychain.genericPasswordWithStatus(service: keychainService, account: keychainAccount)
+        let (data, status) = Keychain.genericPasswordWithStatus(service: keychainService, account: resolvedAccount)
         if status == errSecSuccess, let data {
             if let mdat {
                 memLock.lock()
-                liveKeychainCache = KeychainCacheEntry(mdat: mdat, data: data)
+                liveKeychainCache[resolvedAccount] = KeychainCacheEntry(mdat: mdat, data: data)
                 memLock.unlock()
             }
         } else if isKeychainDenial(status) {
             memLock.lock()
-            liveKeychainDenied = true
+            liveKeychainDeniedAccounts.insert(resolvedAccount)
+            if status == errSecUserCanceled || status == errSecInteractionNotAllowed {
+                liveKeychainSessionCanceled = true
+            }
             memLock.unlock()
         }
-        return (data, status)
+        return (data, status, resolvedAccount)
     }
 
     private static func readAiswKeyringData(profileName: String) -> (Data?, OSStatus) {
@@ -207,16 +287,17 @@ enum GeminiProvider {
 
     static func resetLiveKeychainDenialGuard() {
         memLock.lock()
-        liveKeychainDenied = false
-        liveKeychainCache = nil
+        liveKeychainDeniedAccounts.removeAll()
+        liveKeychainSessionCanceled = false
+        liveKeychainCache.removeAll()
         memLock.unlock()
     }
 
-    /// 讀 Antigravity 的 keychain（附 session 拒絕守衛）。診斷或無快取時用；一般流程請走 loadCreds()。
-    static func loadCredsFromKeychain() throws -> Creds {
-        let (data, _) = readLiveKeychainData()
+    /// 讀 Antigravity 的 keychain（依 unified/legacy session 自動選取槽位，附 session 拒絕守衛）。診斷或無快取時用；一般流程請走 loadCreds()。
+    static func loadCredsFromKeychain(account: String? = nil) throws -> Creds {
+        let (data, _, resolvedAccount) = readLiveKeychainData(account: account)
         guard let data else {
-            throw ProviderError.noCredentials("Keychain『gemini/antigravity』(需允許存取)")
+            throw ProviderError.noCredentials("Keychain『\(keychainService)/\(resolvedAccount)』(需允許存取)")
         }
         return try decodeAntigravityCreds(data)
     }
@@ -260,17 +341,20 @@ enum GeminiProvider {
         guard let cached = try? JSONDecoder().decode(CachedCreds.self, from: data),
               !cached.accessToken.isEmpty else { return nil }
         let trimmedEmail = cached.email?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedAuthMethod = cached.authMethod?.trimmingCharacters(in: .whitespacesAndNewlines)
         return Creds(accessToken: cached.accessToken,
                      refreshToken: cached.refreshToken,
                      expiry: Date.fromISO(cached.expiry),
-                     email: (trimmedEmail?.isEmpty == false) ? trimmedEmail : nil)
+                     email: (trimmedEmail?.isEmpty == false) ? trimmedEmail : nil,
+                     authMethod: (trimmedAuthMethod?.isEmpty == false) ? trimmedAuthMethod : nil)
     }
 
     private static func saveCredsToCache(_ creds: Creds) {
         let cached = CachedCreds(accessToken: creds.accessToken,
                                  refreshToken: creds.refreshToken,
                                  expiry: creds.expiry.map { Date.toISOString($0) },
-                                 email: creds.email)
+                                 email: creds.email,
+                                 authMethod: creds.authMethod)
         guard let data = try? JSONEncoder().encode(cached) else { return }
         AppSupportCache.writeData(data, name: credsFileName)
         // 清掉舊 keychain 快取，避免之後再被讀到而彈窗
@@ -361,11 +445,14 @@ enum GeminiProvider {
         let rawEmail = (obj["id_token_email"] as? String) ?? (obj["email"] as? String)
         let email = rawEmail?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedEmail = (email?.isEmpty == false) ? email : nil
+        let rawAuthMethod = (obj["auth_method"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedAuthMethod = (rawAuthMethod?.isEmpty == false) ? rawAuthMethod : nil
         return AntigravityPayload(
             creds: Creds(accessToken: access,
                          refreshToken: refresh,
                          expiry: Date.fromISO(tok["expiry"] as? String),
-                         email: normalizedEmail),
+                         email: normalizedEmail,
+                         authMethod: normalizedAuthMethod),
             email: normalizedEmail
         )
     }
@@ -380,9 +467,9 @@ enum GeminiProvider {
         includeLiveKeychain: Bool = false,
         includeSystemKeyring: Bool = false,
         livePayloadOverride: (email: String?, expiry: Date?, hasRefresh: Bool)? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
         fileManager: FileManager = .default
     ) -> GeminiDiscovery {
-        let homeURL = URL(fileURLWithPath: homeDirectory, isDirectory: true)
         let aiswHome = resolveAiswHome(homeDirectory: homeDirectory, aiswHomeOverride: aiswHomeOverride)
         let profilesRoot = aiswHome
             .appendingPathComponent("profiles", isDirectory: true)
@@ -476,17 +563,22 @@ enum GeminiProvider {
             }
         }
 
-        // (c) ~/.gemini/jetski-standalone-oauth-token（純讀檔）
-        let jetskiURL = homeURL
-            .appendingPathComponent(".gemini", isDirectory: true)
-            .appendingPathComponent("jetski-standalone-oauth-token")
-        if let jetskiData = fileManager.contents(atPath: jetskiURL.path),
-           let payload = try? decodeAntigravityPayload(jetskiData) {
+        // (c) 依當前生效的 unified / legacy session 掃描對應的 standalone / CLI fallback OAuth token（純讀檔，不讀未選用槽位）
+        for standaloneURL in activeStandaloneTokenFileURLs(
+            homeDirectory: homeDirectory,
+            environment: environment,
+            fileManager: fileManager
+        ) {
+            guard (try? fileManager.attributesOfItem(atPath: standaloneURL.path)[.type] as? FileAttributeType) == .typeRegular,
+                  let standaloneData = fileManager.contents(atPath: standaloneURL.path),
+                  let payload = try? decodeAntigravityPayload(standaloneData) else {
+                continue
+            }
             let hasRefresh = payload.creds.refreshToken?.isEmpty == false
             if hasRefresh || !payload.creds.accessToken.isEmpty {
                 let email = payload.email
                 let key = email?.lowercased() ?? "standalone"
-                let modified = (try? fileManager.attributesOfItem(atPath: jetskiURL.path)[.modificationDate] as? Date) ?? .distantPast
+                let modified = (try? fileManager.attributesOfItem(atPath: standaloneURL.path)[.modificationDate] as? Date) ?? .distantPast
                 addCandidate(GeminiAccount(
                     accountKey: key,
                     email: email,
@@ -494,7 +586,7 @@ enum GeminiProvider {
                     displayLabel: "standalone",
                     aiswProfileName: nil,
                     source: .jetskiStandalone,
-                    secretPath: jetskiURL.path,
+                    secretPath: standaloneURL.path,
                     isActive: false,
                     isLiveActive: false,
                     secretModified: modified
@@ -502,7 +594,12 @@ enum GeminiProvider {
             }
         }
 
-        // (d) Live Keychain `gemini/antigravity`（或測試注入 livePayloadOverride）
+        // (d) Live Keychain `gemini/antigravity` 或 `gemini/antigravity-unified`（或測試注入 livePayloadOverride）
+        let activeLiveAccount = activeLiveKeychainAccount(
+            homeDirectory: homeDirectory,
+            environment: environment,
+            fileManager: fileManager
+        )
         var liveEmail: String? = nil
         var hasLiveCandidate = false
         if let override = livePayloadOverride {
@@ -510,7 +607,7 @@ enum GeminiProvider {
             liveEmail = (trimmed?.isEmpty == false) ? trimmed : nil
             hasLiveCandidate = true
         } else if includeLiveKeychain {
-            let (data, _) = readLiveKeychainData()
+            let (data, _, _) = readLiveKeychainData(account: activeLiveAccount)
             if let data, let payload = try? decodeAntigravityPayload(data) {
                 let hasRefresh = payload.creds.refreshToken?.isEmpty == false
                 if hasRefresh || !payload.creds.accessToken.isEmpty {
@@ -529,7 +626,7 @@ enum GeminiProvider {
                 displayLabel: "live",
                 aiswProfileName: nil,
                 source: .liveKeychain,
-                secretPath: "keychain://\(keychainService)/\(keychainAccount)",
+                secretPath: "keychain://\(keychainService)/\(activeLiveAccount)",
                 isActive: false,
                 isLiveActive: true,
                 secretModified: .distantPast
@@ -665,7 +762,8 @@ enum GeminiProvider {
                account.email == nil || cached.email?.lowercased() == account.email?.lowercased() {
                 return (cached.email ?? account.email, cached.hasRefresh, cached.expiry)
             }
-            let (data, _) = readLiveKeychainData()
+            let targetAccount = liveKeychainAccount(fromSecretPath: account.secretPath)
+            let (data, _, _) = readLiveKeychainData(account: targetAccount)
             guard let data, let payload = try? decodeAntigravityPayload(data) else { return nil }
             let hasRefresh = payload.creds.refreshToken?.isEmpty == false
             return (payload.email ?? account.email, hasRefresh, payload.creds.expiry)
@@ -1038,7 +1136,8 @@ enum GeminiProvider {
         let cached = CachedCreds(accessToken: creds.accessToken,
                                  refreshToken: creds.refreshToken,
                                  expiry: creds.expiry.map { Date.toISOString($0) },
-                                 email: creds.email ?? emailFallback)
+                                 email: creds.email ?? emailFallback,
+                                 authMethod: creds.authMethod)
         guard let data = try? JSONEncoder().encode(cached) else { return }
         AppSupportCache.writeData(data, name: accountCacheFile(accountKey))
     }
@@ -1058,7 +1157,7 @@ enum GeminiProvider {
             }
             return try decodeAntigravityCreds(data)
         case .liveKeychain:
-            return try loadCredsFromKeychain()
+            return try loadCredsFromKeychain(account: liveKeychainAccount(fromSecretPath: account.secretPath))
         }
     }
 
@@ -1068,11 +1167,14 @@ enum GeminiProvider {
         switch account.source {
         case .aiswFile, .jetskiStandalone:
             let snapshot = try loadSnapshot(account)
-            if let cached = readAccountCache(account.accountKey),
+            if var cached = readAccountCache(account.accountKey),
                cached.refreshToken == snapshot.refreshToken,
                let cachedExp = cached.expiry, cachedExp > Date().addingTimeInterval(60) {
                 if let snapExp = snapshot.expiry, snapExp > cachedExp {
                     return snapshot
+                }
+                if cached.authMethod == nil {
+                    cached.authMethod = snapshot.authMethod
                 }
                 return cached
             }
@@ -1179,9 +1281,9 @@ enum GeminiProvider {
     /// agy 可能已把某個帳號的新 token 輪替進共用 Keychain（即使目前不是 aisw active profile）。
     /// 只要 email 嚴格相符且未被 session 拒絕存取，就從 live Keychain 救援（只寫自家快取）。
     private static func rescueFromLiveKeychain(matching account: GeminiAccount) async throws -> Creds {
-        let (data, _) = readLiveKeychainData()
+        let (data, _, liveAccount) = readLiveKeychainData()
         guard let data else {
-            throw ProviderError.noCredentials("Keychain『gemini/antigravity』(需允許存取)")
+            throw ProviderError.noCredentials("Keychain『\(keychainService)/\(liveAccount)』(需允許存取)")
         }
         let payload = try decodeAntigravityPayload(data)
         guard let want = account.email?.lowercased(), !want.isEmpty,
@@ -1290,13 +1392,31 @@ enum GeminiProvider {
         // 其他(網路/逾時/5xx)往外丟 → 本輪視為暫時失敗,下輪重試,不碰 keychain
     }
 
-    static func authHeaders(_ token: String) -> [String: String] {
-        ["Authorization": "Bearer \(token)", "User-Agent": userAgent]
+    static func normalizedAccountTrack(_ authMethod: String?) -> String {
+        let trimmed = authMethod?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let lower = trimmed.lowercased()
+        if trimmed.isEmpty || lower == "o_auth" || lower == "oauth" {
+            return defaultAccountTrack
+        }
+        return trimmed
     }
 
-    static func loadProjectID(_ token: String) async throws -> String {
+    static func userAgent(for track: String) -> String {
+        "antigravity/cli/1.6.1 (aidev_client; os_type=darwin; arch=arm64; auth_method=\(track))"
+    }
+
+    static func authHeaders(_ token: String, authMethod: String? = nil) -> [String: String] {
+        let track = normalizedAccountTrack(authMethod)
+        return [
+            "Authorization": "Bearer \(token)",
+            "User-Agent": userAgent(for: track),
+            "X-Aicode-Account-Track": track,
+        ]
+    }
+
+    static func loadProjectID(_ token: String, authMethod: String? = nil) async throws -> String {
         let (code, body) = try await Net.postJSON("\(base)/v1internal:loadCodeAssist",
-                                                  headers: authHeaders(token),
+                                                  headers: authHeaders(token, authMethod: authMethod),
                                                   body: ["metadata": ["ideType": "ANTIGRAVITY"]])
         guard code == 200, let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
             return ""
@@ -1387,22 +1507,27 @@ enum GeminiProvider {
         var creds = try await load(false)
 
         func callSummary() async throws -> (Int, Data) {
-            // 空 body 即可；與官方 Model Quota 同源
+            // 空 body + X-Aicode-Account-Track 即可；與官方 Model Quota 同源
             try await Net.postJSON("\(base)/v1internal:retrieveUserQuotaSummary",
-                                   headers: authHeaders(creds.accessToken),
+                                   headers: authHeaders(creds.accessToken, authMethod: creds.authMethod),
                                    body: [:])
+        }
+
+        func callAICodeQuotaStatus() async throws -> (Int, Data) {
+            try await Net.get("\(aicodeBase)/v1alpha:fetchQuotaStatus",
+                              headers: authHeaders(creds.accessToken, authMethod: creds.authMethod))
         }
 
         func callModels() async throws -> (Int, Data) {
             var pid = projectID(for: projectKey)
-            if pid.isEmpty { pid = (try? await loadProjectID(creds.accessToken)) ?? "" }
+            if pid.isEmpty { pid = (try? await loadProjectID(creds.accessToken, authMethod: creds.authMethod)) ?? "" }
             setProjectID(pid, for: projectKey)
             return try await Net.postJSON("\(base)/v1internal:fetchAvailableModels",
-                                          headers: authHeaders(creds.accessToken),
+                                          headers: authHeaders(creds.accessToken, authMethod: creds.authMethod),
                                           body: pid.isEmpty ? [:] : ["project": pid])
         }
 
-        // 1) 優先完整四窗 summary
+        // 1) 優先完整四窗 summary（CCPA retrieveUserQuotaSummary）
         var (code, body) = try await callSummary()
         if code == 401 {
             creds = try await load(true)
@@ -1413,7 +1538,15 @@ enum GeminiProvider {
             return usage
         }
 
-        // 2) 退回 models（通常只有 5h 池，無週）
+        // 2) 次選 AICode 原生 fetchQuotaStatus（回傳包裝於 quotaSummary.groups，含 refreshWindowLabel）
+        if let (aiCode, aiBody) = try? await callAICodeQuotaStatus() {
+            if aiCode == 429 { throw ProviderError.rateLimited }
+            if aiCode == 200, let usage = try? parseQuotaSummaryResponse(aiBody), !usage.buckets.isEmpty {
+                return usage
+            }
+        }
+
+        // 3) 退回 models（通常只有 5h 池，無週）
         (code, body) = try await callModels()
         if code == 401 {
             creds = try await load(true)
@@ -1424,11 +1557,14 @@ enum GeminiProvider {
         return try parseModelsResponse(body)
     }
 
-    /// 官方 `retrieveUserQuotaSummary`：groups = Gemini Models / Claude and GPT models，
-    /// 各含 weekly + 5h bucket（remainingFraction 為「剩餘」比例）。
+    /// 官方 `retrieveUserQuotaSummary`（頂層 `groups`）或 AICode `fetchQuotaStatus`（包裝於 `quotaSummary.groups`）：
+    /// groups = Gemini Models / Claude and GPT models，各含 weekly + 5h bucket（remainingFraction 為「剩餘」比例）。
     static func parseQuotaSummaryResponse(_ data: Data) throws -> ProviderUsage {
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let groups = obj["groups"] as? [[String: Any]], !groups.isEmpty else {
+        guard let rootObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw ProviderError.apiChanged("Gemini retrieveUserQuotaSummary 不是有效 JSON。")
+        }
+        let summaryObj = (rootObj["quotaSummary"] as? [String: Any]) ?? rootObj
+        guard let groups = summaryObj["groups"] as? [[String: Any]], !groups.isEmpty else {
             throw ProviderError.apiChanged("Gemini retrieveUserQuotaSummary 缺少 groups。")
         }
 
@@ -1544,9 +1680,9 @@ enum GeminiProvider {
         return nil
     }
 
-    /// summary bucket → window key（5h / week）。
+    /// summary bucket → window key（5h / week）。支援 CCPA `window` 與 AICode `refreshWindowLabel`。
     private static func windowKeyFromBucket(_ raw: [String: Any]) -> String? {
-        if let w = (raw["window"] as? String)?.lowercased() {
+        if let w = ((raw["window"] as? String) ?? (raw["refreshWindowLabel"] as? String))?.lowercased() {
             if w == "5h" || w.contains("hour") || w.contains("5") { return "5h" }
             if w.contains("week") { return "week" }
         }
