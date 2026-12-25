@@ -50,9 +50,11 @@ jobs:
         env:
           GEMINI_CLIENT_ID: ${{ secrets.GEMINI_CLIENT_ID }}
           GEMINI_CLIENT_SECRET: ${{ secrets.GEMINI_CLIENT_SECRET }}
+          GEMINI_UNIFIED_CLIENT_ID: ${{ secrets.GEMINI_UNIFIED_CLIENT_ID }}
+          GEMINI_UNIFIED_CLIENT_SECRET: ${{ secrets.GEMINI_UNIFIED_CLIENT_SECRET }}
         run: |
           set -euo pipefail
-          if [ -n "${GEMINI_CLIENT_ID:-}" ] && [ -n "${GEMINI_CLIENT_SECRET:-}" ]; then
+          if { [ -n "${GEMINI_CLIENT_ID:-}" ] && [ -n "${GEMINI_CLIENT_SECRET:-}" ]; } || { [ -n "${GEMINI_UNIFIED_CLIENT_ID:-}" ] && [ -n "${GEMINI_UNIFIED_CLIENT_SECRET:-}" ]; }; then
             python3 - <<'PY'
           import os, pathlib
 
@@ -77,18 +79,34 @@ jobs:
               out.append('"')
               return "".join(out)
 
-          cid = swift_literal(os.environ["GEMINI_CLIENT_ID"])
-          csec = swift_literal(os.environ["GEMINI_CLIENT_SECRET"])
+          raw_cid = os.environ.get("GEMINI_CLIENT_ID") or ""
+          raw_csec = os.environ.get("GEMINI_CLIENT_SECRET") or ""
+          if not (raw_cid and raw_csec):
+              raw_cid = "YOUR_ANTIGRAVITY_OAUTH_CLIENT_ID.apps.googleusercontent.com"
+              raw_csec = "YOUR_ANTIGRAVITY_OAUTH_CLIENT_SECRET"
+
+          raw_ucid = os.environ.get("GEMINI_UNIFIED_CLIENT_ID") or ""
+          raw_ucsec = os.environ.get("GEMINI_UNIFIED_CLIENT_SECRET") or ""
+          if not (raw_ucid and raw_ucsec):
+              raw_ucid = "YOUR_ANTIGRAVITY_UNIFIED_OAUTH_CLIENT_ID.apps.googleusercontent.com"
+              raw_ucsec = "YOUR_ANTIGRAVITY_UNIFIED_OAUTH_CLIENT_SECRET"
+
+          cid = swift_literal(raw_cid)
+          csec = swift_literal(raw_csec)
+          ucid = swift_literal(raw_ucid)
+          ucsec = swift_literal(raw_ucsec)
           content = (
               "import Foundation\n"
               "enum Secrets {\n"
               f"    static let geminiClientID = {cid}\n"
               f"    static let geminiClientSecret = {csec}\n"
+              f"    static let geminiUnifiedClientID = {ucid}\n"
+              f"    static let geminiUnifiedClientSecret = {ucsec}\n"
               "}\n"
           )
           pathlib.Path("Sources/UsageMeter/Secrets.swift").write_text(content, encoding="utf-8")
           PY
-            echo "Injected Gemini OAuth client from secrets"
+            echo "Injected Gemini OAuth client(s) from secrets"
           else
             cp Secrets.example.swift Sources/UsageMeter/Secrets.swift
             echo "WARNING: Gemini secrets missing; using example placeholders"

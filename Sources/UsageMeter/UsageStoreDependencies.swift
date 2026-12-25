@@ -4,12 +4,13 @@ import Foundation
 /// Keychain, executable discovery or network access are required.
 struct UsageStoreDependencies {
     var codexDiscovery: @Sendable () -> CodexDiscovery
-    var geminiDiscovery: @Sendable (Bool) -> GeminiDiscovery
+    var geminiDiscovery: @Sendable (Bool, Bool) -> GeminiDiscovery
     var aiswAvailable: @Sendable () -> Bool
     var credentialAbsent: @Sendable (String) -> Bool
     var singleFetch: @Sendable (ProviderID) async throws -> ProviderUsage
     var codexFetch: @Sendable (CodexAccount, Bool) async throws -> ProviderUsage
-    var geminiFetch: @Sendable (GeminiAccount, Bool) async throws -> ProviderUsage
+    var geminiFetch: @Sendable (GeminiAccount, Bool, Bool) async throws -> ProviderUsage
+    var geminiSwitch: @Sendable (String, Bool) async throws -> Void = { _, _ in }
     var now: @Sendable () -> Date = { Date() }
     var sleepUntil: @Sendable (Date) async throws -> Void = { fireDate in
         let delay = fireDate.timeIntervalSinceNow
@@ -20,7 +21,7 @@ struct UsageStoreDependencies {
 
     static var live: Self {
         Self(codexDiscovery: { CodexProvider.discover() },
-             geminiDiscovery: { GeminiProvider.discoverForApp(includeSystemKeyring: $0) },
+             geminiDiscovery: { GeminiProvider.discoverForApp(includeSystemKeyring: $0, isolateCliSlot: $1) },
              aiswAvailable: { GeminiProvider.isAiswInstalled() },
              credentialAbsent: { path in
                  guard path.hasPrefix("/") else { return false }
@@ -36,17 +37,19 @@ struct UsageStoreDependencies {
              },
              singleFetch: { try await fetchProvider($0) },
              codexFetch: { try await CodexProvider.fetch(account: $0, includeResetCredits: $1) },
-             geminiFetch: { try await GeminiProvider.fetch(account: $0, allowLiveKeychainRescue: $1) })
+             geminiFetch: { try await GeminiProvider.fetch(account: $0, allowLiveKeychainRescue: $1, isolateCliSlot: $2) },
+             geminiSwitch: { try await GeminiProvider.switchAiswProfile($0, isolateCliSlot: $1) })
     }
 
     static var offline: Self {
         Self(codexDiscovery: { CodexDiscovery(accounts: [], skipped: []) },
-             geminiDiscovery: { _ in GeminiDiscovery(accounts: [], skipped: []) },
+             geminiDiscovery: { _, _ in GeminiDiscovery(accounts: [], skipped: []) },
              aiswAvailable: { false },
              credentialAbsent: { _ in false },
              singleFetch: { _ in throw URLError(.notConnectedToInternet) },
              codexFetch: { _, _ in throw URLError(.notConnectedToInternet) },
-             geminiFetch: { _, _ in throw URLError(.notConnectedToInternet) })
+             geminiFetch: { _, _, _ in throw URLError(.notConnectedToInternet) },
+             geminiSwitch: { _, _ in })
     }
 }
 

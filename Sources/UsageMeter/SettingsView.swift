@@ -322,6 +322,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             compactCb.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             col.addArrangedSubview(compactCb)
 
+            let isolateCliRow = buildGeminiIsolateCliRow()
+            col.addArrangedSubview(isolateCliRow)
+            isolateCliRow.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true
+
             let keyringRow = buildGeminiKeyringRow()
             col.addArrangedSubview(keyringRow)
             keyringRow.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true
@@ -415,6 +419,29 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         box.widthAnchor.constraint(equalTo: parent.widthAnchor).isActive = true
     }
 
+    private func buildGeminiIsolateCliRow() -> NSView {
+        let cb = NSButton(
+            checkboxWithTitle: Loc.tr("gemini.cli.isolate", lang),
+            target: self,
+            action: #selector(geminiIsolateCliToggled)
+        )
+        cb.font = .systemFont(ofSize: 12)
+        cb.state = Prefs.shared.isolateGeminiCliSwitch ? .on : .off
+        cb.toolTip = Loc.tr("gemini.cli.isolate.tooltip", lang)
+        cb.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let infoBtn = makeInfoButton(
+            tooltip: Loc.tr("gemini.cli.isolate.tooltip", lang),
+            action: #selector(geminiIsolateCliInfoTapped)
+        )
+
+        let h = NSStackView(views: [cb, infoBtn])
+        h.orientation = .horizontal
+        h.spacing = 6
+        h.alignment = .centerY
+        return h
+    }
+
     private func buildGeminiKeyringRow() -> NSView {
         let keyringCb = NSButton(
             checkboxWithTitle: Loc.tr("gemini.keyring.read", lang),
@@ -426,6 +453,19 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         keyringCb.toolTip = Loc.tr("gemini.keyring.tooltip", lang)
         keyringCb.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
+        let infoBtn = makeInfoButton(
+            tooltip: Loc.tr("gemini.keyring.tooltip", lang),
+            action: #selector(geminiKeyringInfoTapped)
+        )
+
+        let h = NSStackView(views: [keyringCb, infoBtn])
+        h.orientation = .horizontal
+        h.spacing = 6
+        h.alignment = .centerY
+        return h
+    }
+
+    private func makeInfoButton(tooltip: String, action: Selector) -> NSButton {
         let infoBtn = NSButton()
         let img = NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)
         let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)
@@ -434,16 +474,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         infoBtn.imagePosition = .imageOnly
         infoBtn.contentTintColor = .secondaryLabelColor
         infoBtn.target = self
-        infoBtn.action = #selector(geminiKeyringInfoTapped)
-        infoBtn.toolTip = Loc.tr("gemini.keyring.tooltip", lang)
+        infoBtn.action = action
+        infoBtn.toolTip = tooltip
         infoBtn.setContentHuggingPriority(.required, for: .horizontal)
         infoBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        let h = NSStackView(views: [keyringCb, infoBtn])
-        h.orientation = .horizontal
-        h.spacing = 6
-        h.alignment = .centerY
-        return h
+        return infoBtn
     }
 
     private func buildVersionFooter() -> NSView {
@@ -696,13 +731,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         AppUpdater.shared.checkForUpdates()
     }
 
-    @objc private func geminiKeyringInfoTapped(_ sender: NSButton) {
+    private func showInfoPopover(text: String, from sender: NSButton) {
         infoPopover?.performClose(nil)
         let pop = NSPopover()
         pop.behavior = .transient
         let vc = NSViewController()
         let wrap = NSView()
-        let tf = NSTextField(wrappingLabelWithString: Loc.tr("gemini.keyring.tooltip", lang))
+        let tf = NSTextField(wrappingLabelWithString: text)
         tf.font = .systemFont(ofSize: 11.5)
         tf.textColor = .labelColor
         tf.preferredMaxLayoutWidth = 260
@@ -718,6 +753,14 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         pop.contentViewController = vc
         pop.show(relativeTo: sender.bounds, of: sender, preferredEdge: .maxY)
         infoPopover = pop
+    }
+
+    @objc private func geminiIsolateCliInfoTapped(_ sender: NSButton) {
+        showInfoPopover(text: Loc.tr("gemini.cli.isolate.tooltip", lang), from: sender)
+    }
+
+    @objc private func geminiKeyringInfoTapped(_ sender: NSButton) {
+        showInfoPopover(text: Loc.tr("gemini.keyring.tooltip", lang), from: sender)
     }
 
     @objc private func languageChanged(_ sender: NSPopUpButton) {
@@ -781,6 +824,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
     @objc private func geminiCompactIdleToggled(_ sender: NSButton) {
         Prefs.shared.compactIdleGeminiCards = (sender.state == .on)
+    }
+    @objc private func geminiIsolateCliToggled(_ sender: NSButton) {
+        Prefs.shared.isolateGeminiCliSwitch = (sender.state == .on)
+        GeminiProvider.resetLiveKeychainDenialGuard()
+        store.providerSettingsChanged(.gemini)
     }
     @objc private func geminiKeyringToggled(_ sender: NSButton) {
         Prefs.shared.readAiswKeyringProfiles = (sender.state == .on)

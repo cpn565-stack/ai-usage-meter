@@ -22,7 +22,8 @@ if CommandLine.arguments.contains("--refresh-claude") {
 
 // `--diagnose`:只讀檢查本機憑證狀態,不打 API、不刷新、不寫回。
 if CommandLine.arguments.contains("--diagnose") || CommandLine.arguments.contains("--check") {
-    for line in Diagnostics.runReadOnly() { print(line) }
+    let isolateCliSlot = MainActor.assumeIsolated { Prefs.shared.isolateGeminiCliSwitch }
+    for line in Diagnostics.runReadOnly(isolateGeminiCliSlot: isolateCliSlot) { print(line) }
     exit(0)
 }
 
@@ -172,8 +173,10 @@ if CommandLine.arguments.contains("--once") {
                 let multi = usages.filter { !$0.accountKey.isEmpty }.count > 1
                 for u in usages { await printUsage(u, multiCodex: multi) }
             } else if p == .gemini {
-                let readKeyring = await MainActor.run { Prefs.shared.readAiswKeyringProfiles }
-                let usages = await GeminiProvider.fetchAll(includeSystemKeyring: readKeyring)
+                let (readKeyring, isolateCliSlot) = await MainActor.run {
+                    (Prefs.shared.readAiswKeyringProfiles, Prefs.shared.isolateGeminiCliSwitch)
+                }
+                let usages = await GeminiProvider.fetchAll(includeSystemKeyring: readKeyring, isolateCliSlot: isolateCliSlot)
                 let visible: [ProviderUsage]
                 if includeDisabled {
                     visible = usages

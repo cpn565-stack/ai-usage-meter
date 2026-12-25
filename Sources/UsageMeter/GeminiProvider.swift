@@ -12,10 +12,38 @@ import Darwin
 /// 優先 `v1internal:retrieveUserQuotaSummary`（官方 Model Quota：Gemini Models、Gemini 4 Argon、
 /// Claude and GPT models）；失敗再退回 `fetchAvailableModels` 依 modelProvider 歸池推斷。
 enum GeminiProvider {
-    // Antigravity 的公開 OAuth client(由社群逆向 opencode-antigravity-auth 取得)。
+    // Antigravity 的公開 OAuth client(包含舊版桌面 client 與 agy 1.5.30+ Unified Session client)。
     // 實際值放在不進版控的 Secrets.swift(見 Secrets.example.swift)。
     static let clientID = Secrets.geminiClientID
     static let clientSecret = Secrets.geminiClientSecret
+    static let unifiedClientID = Secrets.geminiUnifiedClientID
+    static let unifiedClientSecret = Secrets.geminiUnifiedClientSecret
+
+    struct OAuthClient: Equatable, Sendable {
+        var clientID: String
+        var clientSecret: String
+        var isUnified: Bool
+
+        var isConfigured: Bool {
+            let cid = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sec = clientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !cid.isEmpty && !sec.isEmpty && !cid.contains("YOUR_") && !sec.contains("YOUR_")
+        }
+    }
+
+    struct OAuthRefreshOutcome: Equatable, Sendable {
+        var accessToken: String
+        var expiry: Date?
+        var usedUnifiedClient: Bool
+    }
+
+    static var legacyOAuthClient: OAuthClient {
+        OAuthClient(clientID: clientID, clientSecret: clientSecret, isUnified: false)
+    }
+
+    static var unifiedOAuthClient: OAuthClient {
+        OAuthClient(clientID: unifiedClientID, clientSecret: unifiedClientSecret, isUnified: true)
+    }
     // Antigravity 官方 UI 與 agy CLI 走 daily channel；stable host 的 Gemini 池會與官方不符
     //（3p 池兩邊一致，只有 Gemini 池不同），故跟官方用同一個 host。
     static let base = "https://daily-cloudcode-pa.googleapis.com"
@@ -41,6 +69,7 @@ enum GeminiProvider {
         var expiry: Date?
         var email: String? = nil
         var authMethod: String? = nil
+        var isUnified: Bool? = nil
     }
 
     struct AntigravityPayload {
@@ -54,6 +83,7 @@ enum GeminiProvider {
         var expiry: String?
         var email: String? = nil
         var authMethod: String? = nil
+        var isUnified: Bool? = nil
     }
 
     private struct AiswProfileConfig {
@@ -131,6 +161,18 @@ enum GeminiProvider {
         }
         return URL(fileURLWithPath: homeDirectory, isDirectory: true)
             .appendingPathComponent(".aisw", isDirectory: true)
+    }
+
+    /// 依設定組出給 Antigravity / aisw 使用的環境變數。
+    /// 啟用 `isolateCliSlot` 時會強制設 `AGY_UNIFIED_LOGIN=0`，使 `aisw` 與即時槽位偵測僅作用於舊槽位 `gemini/antigravity`，不碰桌面版的 `antigravity-unified`。
+    static func effectiveEnvironment(
+        base: [String: String] = ProcessInfo.processInfo.environment,
+        isolateCliSlot: Bool = false
+    ) -> [String: String] {
+        guard isolateCliSlot else { return base }
+        var env = base
+        env["AGY_UNIFIED_LOGIN"] = "0"
+        return env
     }
 
     /// 依據 `~/.gemini/antigravity-unified-session` 一般檔案標記與 `AGY_UNIFIED_LOGIN` 判斷 `agy` 目前選用的 OAuth session。
@@ -293,13 +335,24 @@ enum GeminiProvider {
         memLock.unlock()
     }
 
+    static func secretPathImpliesUnified(_ secretPath: String) -> Bool {
+        if secretPath == "keychain://\(keychainService)/\(unifiedKeychainAccount)" {
+            return true
+        }
+        return (secretPath as NSString).lastPathComponent.hasSuffix("-unified")
+    }
+
     /// 讀 Antigravity 的 keychain（依 unified/legacy session 自動選取槽位，附 session 拒絕守衛）。診斷或無快取時用；一般流程請走 loadCreds()。
     static func loadCredsFromKeychain(account: String? = nil) throws -> Creds {
         let (data, _, resolvedAccount) = readLiveKeychainData(account: account)
         guard let data else {
             throw ProviderError.noCredentials("Keychain『\(keychainService)/\(resolvedAccount)』(需允許存取)")
         }
-        return try decodeAntigravityCreds(data)
+        var creds = try decodeAntigravityCreds(data)
+        if creds.isUnified == nil && resolvedAccount == unifiedKeychainAccount {
+            creds.isUnified = true
+        }
+        return creds
     }
 
     /// 僅讀本機檔案快取（不碰 Keychain），供 `--diagnose` 使用。
@@ -312,9 +365,10 @@ enum GeminiProvider {
         return (creds.email, hasRefresh, creds.expiry)
     }
 
-    private static func loadCreds() throws -> Creds {
+    private static func loadCreds(isolateCliSlot: Bool = false) throws -> Creds {
         if let creds = loadCredsFromCache() { return creds }
-        let creds = try loadCredsFromKeychain()
+        let env = effectiveEnvironment(isolateCliSlot: isolateCliSlot)
+        let creds = try loadCredsFromKeychain(account: activeLiveKeychainAccount(environment: env))
         saveCredsToCache(creds)
         return creds
     }
@@ -346,7 +400,8 @@ enum GeminiProvider {
                      refreshToken: cached.refreshToken,
                      expiry: Date.fromISO(cached.expiry),
                      email: (trimmedEmail?.isEmpty == false) ? trimmedEmail : nil,
-                     authMethod: (trimmedAuthMethod?.isEmpty == false) ? trimmedAuthMethod : nil)
+                     authMethod: (trimmedAuthMethod?.isEmpty == false) ? trimmedAuthMethod : nil,
+                     isUnified: cached.isUnified)
     }
 
     private static func saveCredsToCache(_ creds: Creds) {
@@ -354,7 +409,8 @@ enum GeminiProvider {
                                  refreshToken: creds.refreshToken,
                                  expiry: creds.expiry.map { Date.toISOString($0) },
                                  email: creds.email,
-                                 authMethod: creds.authMethod)
+                                 authMethod: creds.authMethod,
+                                 isUnified: creds.isUnified)
         guard let data = try? JSONEncoder().encode(cached) else { return }
         AppSupportCache.writeData(data, name: credsFileName)
         // 清掉舊 keychain 快取，避免之後再被讀到而彈窗
@@ -431,6 +487,20 @@ enum GeminiProvider {
         try decodeAntigravityPayload(data).creds
     }
 
+    private static func parseJSONBool(_ raw: Any?) -> Bool? {
+        if let num = raw as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() {
+            return num.boolValue
+        }
+        if let s = (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            switch s {
+            case "true": return true
+            case "false": return false
+            default: return nil
+            }
+        }
+        return nil
+    }
+
     static func decodeAntigravityPayload(_ data: Data) throws -> AntigravityPayload {
         let jsonData = try extractAntigravityJSONData(data)
         guard let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
@@ -447,12 +517,14 @@ enum GeminiProvider {
         let normalizedEmail = (email?.isEmpty == false) ? email : nil
         let rawAuthMethod = (obj["auth_method"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedAuthMethod = (rawAuthMethod?.isEmpty == false) ? rawAuthMethod : nil
+        let isUnified = parseJSONBool(obj["unified"])
         return AntigravityPayload(
             creds: Creds(accessToken: access,
                          refreshToken: refresh,
                          expiry: Date.fromISO(tok["expiry"] as? String),
                          email: normalizedEmail,
-                         authMethod: normalizedAuthMethod),
+                         authMethod: normalizedAuthMethod,
+                         isUnified: isUnified),
             email: normalizedEmail
         )
     }
@@ -694,11 +766,12 @@ enum GeminiProvider {
         )
     }
 
-    static func discoverForApp(includeSystemKeyring: Bool) -> GeminiDiscovery {
+    static func discoverForApp(includeSystemKeyring: Bool, isolateCliSlot: Bool = false) -> GeminiDiscovery {
         discover(
             aiswHomeOverride: ProcessInfo.processInfo.environment["AISW_HOME"],
             includeLiveKeychain: includeSystemKeyring,
-            includeSystemKeyring: includeSystemKeyring
+            includeSystemKeyring: includeSystemKeyring,
+            environment: effectiveEnvironment(isolateCliSlot: isolateCliSlot)
         )
     }
 
@@ -907,10 +980,15 @@ enum GeminiProvider {
         }
     }
 
-    static func switchAiswProfile(_ profileName: String, aiswHomeOverride: String? = nil) async throws {
+    static func switchAiswProfile(
+        _ profileName: String,
+        aiswHomeOverride: String? = nil,
+        isolateCliSlot: Bool = false
+    ) async throws {
         try await runAiswSwitch(
             profileName: profileName,
             aiswHomeOverride: aiswHomeOverride,
+            isolateCliSlot: isolateCliSlot,
             binaryPath: nil,
             timeoutSeconds: 10
         )
@@ -919,6 +997,8 @@ enum GeminiProvider {
     static func runAiswSwitch(
         profileName: String,
         aiswHomeOverride: String? = nil,
+        isolateCliSlot: Bool = false,
+        baseEnvironment: [String: String] = ProcessInfo.processInfo.environment,
         binaryPath: String? = nil,
         timeoutSeconds: TimeInterval = 10
     ) async throws {
@@ -933,6 +1013,7 @@ enum GeminiProvider {
             executablePath: bin,
             arguments: ["use", "antigravity", profileName, "--non-interactive", "--json"],
             aiswHomeOverride: aiswHomeOverride,
+            environment: effectiveEnvironment(base: baseEnvironment, isolateCliSlot: isolateCliSlot),
             timeoutSeconds: timeoutSeconds
         )
 
@@ -981,6 +1062,7 @@ enum GeminiProvider {
         executablePath: String,
         arguments: [String],
         aiswHomeOverride: String?,
+        environment: [String: String],
         timeoutSeconds: TimeInterval
     ) async throws -> (status: Int32, timedOut: Bool, stdout: Data, stderr: Data) {
         try await withCheckedThrowingContinuation { continuation in
@@ -991,7 +1073,7 @@ enum GeminiProvider {
                 process.arguments = arguments
                 process.standardInput = FileHandle.nullDevice
 
-                var env = ProcessInfo.processInfo.environment
+                var env = environment
                 if let override = aiswHomeOverride?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !override.isEmpty {
                     env["AISW_HOME"] = (override as NSString).expandingTildeInPath
@@ -1137,28 +1219,34 @@ enum GeminiProvider {
                                  refreshToken: creds.refreshToken,
                                  expiry: creds.expiry.map { Date.toISOString($0) },
                                  email: creds.email ?? emailFallback,
-                                 authMethod: creds.authMethod)
+                                 authMethod: creds.authMethod,
+                                 isUnified: creds.isUnified)
         guard let data = try? JSONEncoder().encode(cached) else { return }
         AppSupportCache.writeData(data, name: accountCacheFile(accountKey))
     }
 
     private static func loadSnapshot(_ account: GeminiAccount) throws -> Creds {
+        var creds: Creds
         switch account.source {
         case .aiswFile, .jetskiStandalone:
             guard let data = FileManager.default.contents(atPath: account.secretPath) else {
                 throw ProviderError.noCredentials(account.secretPath)
             }
-            return try decodeAntigravityCreds(data)
+            creds = try decodeAntigravityCreds(data)
         case .aiswKeyring:
             let name = account.aiswProfileName ?? account.profileName
             let (data, _) = readAiswKeyringData(profileName: name)
             guard let data else {
                 throw ProviderError.noCredentials("Keychain『\(aiswKeyringService)/\(aiswKeyringAccount(for: name))』(需允許存取)")
             }
-            return try decodeAntigravityCreds(data)
+            creds = try decodeAntigravityCreds(data)
         case .liveKeychain:
-            return try loadCredsFromKeychain(account: liveKeychainAccount(fromSecretPath: account.secretPath))
+            creds = try loadCredsFromKeychain(account: liveKeychainAccount(fromSecretPath: account.secretPath))
         }
+        if creds.isUnified == nil && secretPathImpliesUnified(account.secretPath) {
+            creds.isUnified = true
+        }
+        return creds
     }
 
     /// 檔案來源（aiswFile / jetskiStandalone）：比對檔案 refresh token 與自家快取，避免錯過外部更新。
@@ -1166,34 +1254,50 @@ enum GeminiProvider {
     private static func loadAccountCreds(_ account: GeminiAccount) throws -> Creds {
         switch account.source {
         case .aiswFile, .jetskiStandalone:
-            let snapshot = try loadSnapshot(account)
+            var snapshot = try loadSnapshot(account)
             if var cached = readAccountCache(account.accountKey),
-               cached.refreshToken == snapshot.refreshToken,
-               let cachedExp = cached.expiry, cachedExp > Date().addingTimeInterval(60) {
-                if let snapExp = snapshot.expiry, snapExp > cachedExp {
-                    return snapshot
+               cached.refreshToken == snapshot.refreshToken {
+                if snapshot.isUnified == nil {
+                    snapshot.isUnified = cached.isUnified
                 }
-                if cached.authMethod == nil {
-                    cached.authMethod = snapshot.authMethod
+                if let cachedExp = cached.expiry, cachedExp > Date().addingTimeInterval(60) {
+                    if let snapExp = snapshot.expiry, snapExp > cachedExp {
+                        return snapshot
+                    }
+                    if cached.authMethod == nil {
+                        cached.authMethod = snapshot.authMethod
+                    }
+                    if cached.isUnified == nil {
+                        cached.isUnified = snapshot.isUnified
+                    }
+                    return cached
                 }
-                return cached
             }
             return snapshot
         case .aiswKeyring:
-            if let cached = readAccountCache(account.accountKey) {
+            if var cached = readAccountCache(account.accountKey) {
+                if cached.isUnified == nil && secretPathImpliesUnified(account.secretPath) {
+                    cached.isUnified = true
+                }
                 let validAccess = cached.expiry.map { $0 > Date().addingTimeInterval(60) } ?? false
                 let hasRefresh = cached.refreshToken?.isEmpty == false
                 if validAccess || hasRefresh { return cached }
             }
             return try loadSnapshot(account)
         case .liveKeychain:
-            if let cached = readAccountCache(account.accountKey) {
+            if var cached = readAccountCache(account.accountKey) {
+                if cached.isUnified == nil && secretPathImpliesUnified(account.secretPath) {
+                    cached.isUnified = true
+                }
                 let validAccess = cached.expiry.map { $0 > Date().addingTimeInterval(60) } ?? false
                 let hasRefresh = cached.refreshToken?.isEmpty == false
                 if validAccess || hasRefresh { return cached }
             }
-            if let cached = loadCredsFromCache(),
+            if var cached = loadCredsFromCache(),
                account.email == nil || cached.email?.lowercased() == account.email?.lowercased() {
+                if cached.isUnified == nil && secretPathImpliesUnified(account.secretPath) {
+                    cached.isUnified = true
+                }
                 return cached
             }
             return try loadSnapshot(account)
@@ -1206,7 +1310,8 @@ enum GeminiProvider {
     static func ensureAccountCreds(
         _ account: GeminiAccount,
         forceRefresh: Bool = false,
-        allowLiveKeychainRescue: Bool = false
+        allowLiveKeychainRescue: Bool = false,
+        isolateCliSlot: Bool = false
     ) async throws -> Creds {
         let preLockToken = memoryCreds(account.accountKey)?.accessToken
         let gateKey = "gemini:acct:\(account.accountKey)"
@@ -1232,10 +1337,12 @@ enum GeminiProvider {
             }
             throw ProviderError.noCredentials(account.displayLabel)
         }
+        let prefersUnified = creds.isUnified ?? secretPathImpliesUnified(account.secretPath)
         do {
-            let (at, exp) = try await refresh(rt)
-            creds.accessToken = at
-            creds.expiry = exp
+            let outcome = try await refreshToken(rt, prefersUnified: prefersUnified)
+            creds.accessToken = outcome.accessToken
+            creds.expiry = outcome.expiry
+            creds.isUnified = outcome.usedUnifiedClient
             creds.email = creds.email ?? account.email
             storeMemory(account.accountKey, creds)
             saveAccountCache(creds, account.accountKey, emailFallback: account.email)
@@ -1254,11 +1361,13 @@ enum GeminiProvider {
                     return reread
                 }
                 if let rt2 = reread.refreshToken, !rt2.isEmpty, rt2 != rt {
+                    let rereadPrefersUnified = reread.isUnified ?? secretPathImpliesUnified(account.secretPath)
                     do {
-                        let (at, exp) = try await refresh(rt2)
+                        let outcome = try await refreshToken(rt2, prefersUnified: rereadPrefersUnified)
                         var updated = reread
-                        updated.accessToken = at
-                        updated.expiry = exp
+                        updated.accessToken = outcome.accessToken
+                        updated.expiry = outcome.expiry
+                        updated.isUnified = outcome.usedUnifiedClient
                         updated.email = updated.email ?? account.email
                         storeMemory(account.accountKey, updated)
                         saveAccountCache(updated, account.accountKey, emailFallback: account.email)
@@ -1271,7 +1380,7 @@ enum GeminiProvider {
 
             if allowLiveKeychainRescue,
                account.source != .liveKeychain,
-               let rescued = try? await rescueFromLiveKeychain(matching: account) {
+               let rescued = try? await rescueFromLiveKeychain(matching: account, isolateCliSlot: isolateCliSlot) {
                 return rescued
             }
             throw ProviderError.tokenExpired
@@ -1280,8 +1389,10 @@ enum GeminiProvider {
 
     /// agy 可能已把某個帳號的新 token 輪替進共用 Keychain（即使目前不是 aisw active profile）。
     /// 只要 email 嚴格相符且未被 session 拒絕存取，就從 live Keychain 救援（只寫自家快取）。
-    private static func rescueFromLiveKeychain(matching account: GeminiAccount) async throws -> Creds {
-        let (data, _, liveAccount) = readLiveKeychainData()
+    private static func rescueFromLiveKeychain(matching account: GeminiAccount, isolateCliSlot: Bool = false) async throws -> Creds {
+        let env = effectiveEnvironment(isolateCliSlot: isolateCliSlot)
+        let targetLiveAccount = activeLiveKeychainAccount(environment: env)
+        let (data, _, liveAccount) = readLiveKeychainData(account: targetLiveAccount)
         guard let data else {
             throw ProviderError.noCredentials("Keychain『\(keychainService)/\(liveAccount)』(需允許存取)")
         }
@@ -1292,36 +1403,96 @@ enum GeminiProvider {
             throw ProviderError.tokenExpired
         }
         var creds = payload.creds
+        if creds.isUnified == nil && liveAccount == unifiedKeychainAccount {
+            creds.isUnified = true
+        }
         if let exp = creds.expiry, exp > Date().addingTimeInterval(60) {
             storeMemory(account.accountKey, creds)
             saveAccountCache(creds, account.accountKey, emailFallback: account.email)
             return creds
         }
         guard let rt = creds.refreshToken, !rt.isEmpty else { throw ProviderError.tokenExpired }
-        let (at, exp) = try await refresh(rt)
-        creds.accessToken = at
-        creds.expiry = exp
+        let outcome = try await refreshToken(rt, prefersUnified: creds.isUnified ?? (liveAccount == unifiedKeychainAccount))
+        creds.accessToken = outcome.accessToken
+        creds.expiry = outcome.expiry
+        creds.isUnified = outcome.usedUnifiedClient
         creds.email = creds.email ?? account.email
         storeMemory(account.accountKey, creds)
         saveAccountCache(creds, account.accountKey, emailFallback: account.email)
         return creds
     }
 
-    /// 用 refresh token 換新 access token(走網路,不碰 keychain)。
-    static func refresh(_ refreshToken: String) async throws -> (String, Date?) {
-        let (code, body) = try await Net.postForm("https://oauth2.googleapis.com/token", form: [
-            "grant_type": "refresh_token",
-            "refresh_token": refreshToken,
-            "client_id": clientID,
-            "client_secret": clientSecret,
-        ])
-        guard code == 200,
+    static func oauthClientsForRefresh(
+        prefersUnified: Bool,
+        legacyClient: OAuthClient = legacyOAuthClient,
+        unifiedClient: OAuthClient = unifiedOAuthClient
+    ) -> [OAuthClient] {
+        let primary = prefersUnified ? unifiedClient : legacyClient
+        let alternate = prefersUnified ? legacyClient : unifiedClient
+        if !primary.isConfigured, alternate.isConfigured {
+            return [alternate]
+        }
+        if alternate.isConfigured, alternate.clientID != primary.clientID {
+            return [primary, alternate]
+        }
+        return [primary]
+    }
+
+    static func isUnauthorizedOAuthClientResponse(statusCode: Int, body: Data) -> Bool {
+        guard statusCode == 400 || statusCode == 401,
               let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-              let at = obj["access_token"] as? String else {
+              let err = (obj["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return false
+        }
+        return err == "unauthorized_client"
+    }
+
+    /// 用 refresh token 換新 access token（支援舊版與 Unified OAuth client，遇 `unauthorized_client` 自動切換一次，不碰 keychain）。
+    static func refreshToken(
+        _ refreshToken: String,
+        prefersUnified: Bool,
+        legacyClient: OAuthClient = legacyOAuthClient,
+        unifiedClient: OAuthClient = unifiedOAuthClient,
+        postForm: (_ urlString: String, _ form: [String: String]) async throws -> (Int, Data) = Net.postForm
+    ) async throws -> OAuthRefreshOutcome {
+        let candidates = oauthClientsForRefresh(
+            prefersUnified: prefersUnified,
+            legacyClient: legacyClient,
+            unifiedClient: unifiedClient
+        )
+        var lastStatus = 401
+        for (index, client) in candidates.enumerated() {
+            let (code, body) = try await postForm("https://oauth2.googleapis.com/token", [
+                "grant_type": "refresh_token",
+                "refresh_token": refreshToken,
+                "client_id": client.clientID,
+                "client_secret": client.clientSecret,
+            ])
+            if code == 200,
+               let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+               let at = obj["access_token"] as? String,
+               !at.isEmpty {
+                let expiresIn = number(obj["expires_in"]) ?? 3000
+                return OAuthRefreshOutcome(
+                    accessToken: at,
+                    expiry: Date().addingTimeInterval(expiresIn - 60),
+                    usedUnifiedClient: client.isUnified
+                )
+            }
+            lastStatus = code
+            let hasFallback = index + 1 < candidates.count
+            if hasFallback && isUnauthorizedOAuthClientResponse(statusCode: code, body: body) {
+                continue
+            }
             throw ProviderError.http(code)
         }
-        let expiresIn = number(obj["expires_in"]) ?? 3000
-        return (at, Date().addingTimeInterval(expiresIn - 60))
+        throw ProviderError.http(lastStatus)
+    }
+
+    /// 相容包裝：回傳 `(accessToken, expiry)`。
+    static func refresh(_ refreshToken: String, prefersUnified: Bool = false) async throws -> (String, Date?) {
+        let outcome = try await Self.refreshToken(refreshToken, prefersUnified: prefersUnified)
+        return (outcome.accessToken, outcome.expiry)
     }
 
     /// 取得可用 token:優先用記憶體快取;過期才用 refresh token 換新。
@@ -1330,12 +1501,13 @@ enum GeminiProvider {
     ///
     /// 若 refresh 失敗但 Antigravity keychain 內 access token 仍未過期,直接沿用,
     /// 避免 Secrets 暫錯或 Google 短暫拒絕時整段 Gemini 失敗。
-    static func ensureCreds(forceRefresh: Bool = false) async throws -> Creds {
+    static func ensureCreds(forceRefresh: Bool = false, isolateCliSlot: Bool = false) async throws -> Creds {
         let preLockToken = liveMemoryCreds()?.accessToken
         let gateKey = "gemini:__live__"
         await KeyedAsyncMutex.shared.lock(key: gateKey)
         defer { KeyedAsyncMutex.shared.unlock(key: gateKey) }
 
+        let env = effectiveEnvironment(isolateCliSlot: isolateCliSlot)
         var creds: Creds
         if let existing = liveMemoryCreds() {
             if let exp = existing.expiry, exp > Date().addingTimeInterval(60),
@@ -1344,23 +1516,25 @@ enum GeminiProvider {
             }
             creds = existing
         } else {
-            let loaded = try loadCreds()
+            let loaded = try loadCreds(isolateCliSlot: isolateCliSlot)
             setLiveMemoryCreds(loaded)
             creds = loaded
         }
         let needRefresh = forceRefresh || (creds.expiry.map { $0 <= Date().addingTimeInterval(60) } ?? true)
         guard needRefresh, let rt = creds.refreshToken else { return creds }
+        let prefersUnified = creds.isUnified ?? isUnifiedSessionActive(environment: env)
         do {
-            let (at, exp) = try await refresh(rt)
-            creds.accessToken = at
-            creds.expiry = exp
+            let outcome = try await refreshToken(rt, prefersUnified: prefersUnified)
+            creds.accessToken = outcome.accessToken
+            creds.expiry = outcome.expiry
+            creds.isUnified = outcome.usedUnifiedClient
             setLiveMemoryCreds(creds)
             saveCredsToCache(creds)
             return creds
         } catch ProviderError.http(let code) where code == 400 || code == 401 {
             // refresh 失敗 → 丟掉自家快取,重讀 Antigravity 最新 token
             invalidateCredsCache()
-            let fresh = try loadCredsFromKeychain()
+            let fresh = try loadCredsFromKeychain(account: activeLiveKeychainAccount(environment: env))
             // Antigravity 剛登入時 access 可能仍有效,先用它
             if !forceRefresh, let exp = fresh.expiry, exp > Date().addingTimeInterval(60) {
                 setLiveMemoryCreds(fresh)
@@ -1368,11 +1542,13 @@ enum GeminiProvider {
                 return fresh
             }
             if let rt2 = fresh.refreshToken {
+                let freshPrefersUnified = fresh.isUnified ?? isUnifiedSessionActive(environment: env)
                 do {
-                    let (at, exp) = try await refresh(rt2)
+                    let outcome = try await refreshToken(rt2, prefersUnified: freshPrefersUnified)
                     var updated = fresh
-                    updated.accessToken = at
-                    updated.expiry = exp
+                    updated.accessToken = outcome.accessToken
+                    updated.expiry = outcome.expiry
+                    updated.isUnified = outcome.usedUnifiedClient
                     setLiveMemoryCreds(updated)
                     saveCredsToCache(updated)
                     return updated
@@ -1435,11 +1611,12 @@ enum GeminiProvider {
     }
 
     static func fetchAll(accounts: [GeminiAccount]? = nil,
-                         includeSystemKeyring: Bool = false) async -> [ProviderUsage] {
-        let list = accounts ?? discoverForApp(includeSystemKeyring: includeSystemKeyring).accounts
+                         includeSystemKeyring: Bool = false,
+                         isolateCliSlot: Bool = false) async -> [ProviderUsage] {
+        let list = accounts ?? discoverForApp(includeSystemKeyring: includeSystemKeyring, isolateCliSlot: isolateCliSlot).accounts
         if list.isEmpty {
             do {
-                return [try await fetchLive()]
+                return [try await fetchLive(isolateCliSlot: isolateCliSlot)]
             } catch let error as ProviderError {
                 var empty = ProviderUsage.empty(.gemini)
                 empty.error = error.errorDescription
@@ -1456,7 +1633,7 @@ enum GeminiProvider {
             for (index, account) in list.enumerated() {
                 group.addTask {
                     do {
-                        return (index, try await fetch(account: account, allowLiveKeychainRescue: includeSystemKeyring))
+                        return (index, try await fetch(account: account, allowLiveKeychainRescue: includeSystemKeyring, isolateCliSlot: isolateCliSlot))
                     } catch let error as ProviderError {
                         return (index, failed(account: account, message: error.errorDescription ?? "\(error)"))
                     } catch {
@@ -1472,14 +1649,16 @@ enum GeminiProvider {
 
     static func fetch(
         account: GeminiAccount,
-        allowLiveKeychainRescue: Bool = false
+        allowLiveKeychainRescue: Bool = false,
+        isolateCliSlot: Bool = false
     ) async throws -> ProviderUsage {
         let usage = try await performFetch(
             load: { force in
                 try await ensureAccountCreds(
                     account,
                     forceRefresh: force,
-                    allowLiveKeychainRescue: allowLiveKeychainRescue
+                    allowLiveKeychainRescue: allowLiveKeychainRescue,
+                    isolateCliSlot: isolateCliSlot
                 )
             },
             projectKey: account.accountKey
@@ -1495,9 +1674,9 @@ enum GeminiProvider {
         return tagged
     }
 
-    private static func fetchLive() async throws -> ProviderUsage {
+    private static func fetchLive(isolateCliSlot: Bool = false) async throws -> ProviderUsage {
         try await performFetch(
-            load: { force in try await ensureCreds(forceRefresh: force) },
+            load: { force in try await ensureCreds(forceRefresh: force, isolateCliSlot: isolateCliSlot) },
             projectKey: liveProjectKey
         )
     }
@@ -1628,12 +1807,12 @@ enum GeminiProvider {
         return makeUsage(from: samples)
     }
 
-    /// 官方 UI 順序：每組先 Weekly 再 Five Hour；Gemini、Argon、Claude/GPT。
+    /// 與 Codex/Claude 卡片一致：每組先 Five Hour 再 Weekly；Gemini、Argon、Claude/GPT。
     private static func makeUsage(from samples: [String: (used: Double, reset: Date?)]) -> ProviderUsage {
         let preferredOrder = [
-            "gemini.week", "gemini.5h",
-            "argon.week", "argon.5h",
-            "partner.week", "partner.5h",
+            "gemini.5h", "gemini.week",
+            "argon.5h", "argon.week",
+            "partner.5h", "partner.week",
         ]
         var buckets: [UsageBucket] = []
         var emitted = Set<String>()

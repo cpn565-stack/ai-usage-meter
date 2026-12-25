@@ -16,6 +16,7 @@ enum ParserSelfTests {
         try testGeminiAccountDiscovery()
         try testGeminiAiswAdvancedDiscoveryAndFormats()
         try testGeminiUnifiedSessionSelectionAndDiscovery()
+        try testGeminiUnifiedOAuthClientRefresh()
         try testAiswSwitchValidationAndRunner()
         try testAiswWatcherDebounceAndCleanup()
         try testGeminiModelsParsing()
@@ -25,6 +26,7 @@ enum ParserSelfTests {
         try testAtomicSecureFileAndSymlinkSafety()
         try testStartupPermissionConvergenceAndBackups()
         try testClaudeRefreshTOCTOUAndMerge()
+        try testClaudeAcctPrefixAndEntrySelection()
         try testCodexConcurrentRefreshDedupAndRescue()
         try testConcurrentISO8601Formatting()
         return [
@@ -35,6 +37,7 @@ enum ParserSelfTests {
             "✓ Gemini aisw profile discovery",
             "✓ Gemini aisw config/hex/jetski/live union & dedupe",
             "✓ Gemini unified vs legacy session selection & isolation",
+            "✓ Gemini unified OAuth client selection & unauthorized_client fallback",
             "✓ Gemini aisw switch validation & process runner",
             "✓ AiswWatcher debounce, re-arm & FD cleanup",
             "✓ Gemini parser fixture",
@@ -44,6 +47,7 @@ enum ParserSelfTests {
             "✓ AtomicSecureFile permissions & symlink safety",
             "✓ Startup permission convergence & secure backups",
             "✓ Claude refresh TOCTOU & root JSON merge",
+            "✓ Claude acct-prefixed key client_id & user:profile selection",
             "✓ Codex concurrent refresh dedup & 400 rescue",
             "✓ N11: Thread-safe ISO8601DateFormatter cache (500 concurrent calls)",
         ]
@@ -789,6 +793,16 @@ enum ParserSelfTests {
                        "disabled unified flag must revert to 'antigravity'")
         }
 
+        // effectiveEnvironment(isolateCliSlot: true) must force AGY_UNIFIED_LOGIN=0 and legacy slot even when caller sets 1
+        let isolatedEnv = GeminiProvider.effectiveEnvironment(base: ["AGY_UNIFIED_LOGIN": "1"], isolateCliSlot: true)
+        try expect(isolatedEnv["AGY_UNIFIED_LOGIN"] == "0", "isolateCliSlot=true must force AGY_UNIFIED_LOGIN=0")
+        try expect(!GeminiProvider.isUnifiedSessionActive(homeDirectory: root.path, environment: isolatedEnv, fileManager: fm),
+                   "isolateCliSlot=true must select legacy session even with unified marker")
+        try expect(GeminiProvider.activeLiveKeychainAccount(homeDirectory: root.path, environment: isolatedEnv, fileManager: fm) == "antigravity",
+                   "isolateCliSlot=true must target legacy keychain slot 'antigravity'")
+        let preservedEnv = GeminiProvider.effectiveEnvironment(base: ["AGY_UNIFIED_LOGIN": "1"], isolateCliSlot: false)
+        try expect(preservedEnv["AGY_UNIFIED_LOGIN"] == "1", "isolateCliSlot=false must preserve caller AGY_UNIFIED_LOGIN")
+
         // 4) Unified discovery reads only unified token files and never falls back to stale legacy files
         try makeTokenData(email: "legacy-jetski@example.com", tag: "ljetski").write(to: legacyJetskiFile)
         let unifiedDiscovery = GeminiProvider.discover(
@@ -836,6 +850,135 @@ enum ParserSelfTests {
                    "symlinked token file must be rejected while valid unified jetski file is accepted: \(symlinkSafeDiscovery.accounts.map(\.accountKey))")
     }
 
+    private static func testGeminiUnifiedOAuthClientRefresh() throws {
+        // 1) decodeAntigravityPayload extracts strict JSON boolean `unified`
+        let unifiedTrue = try GeminiProvider.decodeAntigravityPayload(Data("""
+        {"auth_method":"consumer","id_token_email":"u@example.com","unified":true,"token":{"access_token":"at","refresh_token":"rt"}}
+        """.utf8))
+        try expect(unifiedTrue.creds.isUnified == true, "unified:true must decode to isUnified == true")
+
+        let unifiedFalse = try GeminiProvider.decodeAntigravityPayload(Data("""
+        {"id_token_email":"l@example.com","unified":false,"token":{"access_token":"at","refresh_token":"rt"}}
+        """.utf8))
+        try expect(unifiedFalse.creds.isUnified == false, "unified:false must decode to isUnified == false")
+
+        let unifiedOmitted = try GeminiProvider.decodeAntigravityPayload(Data("""
+        {"id_token_email":"o@example.com","token":{"access_token":"at","refresh_token":"rt"}}
+        """.utf8))
+        try expect(unifiedOmitted.creds.isUnified == nil, "omitted unified must decode to nil")
+
+        let unifiedNonBoolNumber = try GeminiProvider.decodeAntigravityPayload(Data("""
+        {"id_token_email":"n@example.com","unified":42,"token":{"access_token":"at","refresh_token":"rt"}}
+        """.utf8))
+        try expect(unifiedNonBoolNumber.creds.isUnified == nil, "numeric unified field must be rejected as nil")
+
+        // 2) secretPathImpliesUnified recognizes unified keychain slot and `-unified` token files only
+        try expect(GeminiProvider.secretPathImpliesUnified("keychain://gemini/antigravity-unified"),
+                   "unified keychain path must imply unified")
+        try expect(!GeminiProvider.secretPathImpliesUnified("keychain://gemini/antigravity"),
+                   "legacy keychain path must not imply unified")
+        try expect(GeminiProvider.secretPathImpliesUnified("/tmp/.gemini/antigravity-cli/antigravity-oauth-token-unified"),
+                   "CLI unified token path must imply unified")
+        try expect(GeminiProvider.secretPathImpliesUnified("/tmp/.gemini/jetski-standalone-oauth-token-unified"),
+                   "jetski unified token path must imply unified")
+        try expect(!GeminiProvider.secretPathImpliesUnified("/tmp/.gemini/jetski-standalone-oauth-token"),
+                   "legacy jetski token path must not imply unified")
+        try expect(!GeminiProvider.secretPathImpliesUnified("/tmp/.aisw/profiles/antigravity/cpn565/keyring-secret.json"),
+                   "generic aisw keyring-secret.json path must rely on JSON unified flag")
+
+        // 3) oauthClientsForRefresh ordering & placeholder filtering
+        let mockLegacy = GeminiProvider.OAuthClient(clientID: "mock-legacy-cid", clientSecret: "mock-legacy-sec", isUnified: false)
+        let mockUnified = GeminiProvider.OAuthClient(clientID: "mock-unified-cid", clientSecret: "mock-unified-sec", isUnified: true)
+        let placeholderUnified = GeminiProvider.OAuthClient(
+            clientID: "YOUR_ANTIGRAVITY_UNIFIED_OAUTH_CLIENT_ID.apps.googleusercontent.com",
+            clientSecret: "YOUR_ANTIGRAVITY_UNIFIED_OAUTH_CLIENT_SECRET",
+            isUnified: true
+        )
+        let placeholderLegacy = GeminiProvider.OAuthClient(
+            clientID: "YOUR_ANTIGRAVITY_OAUTH_CLIENT_ID.apps.googleusercontent.com",
+            clientSecret: "YOUR_ANTIGRAVITY_OAUTH_CLIENT_SECRET",
+            isUnified: false
+        )
+
+        try expect(GeminiProvider.oauthClientsForRefresh(prefersUnified: true, legacyClient: mockLegacy, unifiedClient: mockUnified) == [mockUnified, mockLegacy],
+                   "prefersUnified:true must order unified before legacy")
+        try expect(GeminiProvider.oauthClientsForRefresh(prefersUnified: false, legacyClient: mockLegacy, unifiedClient: mockUnified) == [mockLegacy, mockUnified],
+                   "prefersUnified:false must order legacy before unified")
+        try expect(GeminiProvider.oauthClientsForRefresh(prefersUnified: true, legacyClient: mockLegacy, unifiedClient: placeholderUnified) == [mockLegacy],
+                   "unconfigured unified placeholder must skip directly to configured legacy client")
+        try expect(GeminiProvider.oauthClientsForRefresh(prefersUnified: false, legacyClient: placeholderLegacy, unifiedClient: placeholderUnified) == [placeholderLegacy],
+                   "double-placeholder CI build must emit single primary candidate without duplicate retry")
+
+        // 4) Direct unified refresh succeeds in 1 POST
+        let unifiedCalls = LockedCounter()
+        let directUnified = try runAsync {
+            try await GeminiProvider.refreshToken(
+                "rt-unified",
+                prefersUnified: true,
+                legacyClient: mockLegacy,
+                unifiedClient: mockUnified,
+                postForm: { _, form in
+                    unifiedCalls.increment()
+                    guard form["client_id"] == "mock-unified-cid",
+                          form["client_secret"] == "mock-unified-sec" else {
+                        return (401, Data(#"{"error":"unauthorized_client"}"#.utf8))
+                    }
+                    return (200, Data(#"{"access_token":"at-new-unified","expires_in":3600}"#.utf8))
+                }
+            )
+        }
+        try expect(unifiedCalls.value == 1 && directUnified.accessToken == "at-new-unified" && directUnified.usedUnifiedClient,
+                   "direct unified refresh must succeed on 1st call and report usedUnifiedClient=true")
+
+        // 5) Fallback on HTTP 401 unauthorized_client (e.g. untagged unified token tried against legacy first)
+        let fallbackCalls = LockedCounter()
+        let rescuedUnified = try runAsync {
+            try await GeminiProvider.refreshToken(
+                "rt-untagged-unified",
+                prefersUnified: false,
+                legacyClient: mockLegacy,
+                unifiedClient: mockUnified,
+                postForm: { _, form in
+                    let step = fallbackCalls.increment()
+                    if step == 1 {
+                        guard form["client_id"] == "mock-legacy-cid" else {
+                            return (500, Data("wrong primary client".utf8))
+                        }
+                        return (401, Data(#"{"error":"unauthorized_client","error_description":"Unauthorized"}"#.utf8))
+                    }
+                    guard form["client_id"] == "mock-unified-cid" else {
+                        return (500, Data("wrong fallback client".utf8))
+                    }
+                    return (200, Data(#"{"access_token":"at-rescued-unified","expires_in":3599}"#.utf8))
+                }
+            )
+        }
+        try expect(fallbackCalls.value == 2 && rescuedUnified.accessToken == "at-rescued-unified" && rescuedUnified.usedUnifiedClient,
+                   "unauthorized_client on legacy must fall back once to unified and report usedUnifiedClient=true")
+
+        // 6) Revoked token (HTTP 400 invalid_grant) must NOT retry alternate client
+        let invalidGrantCalls = LockedCounter()
+        var got400 = false
+        do {
+            _ = try runAsync {
+                try await GeminiProvider.refreshToken(
+                    "rt-revoked",
+                    prefersUnified: true,
+                    legacyClient: mockLegacy,
+                    unifiedClient: mockUnified,
+                    postForm: { _, _ in
+                        invalidGrantCalls.increment()
+                        return (400, Data(#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#.utf8))
+                    }
+                )
+            }
+        } catch ProviderError.http(400) {
+            got400 = true
+        }
+        try expect(got400 && invalidGrantCalls.value == 1,
+                   "invalid_grant must throw http(400) immediately without retrying alternate OAuth client")
+    }
+
     private static func testAiswSwitchValidationAndRunner() throws {
         try expect(GeminiProvider.isValidAiswProfileName("profile12345"), "alphanumeric profile name valid")
         try expect(GeminiProvider.isValidAiswProfileName("work_1-test"), "underscore/hyphen profile name valid")
@@ -863,7 +1006,7 @@ enum ParserSelfTests {
         if [ "$3" = "slow_profile" ]; then
             exec sleep 5
         fi
-        printf '%s|%s' "$AISW_HOME" "$*" > "\(logFile.path)"
+        printf '%s|%s|%s' "$AISW_HOME" "${AGY_UNIFIED_LOGIN:-<unset>}" "$*" > "\(logFile.path)"
         echo '{"ok":true}'
         exit 0
         """
@@ -911,19 +1054,36 @@ enum ParserSelfTests {
         try expect(sawTimeout, "hung aisw process should time out cleanly")
         try expect(timeoutElapsed < 2.0, "timeout should return promptly (<2s), took \(String(format: "%.2f", timeoutElapsed))s")
 
-        // Success forwards args and AISW_HOME
+        // Success forwards args and AISW_HOME (preserving caller AGY_UNIFIED_LOGIN when isolateCliSlot=false)
         let fakeAiswHome = root.appendingPathComponent("env-aisw").path
         try runAsync {
             try await GeminiProvider.runAiswSwitch(
                 profileName: "good_acct",
                 aiswHomeOverride: fakeAiswHome,
+                isolateCliSlot: false,
+                baseEnvironment: ["PATH": "/usr/bin:/bin"],
                 binaryPath: mockAisw.path,
                 timeoutSeconds: 2
             )
         }
         let logged = try String(contentsOf: logFile, encoding: .utf8)
-        try expect(logged == "\(fakeAiswHome)|use antigravity good_acct --non-interactive --json",
+        try expect(logged == "\(fakeAiswHome)|<unset>|use antigravity good_acct --non-interactive --json",
                    "unexpected aisw invocation log: \(logged)")
+
+        // isolateCliSlot=true injects AGY_UNIFIED_LOGIN=0 even if caller environment had AGY_UNIFIED_LOGIN=1
+        try runAsync {
+            try await GeminiProvider.runAiswSwitch(
+                profileName: "good_acct",
+                aiswHomeOverride: fakeAiswHome,
+                isolateCliSlot: true,
+                baseEnvironment: ["PATH": "/usr/bin:/bin", "AGY_UNIFIED_LOGIN": "1"],
+                binaryPath: mockAisw.path,
+                timeoutSeconds: 2
+            )
+        }
+        let isolatedLogged = try String(contentsOf: logFile, encoding: .utf8)
+        try expect(isolatedLogged == "\(fakeAiswHome)|0|use antigravity good_acct --non-interactive --json",
+                   "unexpected isolated aisw invocation log: \(isolatedLogged)")
     }
 
     private static func openFDCount() -> Int {
@@ -1085,20 +1245,20 @@ enum ParserSelfTests {
         let usage = try GeminiProvider.parseQuotaSummaryResponse(summary)
         try expect(usage.provider == .gemini, "Gemini provider mismatch")
         try expect(usage.plan == "Antigravity", "Gemini plan mismatch")
-        // 官方順序：每組先週再 5h
+        // 與 Codex/Claude 一致：每組先 5h 再週
         try expect(usage.buckets.map(\.key) == [
-            "gemini.week", "gemini.5h", "argon.week", "partner.week", "partner.5h",
+            "gemini.5h", "gemini.week", "argon.week", "partner.5h", "partner.week",
         ], "Gemini summary keys mismatch: \(usage.buckets.map(\.key))")
         try expect(usage.buckets.map(\.label) == [
-            "gemini.bucket.gemini.week", "gemini.bucket.gemini.5h",
+            "gemini.bucket.gemini.5h", "gemini.bucket.gemini.week",
             "gemini.bucket.argon.week",
-            "gemini.bucket.partner.week", "gemini.bucket.partner.5h",
+            "gemini.bucket.partner.5h", "gemini.bucket.partner.week",
         ], "Gemini summary labels mismatch")
-        try expect(Int(usage.buckets[0].usedPercent.rounded()) == 14, "Gemini week used% (1-0.856)")
-        try expect(Int(usage.buckets[1].usedPercent.rounded()) == 80, "Gemini 5h used% (1-0.204)")
+        try expect(Int(usage.buckets[0].usedPercent.rounded()) == 80, "Gemini 5h used% (1-0.204)")
+        try expect(Int(usage.buckets[1].usedPercent.rounded()) == 14, "Gemini week used% (1-0.856)")
         try expect(Int(usage.buckets[2].usedPercent.rounded()) == 20, "Argon week used% (1-0.805); must not merge into Gemini")
-        try expect(Int(usage.buckets[3].usedPercent.rounded()) == 24, "Partner week used%")
-        try expect(Int(usage.buckets[4].usedPercent.rounded()) == 69, "Partner 5h used%")
+        try expect(Int(usage.buckets[3].usedPercent.rounded()) == 69, "Partner 5h used%")
+        try expect(Int(usage.buckets[4].usedPercent.rounded()) == 24, "Partner week used%")
         try expect(usage.buckets.allSatisfy(\.defaultOn), "Gemini buckets should default on")
 
         // 退回路徑：fetchAvailableModels 歸兩池
@@ -1176,12 +1336,12 @@ enum ParserSelfTests {
         }
         """.utf8)
         let aicodeUsage = try GeminiProvider.parseQuotaSummaryResponse(aicodeQuotaStatus)
-        try expect(aicodeUsage.buckets.map(\.key) == ["gemini.week", "gemini.5h", "partner.week", "partner.5h"],
+        try expect(aicodeUsage.buckets.map(\.key) == ["gemini.5h", "gemini.week", "partner.5h", "partner.week"],
                    "AICode fetchQuotaStatus keys mismatch: \(aicodeUsage.buckets.map(\.key))")
-        try expect(Int(aicodeUsage.buckets[0].usedPercent.rounded()) == 18, "AICode Gemini week used%")
-        try expect(Int(aicodeUsage.buckets[1].usedPercent.rounded()) == 64, "AICode Gemini 5h used%")
-        try expect(Int(aicodeUsage.buckets[2].usedPercent.rounded()) == 86, "AICode Partner week used%")
-        try expect(Int(aicodeUsage.buckets[3].usedPercent.rounded()) == 0, "AICode Partner 5h used%")
+        try expect(Int(aicodeUsage.buckets[0].usedPercent.rounded()) == 64, "AICode Gemini 5h used%")
+        try expect(Int(aicodeUsage.buckets[1].usedPercent.rounded()) == 18, "AICode Gemini week used%")
+        try expect(Int(aicodeUsage.buckets[2].usedPercent.rounded()) == 0, "AICode Partner 5h used%")
+        try expect(Int(aicodeUsage.buckets[3].usedPercent.rounded()) == 86, "AICode Partner week used%")
     }
 
     private static func testGrokBillingParsing() throws {
@@ -2006,5 +2166,196 @@ enum ParserSelfTests {
             }
         }
         try expect(failures.value == 0, "Concurrent ISO8601 formatting/parsing had \(failures.value) mismatches")
+    }
+
+    private static func testClaudeAcctPrefixAndEntrySelection() throws {
+        let acctId = "6423c118-2cfa-4cb9-a040-06cf4fa20f80"
+        let clientId = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+        let orgId = "f7ec62a8-cd73-4887-85a0-7ba40d2a2ec2"
+
+        // 1) extractClientId on acct-prefixed, legacy URL-scoped, and short test keys
+        let acctProfileKey = "acct:\(acctId)|\(clientId):\(orgId):https://api.anthropic.com:user:inference user:file_upload user:profile"
+        let acctClaudeCodeKey = "acct:\(acctId)|\(clientId):\(orgId):https://api.anthropic.com:user:inference user:file_upload user:profile user:sessions:claude_code"
+        let acctOfficeKey = "acct:\(acctId)|89355bc3-cbfd-4382-905b-976645cad410:\(orgId):https://api.anthropic.com:user:inference user:office"
+        let otherAcctKey = "acct:other-acct-uuid|\(clientId):\(orgId):https://api.anthropic.com:user:inference user:file_upload user:profile"
+
+        try expect(ClaudeProvider.extractClientId(from: acctProfileKey) == clientId,
+                   "acct-prefixed key clientId mismatch: \(ClaudeProvider.extractClientId(from: acctProfileKey))")
+        try expect(ClaudeProvider.extractClientId(from: "\(clientId):org:https://api.anthropic.com:user:profile") == clientId,
+                   "legacy key clientId mismatch")
+        try expect(ClaudeProvider.extractClientId(from: "client1:claude_code") == "client1",
+                   "short test key clientId mismatch")
+
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory
+            .appendingPathComponent("usagemeter-claude-acct-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        let configURL = tmpRoot.appendingPathComponent("config.json")
+        let claudeJsonURL = tmpRoot.appendingPathComponent("claude.json")
+        let testKey = Data((0..<16).map { UInt8($0 + 7) })
+
+        func writeConfig(lastKnownAccountUuid: String?, tokenCacheV2: [String: Any], mode: mode_t = 0o644) throws {
+            let plain = try JSONSerialization.data(withJSONObject: tokenCacheV2, options: [])
+            guard let enc = Crypto.encryptElectronV10(plaintext: plain, keychainPassword: testKey) else {
+                throw Failure(message: "Failed to encrypt Claude acct fixture")
+            }
+            var cfg: [String: Any] = ["oauth:tokenCacheV2": enc]
+            if let lastKnownAccountUuid {
+                cfg["lastKnownAccountUuid"] = lastKnownAccountUuid
+            }
+            try JSONSerialization.data(withJSONObject: cfg, options: []).write(to: configURL)
+            try expect(Darwin.chmod(configURL.path, mode) == 0, "chmod fixture config failed")
+        }
+
+        let now = Date().timeIntervalSince1970
+
+        // 2) Unexpired user:profile beats expired claude_code, ignores user:office and other account
+        try writeConfig(lastKnownAccountUuid: acctId, tokenCacheV2: [
+            acctClaudeCodeKey: [
+                "token": "tok_stale_cc",
+                "refreshToken": "rt_stale_cc",
+                "expiresAt": (now - 86400) * 1000,
+                "subscriptionType": "pro",
+                "rateLimitTier": "default_claude_ai"
+            ],
+            acctProfileKey: [
+                "token": "tok_fresh_profile",
+                "refreshToken": "rt_fresh_profile",
+                "expiresAt": (now + 86400) * 1000,
+                "subscriptionType": NSNull(),
+                "rateLimitTier": "default_claude_ai",
+                "identityChecked": true
+            ],
+            acctOfficeKey: [
+                "token": "tok_office",
+                "expiresAt": (now + 172800) * 1000
+            ],
+            otherAcctKey: [
+                "token": "tok_other_acct",
+                "refreshToken": "rt_other_acct",
+                "expiresAt": (now + 259200) * 1000,
+                "subscriptionType": "max"
+            ]
+        ])
+
+        let store = try ClaudeProvider.loadStore(configFilePath: configURL.path, keyOverride: testKey, readOnly: true)
+        try expect(store.entry["token"] as? String == "tok_fresh_profile",
+                   "Expected tok_fresh_profile, got \(store.entry["token"] as? String ?? "nil")")
+        try expect(store.ccKey == acctProfileKey, "Expected acctProfileKey selection")
+        try expect(store.accountUuid == acctId, "Expected accountUuid=\(acctId)")
+        try expect(ClaudeProvider.resolvePlan(for: store, claudeJsonPath: claudeJsonURL.path) == "Pro",
+                   "Expected Pro from same-account tokenCacheV2 entry (must not read other account's max)")
+
+        // 3) resolvePlan falls back to ~/.claude.json when tokenCacheV2 has subscriptionType: null only
+        try writeConfig(lastKnownAccountUuid: acctId, tokenCacheV2: [
+            acctProfileKey: [
+                "token": "tok_fresh_profile",
+                "refreshToken": "rt_fresh_profile",
+                "expiresAt": (now + 86400) * 1000,
+                "subscriptionType": NSNull(),
+                "rateLimitTier": "default_claude_ai",
+                "identityChecked": true
+            ]
+        ])
+        let claudeJsonObj: [String: Any] = [
+            "oauthAccount": [
+                "accountUuid": acctId,
+                "organizationType": "claude_pro",
+                "organizationRateLimitTier": "default_claude_ai"
+            ]
+        ]
+        try JSONSerialization.data(withJSONObject: claudeJsonObj, options: []).write(to: claudeJsonURL)
+        let storeNoSub = try ClaudeProvider.loadStore(configFilePath: configURL.path, keyOverride: testKey, readOnly: true)
+        try expect(ClaudeProvider.parsePlan(tokenCache: storeNoSub.tokenCache, accountUuid: storeNoSub.accountUuid) == nil,
+                   "tokenCacheV2 without subscriptionType should yield nil from parsePlan")
+        try expect(ClaudeProvider.resolvePlan(for: storeNoSub, claudeJsonPath: claudeJsonURL.path) == "Pro",
+                   "resolvePlan should fall back to ~/.claude.json oauthAccount")
+
+        // 4) refreshAndPersist sends parsed client_id (not "acct"), writes 0o600, and aborts on account switch
+        try writeConfig(lastKnownAccountUuid: acctId, tokenCacheV2: [
+            acctClaudeCodeKey: [
+                "token": "tok_older_exp",
+                "refreshToken": "rt_older_exp",
+                "expiresAt": (now - 86400) * 1000,
+                "subscriptionType": "pro"
+            ],
+            acctProfileKey: [
+                "token": "tok_newer_exp",
+                "refreshToken": "rt_newer_exp",
+                "expiresAt": (now - 300) * 1000,
+                "subscriptionType": NSNull(),
+                "rateLimitTier": "default_claude_ai"
+            ]
+        ], mode: 0o644)
+
+        let expiredStore = try ClaudeProvider.loadStore(configFilePath: configURL.path, keyOverride: testKey, readOnly: true)
+        try expect(expiredStore.ccKey == acctProfileKey, "More recently expired profile entry should be selected first")
+
+        final class CapturedClientId: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _value: String?
+            var value: String? {
+                get { lock.lock(); defer { lock.unlock() }; return _value }
+                set { lock.lock(); defer { lock.unlock() }; _value = newValue }
+            }
+        }
+        let sentClientId = CapturedClientId()
+        let configPath = configURL.path
+        let refreshedTok = try runAsync {
+            let (tok, _) = try await ClaudeProvider.refreshAndPersist(
+                expiredStore,
+                configFilePath: configPath,
+                keyOverride: testKey,
+                postToken: { _, _, body in
+                    sentClientId.value = body["client_id"] as? String
+                    let resp: [String: Any] = [
+                        "access_token": "tok_refreshed",
+                        "refresh_token": "rt_refreshed",
+                        "expires_in": 7200
+                    ]
+                    return (200, try JSONSerialization.data(withJSONObject: resp))
+                }
+            )
+            return tok
+        }
+        try expect(sentClientId.value == clientId,
+                   "refreshAndPersist must send parsed client_id \(clientId), got \(sentClientId.value ?? "nil")")
+        try expect(refreshedTok == "tok_refreshed", "Expected tok_refreshed, got \(refreshedTok)")
+        try expect((try posixStat(configURL.path).st_mode & 0o777) == 0o600,
+                   "Claude config.json must be 0o600 after acct-prefixed refresh")
+        let afterRefresh = try ClaudeProvider.loadStore(configFilePath: configURL.path, keyOverride: testKey, readOnly: true)
+        try expect(afterRefresh.entry["token"] as? String == "tok_refreshed", "Persisted refreshed token mismatch")
+
+        // Account switch on disk before refresh -> must throw tokenExpired with 0 HTTP calls
+        let switchedKey = "acct:acct-different|\(clientId):\(orgId):https://api.anthropic.com:user:inference user:file_upload user:profile"
+        try writeConfig(lastKnownAccountUuid: "acct-different", tokenCacheV2: [
+            switchedKey: [
+                "token": "tok_diff_acct",
+                "refreshToken": "rt_diff_acct",
+                "expiresAt": (now + 7200) * 1000
+            ]
+        ], mode: 0o600)
+        let switchCalls = LockedCounter()
+        var rejectedSwitch = false
+        do {
+            _ = try runAsync {
+                let (tok, _) = try await ClaudeProvider.refreshAndPersist(
+                    expiredStore,
+                    configFilePath: configPath,
+                    keyOverride: testKey,
+                    postToken: { _, _, _ in
+                        switchCalls.increment()
+                        return (200, Data())
+                    }
+                )
+                return tok
+            }
+        } catch ProviderError.tokenExpired {
+            rejectedSwitch = true
+        }
+        try expect(rejectedSwitch && switchCalls.value == 0,
+                   "Account switch before refresh must throw tokenExpired with 0 HTTP calls (got calls=\(switchCalls.value))")
     }
 }

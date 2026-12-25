@@ -1,24 +1,24 @@
 import Foundation
 
 enum Diagnostics {
-    static func runReadOnly() -> [String] {
-        ProviderID.allCases.flatMap { diagnose($0) }
+    static func runReadOnly(isolateGeminiCliSlot: Bool = false) -> [String] {
+        ProviderID.allCases.flatMap { diagnose($0, isolateGeminiCliSlot: isolateGeminiCliSlot) }
     }
 
-    private static func diagnose(_ provider: ProviderID) -> [String] {
+    private static func diagnose(_ provider: ProviderID, isolateGeminiCliSlot: Bool) -> [String] {
         do {
             switch provider {
             case .claude:
                 let store = try ClaudeProvider.loadStore(readOnly: true)
                 let expMs = ClaudeProvider.number(store.entry["expiresAt"])
-                let plan = ClaudeProvider.parsePlan(tokenCache: store.tokenCache) ?? "unknown plan"
+                let plan = ClaudeProvider.resolvePlan(for: store) ?? "unknown plan"
                 return [ok(provider.displayName, "\(plan), access token \(expiryText(expMs.map { Date(timeIntervalSince1970: $0 / 1000) }))")]
 
             case .codex:
                 return diagnoseCodex()
 
             case .gemini:
-                return diagnoseGemini()
+                return diagnoseGemini(isolateCliSlot: isolateGeminiCliSlot)
 
             case .grok:
                 let store = try GrokProvider.loadStore()
@@ -38,11 +38,13 @@ enum Diagnostics {
         }
     }
 
-    private static func diagnoseGemini() -> [String] {
+    private static func diagnoseGemini(isolateCliSlot: Bool) -> [String] {
+        let env = GeminiProvider.effectiveEnvironment(isolateCliSlot: isolateCliSlot)
         let discovery = GeminiProvider.discover(
             aiswHomeOverride: ProcessInfo.processInfo.environment["AISW_HOME"],
             includeLiveKeychain: false,
-            includeSystemKeyring: false
+            includeSystemKeyring: false,
+            environment: env
         )
         var lines: [String] = []
         if discovery.accounts.isEmpty {
@@ -52,7 +54,9 @@ enum Diagnostics {
                 lines.append(ok("Gemini", "\(email)\(refresh), access token \(expiryText(cached.expiry)), cached live session"))
             } else if discovery.skipped.isEmpty {
                 do {
-                    let creds = try GeminiProvider.loadCredsFromKeychain()
+                    let creds = try GeminiProvider.loadCredsFromKeychain(
+                        account: GeminiProvider.activeLiveKeychainAccount(environment: env)
+                    )
                     let email = creds.email.map { "\($0), " } ?? ""
                     let hasRefresh = creds.refreshToken?.isEmpty == false ? "refresh token present" : "no refresh token"
                     lines.append(ok("Gemini", "\(email)\(hasRefresh), access token \(expiryText(creds.expiry))"))

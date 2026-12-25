@@ -72,9 +72,11 @@ GitHub **push protection** blocks committing Google OAuth client strings. Keep t
 
 1. Repo → **Settings → Secrets and variables → Actions**
 2. Add repository secrets:
-   - `GEMINI_CLIENT_ID` — Antigravity desktop OAuth client id (`….apps.googleusercontent.com`)
-   - `GEMINI_CLIENT_SECRET` — matching `GOCSPX-…` secret from the same desktop client
-3. Tag release builds inject these into `Secrets.swift` before packaging (see `.github/workflows/build.yml`).
+   - `GEMINI_CLIENT_ID` — Antigravity legacy desktop OAuth client id (`….apps.googleusercontent.com`)
+   - `GEMINI_CLIENT_SECRET` — matching `GOCSPX-…` secret from the legacy desktop client
+   - `GEMINI_UNIFIED_CLIENT_ID` — Antigravity unified (`agy 1.5.30+`) OAuth client id (`….apps.googleusercontent.com`)
+   - `GEMINI_UNIFIED_CLIENT_SECRET` — matching `GOCSPX-…` secret from the unified client
+3. Tag release builds inject these into `Secrets.swift` before packaging (see `.github/workflows/release.yml`).
 
 Without those secrets, CI still builds, but **prebuilt Gemini token refresh will not work** until users build from source with a filled `Secrets.swift`. Claude / Codex / Grok do not need these secrets.
 

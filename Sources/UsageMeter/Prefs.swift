@@ -140,6 +140,10 @@ final class Prefs: ObservableObject {
     @Published var readAiswKeyringProfiles: Bool {
         didSet { d.set(readAiswKeyringProfiles, forKey: "readAiswKeyringProfiles") }
     }
+    /// 切換／偵測 Antigravity 帳號時是否強制帶入 `AGY_UNIFIED_LOGIN=0`（只操作舊槽位 `gemini/antigravity` 供 `agy` CLI 使用，不動桌面版 `antigravity-unified`）。
+    @Published var isolateGeminiCliSwitch: Bool {
+        didSet { d.set(isolateGeminiCliSwitch, forKey: "isolateGeminiCliSwitch") }
+    }
     /// 面板與偏好設定外觀：預設跟隨系統，可手動固定淺色或深色。
     @Published var appearanceMode: AppearanceMode {
         didSet { d.set(appearanceMode.rawValue, forKey: "appearanceMode") }
@@ -186,6 +190,7 @@ final class Prefs: ObservableObject {
         disabledGeminiAccounts = d.stringArray(forKey: "disabledGeminiAccounts") ?? []
         geminiSortOrder = GeminiSortOrder(rawValue: d.string(forKey: "geminiSortOrder") ?? "") ?? .activeThenName
         readAiswKeyringProfiles = d.bool(forKey: "readAiswKeyringProfiles")
+        isolateGeminiCliSwitch = d.bool(forKey: "isolateGeminiCliSwitch")
         appearanceMode = AppearanceMode(rawValue: d.string(forKey: "appearanceMode") ?? "") ?? .system
         compactIdleGeminiCards = d.bool(forKey: "compactIdleGeminiCards")
     }
@@ -332,6 +337,7 @@ final class Prefs: ObservableObject {
         var disabledGeminiAccounts: [String]
         var geminiSortOrder: GeminiSortOrder
         var readAiswKeyringProfiles: Bool
+        var isolateGeminiCliSwitch: Bool
         var appearanceMode: AppearanceMode
         var compactIdleGeminiCards: Bool
     }
@@ -346,6 +352,7 @@ final class Prefs: ObservableObject {
                  disabledGeminiAccounts: disabledGeminiAccounts,
                  geminiSortOrder: geminiSortOrder,
                  readAiswKeyringProfiles: readAiswKeyringProfiles,
+                 isolateGeminiCliSwitch: isolateGeminiCliSwitch,
                  appearanceMode: appearanceMode,
                  compactIdleGeminiCards: compactIdleGeminiCards)
     }
@@ -363,6 +370,7 @@ final class Prefs: ObservableObject {
         disabledGeminiAccounts = s.disabledGeminiAccounts
         geminiSortOrder = s.geminiSortOrder
         readAiswKeyringProfiles = s.readAiswKeyringProfiles
+        isolateGeminiCliSwitch = s.isolateGeminiCliSwitch
         appearanceMode = s.appearanceMode
         compactIdleGeminiCards = s.compactIdleGeminiCards
     }
@@ -373,11 +381,13 @@ final class Prefs: ObservableObject {
                           seen: [ProviderID: [String]]? = nil,
                           geminiSortOrder: GeminiSortOrder = .activeThenName,
                           readAiswKeyringProfiles: Bool = false,
+                          isolateGeminiCliSwitch: Bool = false,
                           compactIdleGeminiCards: Bool = false) {
         disabledCodexAccounts = []
         disabledGeminiAccounts = []
         self.geminiSortOrder = geminiSortOrder
         self.readAiswKeyringProfiles = readAiswKeyringProfiles
+        self.isolateGeminiCliSwitch = isolateGeminiCliSwitch
         self.compactIdleGeminiCards = compactIdleGeminiCards
         disabledProviders = ProviderID.allCases
             .filter { !enabledProviders.contains($0) }

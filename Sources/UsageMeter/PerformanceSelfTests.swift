@@ -192,14 +192,14 @@ enum PerformanceSelfTests {
         let gemini = GeminiAccount(accountKey: "fixture-g", email: nil, profileName: "g", displayLabel: "g", aiswProfileName: nil, source: .aiswFile, secretPath: "/fixture", isActive: true, isLiveActive: false, secretModified: .distantPast)
         var deps = UsageStoreDependencies.offline
         deps.codexDiscovery = { CodexDiscovery(accounts: [codex], skipped: []) }
-        deps.geminiDiscovery = { _ in GeminiDiscovery(accounts: [gemini], skipped: []) }
+        deps.geminiDiscovery = { _, _ in GeminiDiscovery(accounts: [gemini], skipped: []) }
         deps.singleFetch = { try await probe.fetch($0) }
         deps.codexFetch = { account, _ in
             var usage = try await probe.fetch(.codex)
             usage.accountKey = account.accountId
             return usage
         }
-        deps.geminiFetch = { _, _ in try await probe.fetch(.gemini) }
+        deps.geminiFetch = { _, _, _ in try await probe.fetch(.gemini) }
         let store = UsageStore(skipInitialRefresh: true, dependencies: deps)
         await store.refreshAll()
         let peak = await probe.peak
@@ -383,10 +383,10 @@ enum PerformanceSelfTests {
             await tracker.recordFetch(.codex)
             return ProviderUsage(provider: .codex, accountKey: acct.accountId, buckets: [], plan: nil, error: nil, updatedAt: baseNow)
         }
-        deps.geminiDiscovery = { _ in
+        deps.geminiDiscovery = { _, _ in
             GeminiDiscovery(accounts: [GeminiAccount(accountKey: "g1", email: nil, profileName: "g1", displayLabel: "g1", aiswProfileName: nil, source: .aiswFile, secretPath: "/fixture", isActive: true, isLiveActive: false, secretModified: .distantPast)], skipped: [])
         }
-        deps.geminiFetch = { _, _ in
+        deps.geminiFetch = { _, _, _ in
             await tracker.recordFetch(.gemini)
             return ProviderUsage(provider: .gemini, accountKey: "g1", buckets: [], plan: nil, error: nil, updatedAt: baseNow)
         }

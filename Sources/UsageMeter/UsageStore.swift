@@ -421,8 +421,10 @@ final class UsageStore: ObservableObject {
         switchingGeminiProfile = profileName
         geminiSwitchError = nil
         defer { switchingGeminiProfile = nil }
+        let isolateCliSlot = Prefs.shared.isolateGeminiCliSwitch
+        let switchProfile = dependencies.geminiSwitch
         do {
-            try await GeminiProvider.switchAiswProfile(profileName)
+            try await switchProfile(profileName, isolateCliSlot)
             await syncGeminiFromDisk()
         } catch {
             geminiSwitchError = error.localizedDescription
@@ -667,14 +669,17 @@ final class UsageStore: ObservableObject {
 
     private func refreshGemini(epoch: Int) async {
         let includeKeyring = Prefs.shared.readAiswKeyringProfiles
+        let isolateCliSlot = Prefs.shared.isolateGeminiCliSwitch
         let discover = dependencies.geminiDiscovery
         let discovery = await BlockingDiscovery.run {
             let id = PerfMetrics.begin("Discovery")
             defer { PerfMetrics.end("Discovery", id) }
             PerfMetrics.count("geminiDiscovery")
-            return discover(includeKeyring)
+            return discover(includeKeyring, isolateCliSlot)
         }
-        guard accepts(.gemini, epoch: epoch), Prefs.shared.readAiswKeyringProfiles == includeKeyring else { return }
+        guard accepts(.gemini, epoch: epoch),
+              Prefs.shared.readAiswKeyringProfiles == includeKeyring,
+              Prefs.shared.isolateGeminiCliSwitch == isolateCliSlot else { return }
         let paths = Dictionary(uniqueKeysWithValues: discovery.accounts.map {
             (GeminiProvider.placeholder($0).slotID, $0.secretPath)
         })
@@ -725,14 +730,17 @@ final class UsageStore: ObservableObject {
 
     private func performSyncGeminiFromDisk(epoch: Int) async {
         let includeKeyring = Prefs.shared.readAiswKeyringProfiles
+        let isolateCliSlot = Prefs.shared.isolateGeminiCliSwitch
         let discover = dependencies.geminiDiscovery
         let discovery = await BlockingDiscovery.run {
             let id = PerfMetrics.begin("Discovery")
             defer { PerfMetrics.end("Discovery", id) }
             PerfMetrics.count("geminiDiscovery")
-            return discover(includeKeyring)
+            return discover(includeKeyring, isolateCliSlot)
         }
-        guard accepts(.gemini, epoch: epoch), Prefs.shared.readAiswKeyringProfiles == includeKeyring else { return }
+        guard accepts(.gemini, epoch: epoch),
+              Prefs.shared.readAiswKeyringProfiles == includeKeyring,
+              Prefs.shared.isolateGeminiCliSwitch == isolateCliSlot else { return }
         let paths = Dictionary(uniqueKeysWithValues: discovery.accounts.map {
             (GeminiProvider.placeholder($0).slotID, $0.secretPath)
         })
@@ -823,6 +831,7 @@ final class UsageStore: ObservableObject {
     private func fetchGeminiAccounts(_ accounts: [GeminiAccount], respectBackoff: Bool = true, epoch: Int) async {
         guard !accounts.isEmpty else { return }
         let includeKeyring = Prefs.shared.readAiswKeyringProfiles
+        let isolateCliSlot = Prefs.shared.isolateGeminiCliSwitch
         let now = dependencies.now()
         let eligible: [(GeminiAccount, String)] = accounts.compactMap { account in
             let slot = GeminiProvider.placeholder(account).slotID
@@ -840,7 +849,7 @@ final class UsageStore: ObservableObject {
                         let usage = try await providerGate.run {
                             try await globalGate.run {
                                 guard await self.accepts(.gemini, epoch: epoch) else { throw CancellationError() }
-                                return try await fetch(account, includeKeyring)
+                                return try await fetch(account, includeKeyring, isolateCliSlot)
                             }
                         }
                         return (account, slot, .success(usage))
@@ -853,7 +862,8 @@ final class UsageStore: ObservableObject {
             }
             for await (account, slot, outcome) in group {
                 guard accepts(.gemini, epoch: epoch), Prefs.shared.isGeminiAccountEnabled(account.accountKey),
-                      Prefs.shared.readAiswKeyringProfiles == includeKeyring else { continue }
+                      Prefs.shared.readAiswKeyringProfiles == includeKeyring,
+                      Prefs.shared.isolateGeminiCliSwitch == isolateCliSlot else { continue }
                 switch outcome {
                 case .success(var usage):
                     recordAttempt(.gemini, error: nil)

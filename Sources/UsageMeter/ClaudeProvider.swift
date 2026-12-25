@@ -5,6 +5,7 @@ import Foundation
 /// 讓 Claude.app 與本工具保持同步(refresh token 每次續期都會輪替,故必須寫回)。
 enum ClaudeProvider {
     static let configPath = NSString(string: "~/Library/Application Support/Claude/config.json").expandingTildeInPath
+    static let defaultClaudeJsonPath = NSString(string: "~/.claude.json").expandingTildeInPath
     static let keychainService = "Claude Safe Storage"
     static let keychainAccount = "Claude Key"
     static let usageURL = "https://api.anthropic.com/api/oauth/usage"
@@ -32,13 +33,103 @@ enum ClaudeProvider {
         cachedKey = key
     }
 
+    struct ParsedCacheKey: Equatable, Sendable {
+        let rawKey: String
+        let accountUuid: String?
+        let clientId: String
+        let scopes: Set<String>
+        let hasExplicitUserScopes: Bool
+    }
+
+    static func parseCacheKey(_ key: String) -> ParsedCacheKey {
+        let accountUuid: String?
+        let remainder: String
+        if key.hasPrefix("acct:") {
+            let afterPrefix = key.dropFirst("acct:".count)
+            if let barIdx = afterPrefix.firstIndex(of: "|") {
+                let acctPart = afterPrefix[..<barIdx].trimmingCharacters(in: .whitespacesAndNewlines)
+                accountUuid = acctPart.isEmpty ? nil : acctPart
+                remainder = String(afterPrefix[afterPrefix.index(after: barIdx)...])
+            } else {
+                accountUuid = nil
+                remainder = key
+            }
+        } else {
+            accountUuid = nil
+            remainder = key
+        }
+
+        let clientId = remainder.split(separator: ":").first.map(String.init) ?? ""
+
+        var scopes = Set<String>()
+        let schemeRange = remainder.range(of: ":https://") ?? remainder.range(of: ":http://")
+        if let schemeRange {
+            let afterScheme = remainder[schemeRange.upperBound...]
+            if let scopeColon = afterScheme.firstIndex(of: ":") {
+                let scopeStr = afterScheme[afterScheme.index(after: scopeColon)...]
+                for token in scopeStr.split(whereSeparator: \.isWhitespace) {
+                    scopes.insert(String(token))
+                }
+            }
+        }
+        let hasExplicitUserScopes = !scopes.isEmpty || remainder.contains("user:")
+        return ParsedCacheKey(
+            rawKey: key,
+            accountUuid: accountUuid,
+            clientId: clientId,
+            scopes: scopes,
+            hasExplicitUserScopes: hasExplicitUserScopes
+        )
+    }
+
+    static func extractClientId(from ccKey: String) -> String {
+        parseCacheKey(ccKey).clientId
+    }
+
+    static func isEligibleUsageEntry(parsedKey: ParsedCacheKey, entry: [String: Any]) -> Bool {
+        let hasToken = (entry["token"] as? String)?.isEmpty == false
+        let hasRefresh = (entry["refreshToken"] as? String)?.isEmpty == false
+        guard hasToken || hasRefresh else { return false }
+
+        if parsedKey.scopes.contains("user:profile") { return true }
+        if parsedKey.rawKey.contains("claude_code") { return true }
+        if parsedKey.hasExplicitUserScopes { return false }
+
+        return (entry["subscriptionType"] as? String)?.isEmpty == false
+            || (entry["rateLimitTier"] as? String)?.isEmpty == false
+            || (entry["identityChecked"] as? Bool) == true
+    }
+
     struct Store: @unchecked Sendable {
         var cfg: [String: Any]
         var tokenCache: [String: Any]
+        var allTokenCaches: [[String: Any]] = []
         var ccKey: String
         var entry: [String: Any]
         var decKey: Data
         var cacheKey: String      // 這個 store 是從哪個 config 鍵讀出來的(寫回時用同一個)
+        var accountUuid: String? = nil
+    }
+
+    private struct Candidate {
+        let cacheKey: String
+        let cacheRank: Int
+        let tokenCache: [String: Any]
+        let parsedKey: ParsedCacheKey
+        let entry: [String: Any]
+        let isUnexpired: Bool
+        let hasRefresh: Bool
+        let expSec: Double
+        let hasProfileScope: Bool
+    }
+
+    static func isSameAccount(_ lhs: Store, _ rhs: Store) -> Bool {
+        if lhs.accountUuid != nil || rhs.accountUuid != nil {
+            return lhs.accountUuid == rhs.accountUuid
+        }
+        let lc = extractClientId(from: lhs.ccKey)
+        let rc = extractClientId(from: rhs.ccKey)
+        return !lc.isEmpty && lc == rc
     }
 
     static func safeStorageKey(readOnly: Bool = false) throws -> Data {
@@ -57,16 +148,24 @@ enum ClaudeProvider {
         return k
     }
 
-    /// 讀 config.json + 解密 tokenCache,取出 claude_code 那組與相關資訊。
-    /// 優先讀 oauth:tokenCacheV2(Claude.app 現用),退回舊的 oauth:tokenCache。
-    static func loadStore(configFilePath: String = configPath, keyOverride: Data? = nil, readOnly: Bool = false) throws -> Store {
+    /// 讀 config.json + 解密 tokenCache(V2/V1),依目前帳號與有效狀態排序回傳可用候選清單。
+    static func loadStores(
+        configFilePath: String = configPath,
+        keyOverride: Data? = nil,
+        readOnly: Bool = false,
+        now: Date = Date()
+    ) throws -> [Store] {
         guard let cfgData = FileManager.default.contents(atPath: configFilePath),
               let cfg = try? JSONSerialization.jsonObject(with: cfgData) as? [String: Any] else {
             throw ProviderError.noCredentials("Claude config.json")
         }
+        let preferredAcctRaw = (cfg["lastKnownAccountUuid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preferredAcct = (preferredAcctRaw?.isEmpty == false) ? preferredAcctRaw : nil
         let key = try keyOverride ?? safeStorageKey(readOnly: readOnly)
+
         var lastErr: Error?
-        for cacheKey in cacheKeysPreferred {
+        var decryptedCaches: [(cacheKey: String, cacheRank: Int, tc: [String: Any])] = []
+        for (cacheRank, cacheKey) in cacheKeysPreferred.enumerated() {
             guard let enc = cfg[cacheKey] as? String else { continue }
             let plain: Data
             do {
@@ -85,17 +184,120 @@ enum ClaudeProvider {
             guard let tc = try? JSONSerialization.jsonObject(with: plain) as? [String: Any] else {
                 lastErr = ProviderError.decrypt("\(cacheKey) 解出非 JSON"); continue
             }
-            var ccKey: String?
-            for (k, v) in tc where k.contains("claude_code") && v is [String: Any] { ccKey = k; break }
-            if ccKey == nil {
-                for (k, v) in tc { if let d = v as? [String: Any], d["subscriptionType"] is String { ccKey = k; break } }
-            }
-            guard let ck = ccKey, let entry = tc[ck] as? [String: Any] else {
-                lastErr = ProviderError.parse("\(cacheKey) 內找不到 claude_code entry"); continue
-            }
-            return Store(cfg: cfg, tokenCache: tc, ccKey: ck, entry: entry, decKey: key, cacheKey: cacheKey)
+            decryptedCaches.append((cacheKey: cacheKey, cacheRank: cacheRank, tc: tc))
         }
-        throw lastErr ?? ProviderError.noCredentials("Claude oauth:tokenCache(V2/V1 皆無)")
+
+        let nowSec = now.timeIntervalSince1970
+        var candidates: [Candidate] = []
+        for cache in decryptedCaches {
+            for (k, v) in cache.tc {
+                guard let entry = v as? [String: Any] else { continue }
+                let parsed = parseCacheKey(k)
+                guard isEligibleUsageEntry(parsedKey: parsed, entry: entry) else { continue }
+                let token = (entry["token"] as? String) ?? ""
+                let rt = (entry["refreshToken"] as? String) ?? ""
+                let expSec = (number(entry["expiresAt"]) ?? 0) / 1000.0
+                let isUnexpired = !token.isEmpty && expSec > nowSec + 120
+                candidates.append(Candidate(
+                    cacheKey: cache.cacheKey,
+                    cacheRank: cache.cacheRank,
+                    tokenCache: cache.tc,
+                    parsedKey: parsed,
+                    entry: entry,
+                    isUnexpired: isUnexpired,
+                    hasRefresh: !rt.isEmpty,
+                    expSec: expSec,
+                    hasProfileScope: parsed.scopes.contains("user:profile")
+                ))
+            }
+        }
+
+        if candidates.isEmpty {
+            if let firstCache = decryptedCaches.first {
+                throw ProviderError.parse("\(firstCache.cacheKey) 內找不到可用 OAuth entry")
+            }
+            throw lastErr ?? ProviderError.noCredentials("Claude oauth:tokenCache(V2/V1 皆無)")
+        }
+
+        let targetAccountUuid: String?
+        if let preferredAcct {
+            targetAccountUuid = preferredAcct
+        } else {
+            let withAccount = candidates.filter { $0.parsedKey.accountUuid != nil }
+            if let best = withAccount.min(by: { a, b in
+                if a.cacheRank != b.cacheRank { return a.cacheRank < b.cacheRank }
+                if a.expSec != b.expSec { return a.expSec > b.expSec }
+                return a.parsedKey.rawKey < b.parsedKey.rawKey
+            }) {
+                targetAccountUuid = best.parsedKey.accountUuid
+            } else {
+                targetAccountUuid = nil
+            }
+        }
+
+        let scoped: [Candidate]
+        if let targetAccountUuid {
+            scoped = candidates.filter { $0.parsedKey.accountUuid == targetAccountUuid || $0.parsedKey.accountUuid == nil }
+        } else {
+            scoped = candidates
+        }
+        guard !scoped.isEmpty else {
+            throw ProviderError.noCredentials("Claude oauth:tokenCache(目前帳號無可用憑證)")
+        }
+
+        let sorted = scoped.sorted { a, b in
+            if a.isUnexpired != b.isUnexpired { return a.isUnexpired && !b.isUnexpired }
+            if a.cacheRank != b.cacheRank { return a.cacheRank < b.cacheRank }
+            if a.hasRefresh != b.hasRefresh { return a.hasRefresh && !b.hasRefresh }
+            if a.expSec != b.expSec { return a.expSec > b.expSec }
+            if a.hasProfileScope != b.hasProfileScope { return a.hasProfileScope && !b.hasProfileScope }
+            return a.parsedKey.rawKey < b.parsedKey.rawKey
+        }
+
+        let allCaches = decryptedCaches.map(\.tc)
+        return sorted.map { cand in
+            Store(
+                cfg: cfg,
+                tokenCache: cand.tokenCache,
+                allTokenCaches: allCaches,
+                ccKey: cand.parsedKey.rawKey,
+                entry: cand.entry,
+                decKey: key,
+                cacheKey: cand.cacheKey,
+                accountUuid: cand.parsedKey.accountUuid ?? targetAccountUuid
+            )
+        }
+    }
+
+    /// 讀 config.json + 解密 tokenCache,取出最優先可用 entry。
+    /// 優先讀 oauth:tokenCacheV2(Claude.app 現用),退回舊的 oauth:tokenCache。
+    static func loadStore(
+        configFilePath: String = configPath,
+        keyOverride: Data? = nil,
+        readOnly: Bool = false,
+        now: Date = Date()
+    ) throws -> Store {
+        try loadStores(configFilePath: configFilePath, keyOverride: keyOverride, readOnly: readOnly, now: now)[0]
+    }
+
+    private static func findRescuedToken(
+        in stores: [Store],
+        matching working: Store,
+        workingToken: String,
+        minValidSeconds: TimeInterval
+    ) -> (String, Store)? {
+        guard let best = stores.first, isSameAccount(working, best) else { return nil }
+        let candidates: [Store] = [best] + stores.filter { $0.cacheKey == working.cacheKey && $0.ccKey == working.ccKey }
+        for cand in candidates {
+            let diskToken = cand.entry["token"] as? String ?? ""
+            let diskExpMs = number(cand.entry["expiresAt"]) ?? 0
+            if !diskToken.isEmpty,
+               (cand.ccKey != working.ccKey || cand.cacheKey != working.cacheKey || diskToken != workingToken),
+               Date(timeIntervalSince1970: diskExpMs / 1000) > Date().addingTimeInterval(minValidSeconds) {
+                return (diskToken, cand)
+            }
+        }
+        return nil
     }
 
     /// 用 refresh token 續期,更新 entry,re-encrypt 後原子寫回 config.json(0o600)。
@@ -114,25 +316,40 @@ enum ClaudeProvider {
         let origToken = store.entry["token"] as? String ?? ""
 
         // Step 1: 續期前強制重讀磁碟（若已登出刪檔或切換為不同 client/帳號，絕不拿記憶體舊憑證打續期 API）
-        let fresh = try loadStore(configFilePath: configFilePath, keyOverride: keyOverride ?? store.decKey, readOnly: true)
-        guard fresh.ccKey == store.ccKey else {
+        let freshStores = try loadStores(configFilePath: configFilePath, keyOverride: keyOverride ?? store.decKey, readOnly: true)
+        let freshBest = freshStores[0]
+        guard isSameAccount(store, freshBest) else {
             throw ProviderError.tokenExpired
         }
-        let freshToken = fresh.entry["token"] as? String ?? ""
-        let freshExpMs = number(fresh.entry["expiresAt"]) ?? 0
+        let bestToken = freshBest.entry["token"] as? String ?? ""
+        let bestExpMs = number(freshBest.entry["expiresAt"]) ?? 0
+        if !bestToken.isEmpty,
+           (freshBest.ccKey != store.ccKey || freshBest.cacheKey != store.cacheKey || bestToken != origToken),
+           Date(timeIntervalSince1970: bestExpMs / 1000) > Date().addingTimeInterval(120) {
+            AtomicSecureFile.tightenFilePermissionsIfNeeded(atPath: configFilePath)
+            return (bestToken, freshBest)
+        }
+        guard let freshTarget = freshStores.first(where: { $0.cacheKey == store.cacheKey && $0.ccKey == store.ccKey }) else {
+            throw ProviderError.tokenExpired
+        }
+        let freshToken = freshTarget.entry["token"] as? String ?? ""
+        let freshExpMs = number(freshTarget.entry["expiresAt"]) ?? 0
         if !freshToken.isEmpty,
            freshToken != origToken,
            Date(timeIntervalSince1970: freshExpMs / 1000) > Date().addingTimeInterval(120) {
             AtomicSecureFile.tightenFilePermissionsIfNeeded(atPath: configFilePath)
-            return (freshToken, fresh)
+            return (freshToken, freshTarget)
         }
-        var working = fresh
+        var working = freshTarget
 
         let workingToken = working.entry["token"] as? String ?? ""
         guard let rt = working.entry["refreshToken"] as? String, !rt.isEmpty else {
             throw ProviderError.tokenExpired
         }
-        let clientId = working.ccKey.split(separator: ":").first.map(String.init) ?? ""
+        let clientId = extractClientId(from: working.ccKey)
+        guard !clientId.isEmpty else {
+            throw ProviderError.tokenExpired
+        }
         let (code, body) = try await postToken(
             tokenURL,
             ["User-Agent": userAgent, "Accept": "application/json"],
@@ -144,16 +361,10 @@ enum ClaudeProvider {
               let at = obj["access_token"] as? String, !at.isEmpty else {
             // Step 2b: 飛行期間若 Claude.app 搶先完成輪替導致本次舊 refreshToken 回 400/401，二次重讀救援
             if code == 400 || code == 401 {
-                if let rescued = try? loadStore(configFilePath: configFilePath, keyOverride: keyOverride ?? working.decKey),
-                   rescued.ccKey == working.ccKey {
-                    let diskToken = rescued.entry["token"] as? String ?? ""
-                    let diskExpMs = number(rescued.entry["expiresAt"]) ?? 0
-                    if !diskToken.isEmpty,
-                       diskToken != workingToken,
-                       Date(timeIntervalSince1970: diskExpMs / 1000) > Date().addingTimeInterval(60) {
-                        AtomicSecureFile.tightenFilePermissionsIfNeeded(atPath: configFilePath)
-                        return (diskToken, rescued)
-                    }
+                if let rescuedStores = try? loadStores(configFilePath: configFilePath, keyOverride: keyOverride ?? working.decKey, readOnly: true),
+                   let rescued = findRescuedToken(in: rescuedStores, matching: working, workingToken: workingToken, minValidSeconds: 60) {
+                    AtomicSecureFile.tightenFilePermissionsIfNeeded(atPath: configFilePath)
+                    return rescued
                 }
                 throw ProviderError.tokenExpired
             }
@@ -214,15 +425,9 @@ enum ClaudeProvider {
 
         if let currentResolved = try? AtomicSecureFile.resolveTargetPath(configFilePath),
            currentResolved == resolved,
-           let latestStore = try? loadStore(configFilePath: resolved, keyOverride: keyOverride ?? working.decKey, readOnly: true),
-           latestStore.ccKey == working.ccKey {
-            let diskToken = latestStore.entry["token"] as? String ?? ""
-            let diskExpMs = number(latestStore.entry["expiresAt"]) ?? 0
-            if !diskToken.isEmpty,
-               diskToken != workingToken,
-               Date(timeIntervalSince1970: diskExpMs / 1000) > Date().addingTimeInterval(60) {
-                return (diskToken, latestStore)
-            }
+           let latestStores = try? loadStores(configFilePath: resolved, keyOverride: keyOverride ?? working.decKey, readOnly: true),
+           let rescued = findRescuedToken(in: latestStores, matching: working, workingToken: workingToken, minValidSeconds: 60) {
+            return rescued
         }
 
         var ephemeral = working
@@ -250,26 +455,52 @@ enum ClaudeProvider {
     }
 
     static func fetch() async throws -> ProviderUsage {
-        var store = try await BlockingDiscovery.runThrowing { try loadStore() }
-        var token = store.entry["token"] as? String ?? ""
-        let expMs = number(store.entry["expiresAt"]) ?? 0
-        let expired = token.isEmpty || Date(timeIntervalSince1970: expMs / 1000) <= Date().addingTimeInterval(120)
-        if expired {   // 過期/將過期 → 主動續期(Claude.app 沒幫忙時)
-            (token, store) = try await refreshAndPersist(store)
+        let stores = try await BlockingDiscovery.runThrowing { try loadStores() }
+        var triedCredentials = Set<String>()
+        var lastAuthError: Error?
+
+        for (idx, candidate) in stores.enumerated() {
+            var store = candidate
+            var token = store.entry["token"] as? String ?? ""
+            let rt = store.entry["refreshToken"] as? String ?? ""
+            let credSig = "\(token)|\(rt)"
+            let inserted = triedCredentials.insert(credSig).inserted
+            if idx > 0 && !inserted { continue }
+
+            let expMs = number(store.entry["expiresAt"]) ?? 0
+            let expired = token.isEmpty || Date(timeIntervalSince1970: expMs / 1000) <= Date().addingTimeInterval(120)
+            if expired {   // 過期/將過期 → 主動續期(Claude.app 沒幫忙時)
+                do {
+                    (token, store) = try await refreshAndPersist(store)
+                } catch ProviderError.tokenExpired {
+                    lastAuthError = ProviderError.tokenExpired
+                    continue
+                }
+            }
+
+            var (code, data) = try await callUsage(token)
+            if code == 401 {   // token 意外失效 → 續期一次重試
+                do {
+                    (token, store) = try await refreshAndPersist(store)
+                } catch ProviderError.tokenExpired {
+                    lastAuthError = ProviderError.tokenExpired
+                    continue
+                }
+                (code, data) = try await callUsage(token)
+            }
+            if code == 429 { throw ProviderError.rateLimited }
+            if code == 401 || code == 403 {
+                lastAuthError = ProviderError.tokenExpired
+                continue
+            }
+            guard code == 200 else { throw ProviderError.http(code) }
+            return try parseUsageResponse(data, tokenCache: store.tokenCache, fallbackPlan: resolvePlan(for: store))
         }
 
-        var (code, data) = try await callUsage(token)
-        if code == 401 {   // token 意外失效 → 續期一次重試
-            (token, store) = try await refreshAndPersist(store)
-            (code, data) = try await callUsage(token)
-        }
-        if code == 429 { throw ProviderError.rateLimited }
-        if code == 401 { throw ProviderError.tokenExpired }
-        guard code == 200 else { throw ProviderError.http(code) }
-        return try parseUsageResponse(data, tokenCache: store.tokenCache)
+        throw lastAuthError ?? ProviderError.tokenExpired
     }
 
-    static func parseUsageResponse(_ data: Data, tokenCache: [String: Any]) throws -> ProviderUsage {
+    static func parseUsageResponse(_ data: Data, tokenCache: [String: Any], fallbackPlan: String? = nil) throws -> ProviderUsage {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw ProviderError.apiChanged("Claude /api/oauth/usage 回應不是 JSON。")
         }
@@ -291,7 +522,7 @@ enum ClaudeProvider {
         guard !buckets.isEmpty else {
             throw ProviderError.apiChanged("Claude usage 回應缺少已知 quota 欄位。")
         }
-        return ProviderUsage(provider: .claude, buckets: buckets, plan: parsePlan(tokenCache: tokenCache), error: nil, updatedAt: Date())
+        return ProviderUsage(provider: .claude, buckets: buckets, plan: parsePlan(tokenCache: tokenCache) ?? fallbackPlan, error: nil, updatedAt: Date())
     }
 
     private static func parseLegacyBuckets(_ obj: [String: Any]) -> [UsageBucket] {
@@ -385,17 +616,52 @@ enum ClaudeProvider {
     }
 
     /// 掃描所有 token 組,取最高方案名(claude_code 那組可能是較低的 claude_ai/pro,但帳號其實是 Max)。
-    static func parsePlan(tokenCache tc: [String: Any]) -> String? {
+    static func parsePlan(tokenCache tc: [String: Any], accountUuid: String? = nil) -> String? {
         var tiers: [String] = [], subs: [String] = []
-        for (_, v) in tc {
+        for (k, v) in tc {
             guard let d = v as? [String: Any] else { continue }
-            if let t = d["rateLimitTier"] as? String { tiers.append(t) }
-            if let s = d["subscriptionType"] as? String { subs.append(s) }
+            if let accountUuid {
+                let parsed = parseCacheKey(k)
+                if let entryAcct = parsed.accountUuid, entryAcct != accountUuid { continue }
+            }
+            if let t = d["rateLimitTier"] as? String { tiers.append(t.lowercased()) }
+            if let s = d["subscriptionType"] as? String { subs.append(s.lowercased()) }
         }
         if tiers.contains(where: { $0.contains("max_20x") }) { return "Max 20x" }
         if tiers.contains(where: { $0.contains("max_5x") })  { return "Max 5x" }
-        if subs.contains("max") { return "Max" }
+        if subs.contains("max") || tiers.contains(where: { $0.contains("claude_max") }) { return "Max" }
         if subs.contains("pro") { return "Pro" }
+        if subs.contains("team") { return "Team" }
+        if subs.contains("enterprise") { return "Enterprise" }
         return nil
+    }
+
+    /// 依序從目前 tokenCache、config.json 其他 tokenCache、最後 ~/.claude.json 的 oauthAccount 解析方案名（全程只讀本機檔案，不碰 Keychain）。
+    static func resolvePlan(for store: Store, claudeJsonPath: String = defaultClaudeJsonPath) -> String? {
+        if let p = parsePlan(tokenCache: store.tokenCache, accountUuid: store.accountUuid) { return p }
+        for tc in store.allTokenCaches {
+            if let p = parsePlan(tokenCache: tc, accountUuid: store.accountUuid) { return p }
+        }
+        guard let data = FileManager.default.contents(atPath: claudeJsonPath),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let oa = root["oauthAccount"] as? [String: Any] else {
+            return nil
+        }
+        if let want = store.accountUuid,
+           let got = oa["accountUuid"] as? String, !got.isEmpty,
+           want != got {
+            return nil
+        }
+        let tiers = [oa["organizationRateLimitTier"] as? String, oa["userRateLimitTier"] as? String]
+            .compactMap { $0?.lowercased() }
+        if tiers.contains(where: { $0.contains("max_20x") }) { return "Max 20x" }
+        if tiers.contains(where: { $0.contains("max_5x") })  { return "Max 5x" }
+        switch (oa["organizationType"] as? String)?.lowercased() {
+        case "claude_max":        return "Max"
+        case "claude_pro":        return "Pro"
+        case "claude_team":       return "Team"
+        case "claude_enterprise": return "Enterprise"
+        default:                  return nil
+        }
     }
 }
