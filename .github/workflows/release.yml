@@ -54,6 +54,10 @@ jobs:
           GEMINI_UNIFIED_CLIENT_SECRET: ${{ secrets.GEMINI_UNIFIED_CLIENT_SECRET }}
         run: |
           set -euo pipefail
+          umask 077
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            bash scripts/check-release-config.sh
+          fi
           if { [ -n "${GEMINI_CLIENT_ID:-}" ] && [ -n "${GEMINI_CLIENT_SECRET:-}" ]; } || { [ -n "${GEMINI_UNIFIED_CLIENT_ID:-}" ] && [ -n "${GEMINI_UNIFIED_CLIENT_SECRET:-}" ]; }; then
             python3 - <<'PY'
           import os, pathlib
@@ -110,6 +114,12 @@ jobs:
           else
             cp Secrets.example.swift Sources/UsageMeter/Secrets.swift
             echo "WARNING: Gemini secrets missing; using example placeholders"
+          fi
+
+          chmod 600 Sources/UsageMeter/Secrets.swift
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && grep -q 'YOUR_' Sources/UsageMeter/Secrets.swift; then
+            echo "::error::Release configuration contains a placeholder"
+            exit 1
           fi
 
       - name: Build & run self-tests (release gate)

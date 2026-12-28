@@ -1,6 +1,36 @@
 import Foundation
 
+private final class UsageRedirectPolicy: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        // 只有相同 HTTPS 來源可以接收原請求的標頭或表單。
+        guard let from = task.originalRequest?.url, let to = request.url,
+              Net.allowsRedirect(from: from, to: to) else { completionHandler(nil); return }
+        completionHandler(request)
+    }
+}
+
 enum Net {
+    static func allowsRedirect(from: URL, to: URL) -> Bool {
+        from.scheme?.lowercased() == "https" && to.scheme?.lowercased() == "https"
+            && from.host != nil && from.host?.lowercased() == to.host?.lowercased()
+            && (from.port ?? 443) == (to.port ?? 443) && to.user == nil && to.password == nil
+    }
+
+    static func privateConfiguration() -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.urlCredentialStorage = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return config
+    }
+
+    private static let session = URLSession(configuration: privateConfiguration(),
+                                            delegate: UsageRedirectPolicy(), delegateQueue: nil)
+
     /// 非同步 GET,回傳 (狀態碼, body)。
     static func get(_ urlString: String, headers: [String: String]) async throws -> (Int, Data) {
         try await send(urlString, method: "GET", headers: headers, body: nil)
@@ -32,7 +62,7 @@ enum Net {
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         let perfID = PerfMetrics.begin("NetworkRequest")
         defer { PerfMetrics.end("NetworkRequest", perfID) }
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await session.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
         return (code, data)
     }

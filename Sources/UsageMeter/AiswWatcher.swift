@@ -125,7 +125,18 @@ final class AiswWatcher: @unchecked Sendable {
             }
         }
 
+        // 原地寫入不一定改動父目錄。只額外監看與登入來源有關的具名一般檔。
+        func appendFile(_ parent: String, _ name: String) {
+            guard seen.contains(parent) else { return }
+            let path = (parent as NSString).appendingPathComponent(name)
+            var st = stat()
+            if Darwin.lstat(path, &st) == 0, st.st_mode & S_IFMT == S_IFREG, seen.insert(path).inserted {
+                paths.append(path)
+            }
+        }
+
         appendIfDirectory(aiswHome)
+        appendFile(aiswHome, "config.json")
         appendIfDirectory(profilesRootPath)
         appendIfDirectory(antigravityRootPath)
 
@@ -137,10 +148,17 @@ final class AiswWatcher: @unchecked Sendable {
         ) {
             for item in items {
                 appendIfDirectory(item.path)
+                appendFile(item.path, "keyring-secret.json")
             }
         }
 
         appendIfDirectory(geminiHome)
+        let cli = (geminiHome as NSString).appendingPathComponent("antigravity-cli")
+        appendIfDirectory(cli)
+        for suffix in ["", "-unified"] {
+            appendFile(cli, "antigravity-oauth-token" + suffix)
+            appendFile(geminiHome, "jetski-standalone-oauth-token" + suffix)
+        }
         return paths
     }
 
@@ -175,7 +193,8 @@ final class AiswWatcher: @unchecked Sendable {
 
         var st = stat()
         guard Darwin.fstat(fd, &st) == 0,
-              DirectoryWatcher.isSafeOpenedDirectory(fd: fd, stat: st) else {
+              (DirectoryWatcher.isSafeOpenedDirectory(fd: fd, stat: st)
+                || DirectoryWatcher.isSafeOpenedFile(fd: fd, stat: st)) else {
             Darwin.close(fd)
             return
         }
@@ -188,9 +207,7 @@ final class AiswWatcher: @unchecked Sendable {
         )
 
         let watchedPath = path
-        let isStructural = (watchedPath == aiswHome
-            || watchedPath == profilesRootPath
-            || watchedPath == antigravityRootPath)
+        let isStructural = st.st_mode & S_IFMT == S_IFDIR
 
         source.setEventHandler { [weak self] in
             guard let self, self.isRunning else { return }

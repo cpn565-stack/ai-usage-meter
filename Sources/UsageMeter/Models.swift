@@ -181,6 +181,12 @@ struct GeminiDiscovery: Equatable {
     var liveEmail: String? = nil
     var liveMismatch: Bool = false
     var hasKeyringProfiles: Bool = false
+
+    func selected(_ target: GeminiAccount) -> Bool {
+        guard let profile = target.aiswProfileName, aiswActiveProfile == profile else { return false }
+        return accounts.contains { $0.isActive && $0.aiswProfileName == profile
+            && $0.accountKey == target.accountKey && $0.email?.lowercased() == target.email?.lowercased() }
+    }
 }
 
 /// 單一 provider 的最新用量結果(成功或失敗)。
@@ -196,7 +202,10 @@ struct ProviderUsage: Equatable {
     /// 方案旁的補充資訊（例如 Codex 手動重置「×2 · 7/26」）。
     var planAccessory: String? = nil
     var error: String?
+    /// 最後一次成功取得額度的時間。失敗時僅更新 lastAttemptAt。
     var updatedAt: Date?
+    var lastAttemptAt: Date? = nil
+    var needsLogin: Bool = false
     var aiswProfileName: String? = nil
     var isActiveAccount: Bool = false
     var isLiveAccount: Bool = false

@@ -63,6 +63,9 @@ final class PanelViewController: NSViewController {
         var aisw: Bool
         var mismatch: Bool
         var switching: String?
+        var suggestion: String?
+        var statusNote: String?
+        var cliIsolated: Bool
         var showAccessory: Bool
         var compact: Bool
         var collapsible: Bool
@@ -438,6 +441,9 @@ final class PanelViewController: NSViewController {
             visibleEntries.append((usage, shown))
         }
 
+        let policy = store.quotaPolicy(at: now)
+        let suggested = store.switchingGeminiProfile == nil && isAiswAvailable
+            ? policy.suggestedSlot(in: visibleEntries.map(\.usage)) : nil
         let nextAttention = Self.attentionBannerInfo(entries: visibleEntries, multiCodex: multiCodex,
                                                         multiGemini: multiGemini, lang: language, now: now)
         if nextAttention != lastAttention || themeChanged {
@@ -482,6 +488,9 @@ final class PanelViewController: NSViewController {
             var metadata = usage
             metadata.buckets = []
             metadata.updatedAt = nil
+            metadata.lastAttemptAt = nil
+            let suggestion = suggested == usage.slotID ? policy.order.model : nil
+            let statusNote = quotaStatusNote(usage, shown: entry.shown, now: now)
             let isGemini = usage.provider == .gemini
             if isGemini && (usage.isActiveAccount || usage.isLiveAccount) {
                 expandedCompactSlots.remove(usage.slotID)
@@ -494,7 +503,7 @@ final class PanelViewController: NSViewController {
                 && multiGemini
                 && !usage.isActiveAccount
                 && !usage.isLiveAccount
-                && usage.error == nil
+                && statusNote == nil
                 && !entry.shown.isEmpty
                 && !isThisSwitching
             let isCompact = canCompactGemini && !expandedCompactSlots.contains(usage.slotID)
@@ -506,6 +515,8 @@ final class PanelViewController: NSViewController {
                 aisw: isGemini && isAiswAvailable,
                 mismatch: isGemini && store.geminiDiscovery.liveMismatch,
                 switching: isGemini ? store.switchingGeminiProfile : nil,
+                suggestion: suggestion, statusNote: statusNote,
+                cliIsolated: isGemini && Prefs.shared.isolateGeminiCliSwitch,
                 showAccessory: shouldShowPlanAccessory(usage),
                 compact: isCompact,
                 collapsible: canCompactGemini)
@@ -515,10 +526,10 @@ final class PanelViewController: NSViewController {
                 previous.update(entry.shown, now)
             } else {
                 let built = isCompact
-                    ? makeCompactGeminiCard(usage, shown: entry.shown, now: now)
+                    ? makeCompactGeminiCard(usage, shown: entry.shown, suggestion: suggestion, now: now)
                     : makeProviderCard(usage, shown: entry.shown,
                         multiCodex: multiCodex, multiGemini: multiGemini,
-                        collapsibleBackup: canCompactGemini, now: now)
+                        collapsibleBackup: canCompactGemini, suggestion: suggestion, statusNote: statusNote, now: now)
                 binding = CardBinding(structure: structure, view: built.view, update: built.update)
                 PerfMetrics.count("cardCreate")
                 layoutDirty = true
@@ -902,7 +913,28 @@ final class PanelViewController: NSViewController {
         return iconView
     }
 
-    private func makeGeminiActionPillButton(for usage: ProviderUsage) -> PillButton? {
+    private func quotaStatusNote(_ usage: ProviderUsage, shown: [UsageBucket], now: Date) -> String? {
+        let stale = usage.needsUpdate(at: now, interval: Prefs.shared.pollInterval, shown: shown)
+        guard stale || usage.error != nil else { return nil }
+        var parts: [String] = []
+        if usage.needsLogin {
+            parts.append(Loc.tr("usage.login", lang))
+        } else if stale {
+            parts.append(Loc.tr("usage.stale", lang))
+        }
+        if let last = usage.updatedAt {
+            let time = Calendar.current.isDate(last, inSameDayAs: now)
+                ? shortTime(last) : DateFormatter.localizedString(from: last, dateStyle: .short, timeStyle: .short)
+            parts.append(String(format: Loc.tr("usage.lastGood", lang), time))
+        }
+        if let attempt = usage.lastAttemptAt, usage.error != nil {
+            parts.append(String(format: Loc.tr("usage.attempt", lang), shortTime(attempt)))
+        }
+        if let error = usage.error { parts.append(error) }
+        return parts.joined(separator: " · ")
+    }
+
+    private func makeGeminiActionPillButton(for usage: ProviderUsage, suggestion: String?) -> PillButton? {
         guard usage.provider == .gemini,
               isAiswAvailable,
               let profile = usage.aiswProfileName, !profile.isEmpty else {
@@ -937,7 +969,7 @@ final class PanelViewController: NSViewController {
             btn.toolTip = Loc.tr("gemini.mismatch.tooltip", lang)
         } else {
             btn = PillButton(
-                title: Loc.tr("gemini.action.switch", lang),
+                title: Loc.tr(suggestion != nil ? "gemini.recommend" : "gemini.action.switch", lang),
                 textColor: Theme.switchAccent,
                 normalBg: Theme.switchNormalBg,
                 hoverBg: Theme.switchHoverBg,
@@ -946,12 +978,18 @@ final class PanelViewController: NSViewController {
                 action: #selector(switchGeminiTapped)
             )
         }
+        if let suggestion {
+            let model = suggestion == "partner" ? "Claude/GPT" : suggestion.capitalized
+            btn.toolTip = String(format: Loc.tr("gemini.suggestTip", lang), model)
+        } else if showSwitch {
+            btn.toolTip = Loc.tr("gemini.backup", lang)
+        }
         btn.identifier = NSUserInterfaceItemIdentifier(profile)
         btn.isEnabled = (store.switchingGeminiProfile == nil)
         return btn
     }
 
-    private func makeCompactGeminiCard(_ usage: ProviderUsage, shown: [UsageBucket], now: Date)
+    private func makeCompactGeminiCard(_ usage: ProviderUsage, shown: [UsageBucket], suggestion: String?, now: Date)
         -> (view: NSView, update: ([UsageBucket], Date) -> Void) {
         let cardLanguage = lang
         let slotID = usage.slotID
@@ -983,7 +1021,7 @@ final class PanelViewController: NSViewController {
         let chevron = makeChevronIndicator(symbolName: "chevron.right")
 
         var rowViews: [NSView] = [tile, name, spacer, pctLbl, chevron]
-        if let btn = makeGeminiActionPillButton(for: usage) {
+        if let btn = makeGeminiActionPillButton(for: usage, suggestion: suggestion) {
             rowViews.append(btn)
         }
 
@@ -1040,7 +1078,7 @@ final class PanelViewController: NSViewController {
 
     private func makeProviderCard(_ usage: ProviderUsage, shown: [UsageBucket],
                                   multiCodex: Bool, multiGemini: Bool,
-                                  collapsibleBackup: Bool = false, now: Date)
+                                  collapsibleBackup: Bool = false, suggestion: String?, statusNote: String?, now: Date)
         -> (view: NSView, update: ([UsageBucket], Date) -> Void) {
         var bucketUpdates: [String: (UsageBucket, Date) -> Void] = [:]
         var sharedResetLabel: NSTextField?
@@ -1073,8 +1111,22 @@ final class PanelViewController: NSViewController {
                     backgroundColor: Theme.brandBadgeBg(.gemini)
                 ))
             }
-            if multiGemini && usage.isActiveAccount {
-                head.addArrangedSubview(ActiveBadgeView(title: Loc.tr("gemini.profile.active", lang)))
+            if usage.isActiveAccount && (multiGemini || Prefs.shared.isolateGeminiCliSwitch) {
+                let badgeKey: String
+                if store.geminiDiscovery.liveMismatch {
+                    badgeKey = "gemini.mismatch.short"
+                } else if Prefs.shared.isolateGeminiCliSwitch {
+                    badgeKey = usage.isLiveAccount ? "gemini.cli.verified" : "gemini.cli.selected"
+                } else {
+                    badgeKey = "gemini.profile.active"
+                }
+                let badge = ActiveBadgeView(title: Loc.tr(badgeKey, lang))
+                if store.geminiDiscovery.liveMismatch {
+                    badge.toolTip = Loc.tr("gemini.cli.different", lang)
+                } else if Prefs.shared.isolateGeminiCliSwitch && !usage.isLiveAccount {
+                    badge.toolTip = Loc.tr("gemini.cli.unknown", lang)
+                }
+                head.addArrangedSubview(badge)
             }
             if (usage.isLiveAccount && !usage.isActiveAccount) || usage.geminiSource == .liveKeychain {
                 let liveBadge = makeBadge(
@@ -1125,7 +1177,7 @@ final class PanelViewController: NSViewController {
             head.addArrangedSubview(makeChevronIndicator(symbolName: "chevron.down"))
         }
 
-        if let btn = makeGeminiActionPillButton(for: usage) {
+        if let btn = makeGeminiActionPillButton(for: usage, suggestion: suggestion) {
             head.addArrangedSubview(btn)
         }
 
@@ -1157,8 +1209,8 @@ final class PanelViewController: NSViewController {
         col.translatesAutoresizingMaskIntoConstraints = false
         headItem.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true
 
-        if let e = usage.error {
-            let errRow = makeErrorRow(e)
+        if let statusNote {
+            let errRow = makeErrorRow(statusNote)
             col.addArrangedSubview(errRow)
             errRow.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true
             col.setCustomSpacing(5, after: errRow)

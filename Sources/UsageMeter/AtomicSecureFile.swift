@@ -338,7 +338,8 @@ enum AtomicSecureFile {
         to filePath: String,
         permissions: mode_t = 0o600,
         fileManager: FileManager = .default,
-        beforeSwapHookForTest: (() throws -> Void)? = nil
+        beforeSwapHookForTest: (() throws -> Void)? = nil,
+        swap: (String, String) -> Int32 = { Darwin.renamex_np($0, $1, UInt32(RENAME_SWAP)) }
     ) throws -> Bool {
         guard let initialResolved = try? resolveTargetPath(filePath, fileManager: fileManager),
               initialResolved == expected.resolvedPath else {
@@ -357,7 +358,7 @@ enum AtomicSecureFile {
         var tmpPath = ""
         for _ in 0..<3 {
             let candidate = (parentPath as NSString).appendingPathComponent(
-                ".\(baseName)\(tempMarker)\(pid).\(UUID().uuidString)"
+                ".\(baseName).umcas.\(pid).\(UUID().uuidString)"
             )
             fd = Darwin.open(candidate, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, permissions)
             if fd >= 0 {
@@ -432,62 +433,36 @@ enum AtomicSecureFile {
             return false
         }
 
-        if Darwin.renamex_np(tmpPath, resolvedPath, UInt32(RENAME_SWAP)) == 0 {
-            // 交換後核對 tmpPath 上被換出的實體檔案是否確為 expected 快照。
-            if matchesSnapshot(expected, atExactPath: tmpPath) {
-                _ = Darwin.unlink(tmpPath)
-                shouldUnlinkTmp = false
-                let dirFD = Darwin.open(parentPath, O_RDONLY | O_DIRECTORY)
-                if dirFD >= 0 {
-                    _ = Darwin.fsync(dirFD)
-                    _ = Darwin.close(dirFD)
-                }
-                return true
-            }
-
-            // 微秒級跨行程競態：tmpPath 現持有外部剛寫入的新檔，若目標仍為本行程暫存檔則立即原位換回外部新檔。
-            for _ in 0..<3 {
-                var curTarget = stat()
-                guard Darwin.lstat(resolvedPath, &curTarget) == 0 else { break }
-                if curTarget.st_dev == stagedDev && curTarget.st_ino == stagedIno {
-                    _ = Darwin.renamex_np(tmpPath, resolvedPath, UInt32(RENAME_SWAP))
-                } else {
-                    var curTmp = stat()
-                    if Darwin.lstat(tmpPath, &curTmp) == 0,
-                       curTmp.st_ino != stagedIno,
-                       (curTmp.st_mtimespec.tv_sec > curTarget.st_mtimespec.tv_sec ||
-                        (curTmp.st_mtimespec.tv_sec == curTarget.st_mtimespec.tv_sec &&
-                         curTmp.st_mtimespec.tv_nsec > curTarget.st_mtimespec.tv_nsec)) {
-                        _ = Darwin.renamex_np(tmpPath, resolvedPath, UInt32(RENAME_SWAP))
-                    }
-                    break
-                }
-            }
-            return false
-        } else {
+        // 從第一次交換起，暫存路徑有可能持有另一個程式最新的憑證。
+        // 使用獨立的 .umcas. 名稱，避免日後清除過期 .umtmp. 時一同刪除。
+        guard swap(tmpPath, resolvedPath) == 0 else {
             let err = errno
-            if err == ENOENT {
-                return false
-            }
-            if err == ENOTSUP || err == EINVAL {
-                guard (try? resolveTargetPath(filePath, fileManager: fileManager)) == resolvedPath,
-                      matchesSnapshot(expected, atExactPath: resolvedPath) else {
-                    return false
-                }
-                if Darwin.rename(tmpPath, resolvedPath) != 0 {
-                    let renErr = errno
-                    throw posixError(renErr, path: resolvedPath)
-                }
-                shouldUnlinkTmp = false
-                let dirFD = Darwin.open(parentPath, O_RDONLY | O_DIRECTORY)
-                if dirFD >= 0 {
-                    _ = Darwin.fsync(dirFD)
-                    _ = Darwin.close(dirFD)
-                }
-                return true
-            }
+            if err == ENOENT || err == ENOTSUP || err == EINVAL { return false }
             throw posixError(err, path: resolvedPath)
         }
+        shouldUnlinkTmp = false
+        if matchesSnapshot(expected, atExactPath: tmpPath) {
+            _ = Darwin.unlink(tmpPath)
+            let dirFD = Darwin.open(parentPath, O_RDONLY | O_DIRECTORY)
+            if dirFD >= 0 {
+                _ = Darwin.fsync(dirFD)
+                _ = Darwin.close(dirFD)
+            }
+            return true
+        }
+
+        func isOurStagedFile(_ path: String) -> Bool {
+            var st = stat()
+            return Darwin.lstat(path, &st) == 0 && st.st_dev == stagedDev && st.st_ino == stagedIno
+        }
+        // 僅在目標仍為本次寫入時換回。回復失敗或目標再被更新時，保留兩份資料。
+        if isOurStagedFile(resolvedPath) {
+            guard swap(tmpPath, resolvedPath) == 0 else {
+                throw posixError(errno, path: tmpPath)
+            }
+            if isOurStagedFile(tmpPath) { _ = Darwin.unlink(tmpPath) }
+        }
+        return false
     }
 
     /// 若既有一般檔屬於當前使用者且含有 group/other 權限位元（如舊版遺留 `0o644`），無損內容收緊為 `0o600`。

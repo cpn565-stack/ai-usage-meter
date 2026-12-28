@@ -9,7 +9,11 @@ func fetchProvider(_ p: ProviderID) async throws -> ProviderUsage {
     case .codex:
         let includeReset = await MainActor.run { Prefs.shared.showCodexResetCredits }
         return try await CodexProvider.fetch(includeResetCredits: includeReset)
-    case .gemini: return try await GeminiProvider.fetch()
+    case .gemini:
+        let (keyring, isolated) = await MainActor.run {
+            (Prefs.shared.readAiswKeyringProfiles, Prefs.shared.isolateGeminiCliSwitch)
+        }
+        return try await GeminiProvider.fetch(includeSystemKeyring: keyring, isolateCliSlot: isolated)
     case .grok:    return try await GrokProvider.fetch()
     case .grokBot: return try await GrokBotProvider.fetch()
     }
@@ -331,6 +335,17 @@ final class UsageStore: ObservableObject {
         }
     }
 
+    /// 隔離或鑰匙圈政策更動時，不保留前一個登入環境的顯示結果與續期狀態。
+    func geminiLoginPolicyChanged() {
+        GeminiProvider.resetAccountCacheInMemory()
+        GeminiProvider.resetLiveKeychainDenialGuard()
+        geminiDiscovery = GeminiDiscovery(accounts: [], skipped: [])
+        geminiSwitchError = nil
+        pendingGeminiDiskSync = false
+        disableProvider(.gemini)
+        providerSettingsChanged(.gemini)
+    }
+
     /// Called by settings immediately after a source/account/keychain policy change.
     func providerSettingsChanged(_ p: ProviderID) {
         providerEpoch[p, default: 0] += 1
@@ -413,21 +428,46 @@ final class UsageStore: ObservableObject {
         roundAttempts[p] = tally
     }
 
-    /// 透過 `aisw use antigravity <profile>` 一鍵切換 Antigravity 帳號，成功後立即做磁碟增量同步。
+    /// 舊查詢不得在手動切換後把前一個帳號的狀態寫回。磁碟監看事件會合併處理。
     func switchGeminiProfile(_ profileName: String) async {
-        guard switchingGeminiProfile == nil else { return }
-        await credentialPreparation?.value
-        guard switchingGeminiProfile == nil else { return }
+        guard switchingGeminiProfile == nil, Prefs.shared.isProviderEnabled(.gemini),
+              let target = geminiDiscovery.accounts.first(where: { $0.aiswProfileName == profileName }),
+              Prefs.shared.isGeminiAccountEnabled(target.accountKey) else { return }
         switchingGeminiProfile = profileName
         geminiSwitchError = nil
-        defer { switchingGeminiProfile = nil }
-        let isolateCliSlot = Prefs.shared.isolateGeminiCliSwitch
-        let switchProfile = dependencies.geminiSwitch
+        defer {
+            switchingGeminiProfile = nil
+            scheduleNextResetWakeupIfNeeded()
+            if pendingGeminiDiskSync && !inFlightProviders.contains(.gemini) {
+                Task { [weak self] in await self?.syncGeminiFromDisk() }
+            }
+        }
+        let isolated = Prefs.shared.isolateGeminiCliSwitch
+        let initial = epoch(for: .gemini)
+        await credentialPreparation?.value
+        guard accepts(.gemini, epoch: initial) else { return }
         do {
-            try await switchProfile(profileName, isolateCliSlot)
-            await syncGeminiFromDisk()
+            try await dependencies.geminiSwitch(profileName, isolated)
         } catch {
+            guard accepts(.gemini, epoch: initial) else { return }
             geminiSwitchError = error.localizedDescription
+            // 命令失敗或逾時前，aisw 仍可能已更新磁碟。
+            pendingGeminiDiskSync = true
+            return
+        }
+        guard accepts(.gemini, epoch: initial), isolated == Prefs.shared.isolateGeminiCliSwitch else { return }
+        providerEpoch[.gemini, default: 0] += 1
+        let current = epoch(for: .gemini)
+        while inFlightProviders.contains(.gemini) {
+            await withCheckedContinuation { providerWaiters[.gemini, default: []].append($0) }
+            guard accepts(.gemini, epoch: current) else { return }
+        }
+        await syncGeminiFromDisk(confirming: target)
+        guard accepts(.gemini, epoch: current) else { return }
+        if !geminiDiscovery.selected(target) {
+            geminiSwitchError = Loc.tr("gemini.cli.notSelected", Prefs.shared.language)
+        } else if geminiDiscovery.liveMismatch {
+            geminiSwitchError = Loc.tr("gemini.cli.different", Prefs.shared.language)
         }
     }
 
@@ -435,20 +475,26 @@ final class UsageStore: ObservableObject {
     /// 僅 metadata 變動（isActive / isLiveActive / displayLabel / aiswProfileName）時就地更新、零網路呼叫；
     /// 新增帳號或憑證有異動時才清除其 backoff 並單獨抓取。
     func syncGeminiFromDisk() async {
+        await syncGeminiFromDisk(confirming: nil)
+    }
+
+    private func syncGeminiFromDisk(confirming target: GeminiAccount?) async {
         guard Prefs.shared.isProviderEnabled(.gemini) else { return }
-        await credentialPreparation?.value
+        if target == nil { await credentialPreparation?.value }
         guard Prefs.shared.isProviderEnabled(.gemini) else { return }
-        if inFlightProviders.contains(.gemini) {
+        if inFlightProviders.contains(.gemini) || (switchingGeminiProfile != nil && target == nil) {
             pendingGeminiDiskSync = true
             return
         }
         inFlightProviders.insert(.gemini)
         syncingOnly.insert(.gemini)
         defer { finishProvider(.gemini) }
+        var confirmation = target
         repeat {
             pendingGeminiDiskSync = false
             let current = epoch(for: .gemini)
-            await performSyncGeminiFromDisk(epoch: current)
+            await performSyncGeminiFromDisk(epoch: current, confirming: confirmation)
+            confirmation = nil
         } while pendingGeminiDiskSync && Prefs.shared.isProviderEnabled(.gemini) && !Task.isCancelled
         syncingOnly.remove(.gemini)
         while pendingProviderRefresh.contains(.gemini) && Prefs.shared.isProviderEnabled(.gemini) && !Task.isCancelled {
@@ -484,7 +530,8 @@ final class UsageStore: ObservableObject {
             } else {
                 var cur = results[slot] ?? .empty(p)
                 cur.error = error.localizedDescription
-                cur.updatedAt = Date()
+                cur.needsLogin = false
+                cur.lastAttemptAt = dependencies.now()
                 commitResult(cur, slot: slot)
             }
         }
@@ -538,7 +585,7 @@ final class UsageStore: ObservableObject {
             let message = ProviderError.noCredentials(p.displayName).errorDescription
             if usage.error != message || usage.isActiveAccount || usage.isLiveAccount {
                 usage.error = message
-                usage.updatedAt = Date()
+                usage.lastAttemptAt = dependencies.now()
                 usage.isActiveAccount = false
                 usage.isLiveAccount = false
                 next[slot] = usage
@@ -592,7 +639,7 @@ final class UsageStore: ObservableObject {
                 recordAttempt(.codex, error: ProviderError.noCredentials("Codex"))
                 var empty = ProviderUsage.empty(.codex)
                 empty.error = ProviderError.noCredentials("~/.codex/auth.json").errorDescription
-                empty.updatedAt = Date()
+                empty.lastAttemptAt = dependencies.now()
                 next[ProviderID.codex.rawValue] = empty
             }
             commitResults(next)
@@ -653,7 +700,8 @@ final class UsageStore: ObservableObject {
                     } else {
                         var failed = previous
                         failed.error = error.localizedDescription
-                        failed.updatedAt = Date()
+                        failed.needsLogin = false
+                        failed.lastAttemptAt = dependencies.now()
                         commitResult(failed, slot: slot)
                     }
                 }
@@ -728,7 +776,7 @@ final class UsageStore: ObservableObject {
         await fetchGeminiAccounts(wanted, respectBackoff: true, epoch: epoch)
     }
 
-    private func performSyncGeminiFromDisk(epoch: Int) async {
+    private func performSyncGeminiFromDisk(epoch: Int, confirming target: GeminiAccount? = nil) async {
         let includeKeyring = Prefs.shared.readAiswKeyringProfiles
         let isolateCliSlot = Prefs.shared.isolateGeminiCliSwitch
         let discover = dependencies.geminiDiscovery
@@ -759,7 +807,7 @@ final class UsageStore: ObservableObject {
                 backoffStep[key] = nil
             }
             if geminiDiscovery != discovery { geminiDiscovery = discovery }
-            if hadAccounts && stale.isEmpty {
+            if target == nil && hadAccounts && stale.isEmpty {
                 await refreshSingleSlot(.gemini, epoch: epoch)
             }
             return
@@ -803,7 +851,9 @@ final class UsageStore: ObservableObject {
             }
             let missingResult = (results[slot] == nil)
 
-            if credsChanged || missingResult {
+            let verify = target.map { discovery.selected($0) && !discovery.liveMismatch
+                && $0.accountKey == account.accountKey && account.isActive } ?? false
+            if verify || credsChanged || missingResult {
                 backoffUntil[slot] = nil
                 backoffStep[slot] = nil
                 if var existing = results[slot] {
@@ -823,6 +873,7 @@ final class UsageStore: ObservableObject {
         }
 
         if geminiDiscovery != discovery { geminiDiscovery = discovery }
+        if let target, !discovery.selected(target) || discovery.liveMismatch { return }
         if !toFetch.isEmpty {
             await fetchGeminiAccounts(toFetch, respectBackoff: false, epoch: epoch)
         }
@@ -866,6 +917,13 @@ final class UsageStore: ObservableObject {
                       Prefs.shared.isolateGeminiCliSwitch == isolateCliSlot else { continue }
                 switch outcome {
                 case .success(var usage):
+                    guard (usage.accountKey.isEmpty || usage.accountKey == account.accountKey),
+                          usage.accountEmail == nil || account.email == nil ||
+                            usage.accountEmail?.lowercased() == account.email?.lowercased() else {
+                        applyGeminiOtherFailure(account: account, slot: slot,
+                            message: Loc.tr("gemini.cli.different", Prefs.shared.language))
+                        continue
+                    }
                     recordAttempt(.gemini, error: nil)
                     applyAccountMetadata(account, to: &usage)
                     commitResult(usage, slot: slot)
@@ -884,7 +942,7 @@ final class UsageStore: ObservableObject {
         }
     }
 
-    /// 套用 Gemini 單帳號失敗（保留既有 buckets 與 plan，只更新 metadata、error 與 updatedAt）。
+    /// 套用 Gemini 單帳號失敗（保留既有 buckets 與 plan，只更新 metadata、error 與 lastAttemptAt）。
     func applyGeminiFailureForAccount(_ account: GeminiAccount, error: Error) {
         let slot = GeminiProvider.placeholder(account).slotID
         if let pe = error as? ProviderError {
@@ -904,7 +962,8 @@ final class UsageStore: ObservableObject {
         var existing = results[slot] ?? GeminiProvider.placeholder(account)
         applyAccountMetadata(account, to: &existing)
         existing.error = message
-        existing.updatedAt = Date()
+        existing.needsLogin = false
+        existing.lastAttemptAt = dependencies.now()
         commitResult(existing, slot: slot)
     }
 
@@ -961,7 +1020,11 @@ final class UsageStore: ObservableObject {
         if !isFixture { MaintenanceNotifier.notifyIfNeeded(provider: provider, error: error) }
         var cur = existing
         cur.error = error.errorDescription
-        cur.updatedAt = now
+        cur.lastAttemptAt = now
+        switch error {
+        case .tokenExpired, .http(401): cur.needsLogin = true
+        default: cur.needsLogin = false
+        }
         commitResult(cur, slot: slot)
     }
 
@@ -981,7 +1044,12 @@ final class UsageStore: ObservableObject {
         scheduleNextResetWakeupIfNeeded()
     }
 
-    private func commitResult(_ usage: ProviderUsage?, slot: String) {
+    private func commitResult(_ incoming: ProviderUsage?, slot: String) {
+        var usage = incoming
+        if usage?.error == nil, let updated = usage?.updatedAt {
+            usage?.lastAttemptAt = updated
+            usage?.needsLogin = false
+        }
         guard results[slot] != usage else { return }
         var next = results
         next[slot] = usage
@@ -995,8 +1063,7 @@ final class UsageStore: ObservableObject {
             if p == .codex {
                 out.append(contentsOf: items.sorted(by: Self.codexDisplayOrder))
             } else if p == .gemini, items.contains(where: { !$0.accountKey.isEmpty }) {
-                let scores = Dictionary(uniqueKeysWithValues: items.map { ($0.slotID, geminiUsageScore($0)) })
-                out.append(contentsOf: items.sorted { geminiDisplayOrder($0, $1, scores: scores) })
+                out.append(contentsOf: quotaPolicy(at: dependencies.now()).ordered(items, visible: enabledBuckets(for:)))
             } else if let usage = items.first {
                 out.append(usage)
             }
@@ -1004,38 +1071,11 @@ final class UsageStore: ObservableObject {
         return out
     }
 
-    private func geminiDisplayOrder(_ a: ProviderUsage, _ b: ProviderUsage, scores: [String: Double?]) -> Bool {
-        let active = geminiDiscovery.accounts.first(where: \.isActive)?.accountKey
-        let aActive = a.isActiveAccount || (!a.accountKey.isEmpty && a.accountKey == active)
-        let bActive = b.isActiveAccount || (!b.accountKey.isEmpty && b.accountKey == active)
-        if aActive != bActive { return aActive }
-
-        if geminiDiscovery.liveMismatch {
-            if a.isLiveAccount != b.isLiveAccount { return a.isLiveAccount }
-        }
-
-        if Prefs.shared.geminiSortOrder == .activeThenLowestUsage {
-            let sa = scores[a.slotID] ?? nil
-            let sb = scores[b.slotID] ?? nil
-            switch (sa, sb) {
-            case let (x?, y?) where x != y:
-                return x < y
-            case (_?, nil):
-                return true
-            case (nil, _?):
-                return false
-            default:
-                break
-            }
-        }
-
-        let la = a.accountLabel ?? ""
-        let lb = b.accountLabel ?? ""
-        return la.localizedStandardCompare(lb) == .orderedAscending
-    }
-
-    private func geminiUsageScore(_ usage: ProviderUsage) -> Double? {
-        enabledBuckets(for: usage).map(\.usedPercent).max() ?? usage.worstPercent
+    func quotaPolicy(at now: Date) -> GeminiQuotaPolicy {
+        GeminiQuotaPolicy(order: Prefs.shared.geminiSortOrder, now: now,
+                          interval: Prefs.shared.pollInterval,
+                          selectedKey: geminiDiscovery.accounts.first(where: \.isActive)?.accountKey,
+                          mismatch: geminiDiscovery.liveMismatch)
     }
 
     var visibleCodexCount: Int {
@@ -1166,22 +1206,14 @@ final class UsageStore: ObservableObject {
     var menuBarPercent: Double? {
         let prefs = Prefs.shared
         if prefs.menuProvider == "all" {
-            return orderedUsages()
-                .filter { isUsageIncludedInMenuAll($0) }
+            let included = geminiSlotsForMenuAll()
+            return results.values
+                .filter { $0.provider != .gemini || included.contains($0.slotID) }
                 .flatMap { enabledBuckets(for: $0) }
                 .map(\.usedPercent)
                 .max()
-        } else if prefs.menuProvider == Self.activeGeminiMenuID {
-            guard let usage = activeGeminiUsage() else { return nil }
-            let buckets = enabledBuckets(for: usage)
-            if !prefs.menuBucketKey.isEmpty,
-               let bucket = buckets.first(where: { $0.key == prefs.menuBucketKey }) {
-                return bucket.usedPercent
-            } else {
-                return buckets.map(\.usedPercent).max()
-            }
         } else if prefs.menuProvider.hasPrefix("codex:") || prefs.menuProvider.hasPrefix("gemini:"),
-                  let usage = results[prefs.menuProvider] {
+                  let usage = menuTargetUsage(for: prefs.menuProvider) {
             if !prefs.menuBucketKey.isEmpty,
                let bucket = enabledBuckets(for: usage).first(where: { $0.key == prefs.menuBucketKey }) {
                 return bucket.usedPercent
@@ -1255,43 +1287,35 @@ final class UsageStore: ObservableObject {
         scheduledResetProviders.removeAll()
     }
 
-    private func isUsageIncludedInMenuAll(_ usage: ProviderUsage) -> Bool {
-        guard Prefs.shared.isProviderEnabled(usage.provider) else { return false }
-        if usage.provider == .codex, !usage.accountKey.isEmpty,
-           !Prefs.shared.isCodexAccountEnabled(usage.accountKey) {
-            return false
+    /// 「全部最高」與重置排程共用同一份名單。已有選擇時不把備用帳號當成主力。
+    private func geminiSlotsForMenuAll() -> Set<String> {
+        let prefs = Prefs.shared
+        guard prefs.isProviderEnabled(.gemini), switchingGeminiProfile == nil,
+              !geminiDiscovery.liveMismatch else { return [] }
+        let slots = results.values.filter {
+            $0.provider == .gemini && ($0.accountKey.isEmpty || prefs.isGeminiAccountEnabled($0.accountKey))
         }
-        if usage.provider == .gemini {
-            if !usage.accountKey.isEmpty, !Prefs.shared.isGeminiAccountEnabled(usage.accountKey) {
-                return false
-            }
-            let geminiSlots = usages(for: .gemini).filter {
-                $0.accountKey.isEmpty || Prefs.shared.isGeminiAccountEnabled($0.accountKey)
-            }
-            if geminiSlots.count > 1 {
-                let activeKey = geminiDiscovery.accounts.first(where: \.isActive)?.accountKey
-                let hasPrimary = geminiSlots.contains {
-                    $0.isActiveAccount || $0.isLiveAccount || (!$0.accountKey.isEmpty && $0.accountKey == activeKey)
-                }
-                if hasPrimary {
-                    return usage.isActiveAccount || usage.isLiveAccount || (!usage.accountKey.isEmpty && usage.accountKey == activeKey)
-                }
-            }
+        let activeKey = geminiDiscovery.accounts.first(where: \.isActive)?.accountKey
+        let selected = geminiDiscovery.aiswActiveProfile
+        let primary = slots.filter { slot in
+            if let selected, !selected.isEmpty { return slot.aiswProfileName == selected }
+            if let activeKey { return slot.accountKey == activeKey }
+            return slot.isActiveAccount || slot.isLiveAccount
         }
-        return true
+        let fallback = selected?.isEmpty != false && activeKey == nil && primary.isEmpty
+        return Set((fallback ? slots : primary).filter { $0.error == nil }.map(\.slotID))
     }
 
     private func menuTargetUsage(for mp: String) -> ProviderUsage? {
-        if mp == Self.activeGeminiMenuID {
-            return activeGeminiUsage()
-        }
-        return results[mp]
+        guard mp == Self.activeGeminiMenuID else { return results[mp] }
+        guard let usage = activeGeminiUsage(), geminiSlotsForMenuAll().contains(usage.slotID) else { return nil }
+        return usage
     }
 
     private struct MenuBarDriverSnapshot {
         enum Mode {
             case none
-            case all(includedGeminiSlots: Set<String>?, maxPercent: Double)
+            case all(includedGeminiSlots: Set<String>, maxPercent: Double)
             case singleSlot(slotID: String, requiredBucketKey: String?, maxPercent: Double)
             case provider(provider: ProviderID, requiredBucketKey: String?, maxPercent: Double)
         }
@@ -1303,7 +1327,7 @@ final class UsageStore: ObservableObject {
             case .none:
                 return false
             case .all(let includedGeminiSlots, let maxPercent):
-                if usage.provider == .gemini, let allowed = includedGeminiSlots, !allowed.contains(usage.slotID) {
+                if usage.provider == .gemini, !includedGeminiSlots.contains(usage.slotID) {
                     return false
                 }
                 return bucket.usedPercent == maxPercent
@@ -1323,29 +1347,14 @@ final class UsageStore: ObservableObject {
         let prefs = Prefs.shared
         let mp = prefs.menuProvider
         if mp == "all" {
-            var geminiEnabled: [ProviderUsage] = []
-            for usage in results.values where usage.provider == .gemini && prefs.isProviderEnabled(.gemini) {
-                if usage.accountKey.isEmpty || prefs.isGeminiAccountEnabled(usage.accountKey) {
-                    geminiEnabled.append(usage)
-                }
-            }
-            var restrictedGeminiSlots: Set<String>? = nil
-            if geminiEnabled.count > 1 {
-                let activeKey = geminiDiscovery.accounts.first(where: \.isActive)?.accountKey
-                let primaries = geminiEnabled.filter {
-                    $0.isActiveAccount || $0.isLiveAccount || (!$0.accountKey.isEmpty && $0.accountKey == activeKey)
-                }
-                if !primaries.isEmpty {
-                    restrictedGeminiSlots = Set(primaries.map(\.slotID))
-                }
-            }
+            let restrictedGeminiSlots = geminiSlotsForMenuAll()
             var maxPct: Double? = nil
             for usage in results.values {
                 guard prefs.isProviderEnabled(usage.provider) else { continue }
                 if usage.provider == .codex, !usage.accountKey.isEmpty, !prefs.isCodexAccountEnabled(usage.accountKey) { continue }
                 if usage.provider == .gemini {
                     if !usage.accountKey.isEmpty, !prefs.isGeminiAccountEnabled(usage.accountKey) { continue }
-                    if let allowed = restrictedGeminiSlots, !allowed.contains(usage.slotID) { continue }
+                    if !restrictedGeminiSlots.contains(usage.slotID) { continue }
                 }
                 for b in enabledBuckets(for: usage) {
                     if maxPct == nil || b.usedPercent > maxPct! {

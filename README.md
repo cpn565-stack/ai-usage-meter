@@ -32,6 +32,16 @@ Built with native AppKit (`NSStatusItem` + `NSPopover`). No Dock icon, no backgr
 - **Auto token refresh** — refreshes OAuth tokens and writes them back atomically (`0600`) when needed.
 - **Configurable & adaptive UI** — Appearance mode (`System` / `Light` / `Dark`), screen-adaptive popover height (`PopoverHeightPolicy`), poll interval, launch at login, visible buckets, and UI language (繁體中文 / 日本語 / English).
 
+### Choosing a Gemini profile
+
+The selected profile stays at the top. The default order puts backups with an unknown weekly reset next, followed by the latest Gemini weekly reset down to the soonest at the bottom. Only the Gemini weekly reset moves these cards. The five-hour window, other models and usage percentages have no effect on this order. You can change the order in Preferences.
+
+A **★** on a Switch button marks the eligible backup with the most quota left for Gemini, or for the model chosen in Preferences. UsageMeter uses the tighter of the five-hour and weekly limits, including hidden rows. Argon can report a weekly limit alone. Failed, expired, incomplete and exhausted readings are skipped. Switching is always manual.
+
+**CLI selected** means that `aisw` selected the profile. **CLI verified** means the observed login also matches. UsageMeter checks the selection again and requests fresh quota after switching. A mismatch hides the active percentage and suggestions. Failed requests keep the time of the last successful reading.
+
+To keep Antigravity desktop and CLI logins separate, enable CLI isolation in Preferences and use `AGY_UNIFIED_LOGIN=0` in shells running `agy`. A profile change does not tell you which account an already running job uses.
+
 ## Requirements (per provider)
 
 | Provider | Sign in with | Local credential source |
@@ -50,14 +60,15 @@ You only need the apps for the providers you enable in Preferences.
 cp Secrets.example.swift Sources/UsageMeter/Secrets.swift   # first time only
 # 編輯 Secrets.swift:填入 Antigravity 桌面 OAuth client id/secret
 # (從本機 Antigravity IDE.app 的 oauthClient 模組可見;公開 desktop client,非個人密碼)
-./scripts/verify.sh           # build + parser + layout self-tests (required before release)
+./scripts/verify.sh --offline # routine Debug and Release checks with fixtures, no UI or live logins
+./scripts/verify.sh           # full release verification, includes AppKit tests and credential diagnostics
 ./package.sh                  # → UsageMeter.app
 ./make-dmg.sh                 # → UsageMeter-<version>.dmg
 VERSION=0.3.0 ./make-dmg.sh
 
 swift run UsageMeter --once                    # fetch once to terminal
 swift run UsageMeter --diagnose                # read-only credential check
-swift run UsageMeter --self-test               # full offline test suite (parsers + layout + performance)
+swift run UsageMeter --self-test               # full suite including AppKit layout and performance
 swift run UsageMeter --self-test-performance   # performance, concurrency & watcher regression tests only
 swift run UsageMeter --render-preview /tmp/um  # render offline Light/Dark popover & settings PNGs
 ```
@@ -78,13 +89,13 @@ GitHub **push protection** blocks committing Google OAuth client strings. Keep t
    - `GEMINI_UNIFIED_CLIENT_SECRET` — matching `GOCSPX-…` secret from the unified client
 3. Tag release builds inject these into `Secrets.swift` before packaging (see `.github/workflows/release.yml`).
 
-Without those secrets, CI still builds, but **prebuilt Gemini token refresh will not work** until users build from source with a filled `Secrets.swift`. Claude / Codex / Grok do not need these secrets.
+Tag builds stop before packaging if any of the four settings is missing, malformed or a placeholder. Development builds can still use the example file for offline checks.
 
 ## How it works
 
 - **Claude** — decrypts Electron `safeStorage` token cache (`oauth:tokenCacheV2` / legacy), calls `GET /api/oauth/usage`, refreshes via `platform.claude.com`.
-- **Codex** — discovers unique ChatGPT accounts in `~/.codex` and sibling `~/.codex-*` homes (deduped by `account_id`; nested copies inside `~/.codex/` are ignored), calls the ChatGPT backend usage API per account, refreshes via `auth.openai.com`, and writes rotated tokens only to that account's canonical `auth.json`.
-- **Gemini** — By default reads only file-backed `aisw` Antigravity profiles (`$AISW_HOME` / `~/.aisw`, reading `config.json` labels, skipping `api_key` profiles) and `~/.gemini/jetski-standalone-oauth-token`, making zero macOS Keychain calls when file-backed profiles exist. Opting in via Preferences also unions/rescues the live `gemini/antigravity` Keychain session (enabling live-mismatch detection) and `aisw` `system_keyring` profiles (deduped by email; active `aisw` profile wins ties). Watches `aisw` / `~/.gemini` directories for instant incremental sync and supports one-click `aisw use antigravity <profile>` switching plus sorting by name or lowest usage. Calls Cloud Code `retrieveUserQuotaSummary` (official **Gemini Models** / **Claude and GPT models** × weekly + 5h); falls back to `fetchAvailableModels` if needed. Refresh uses the public Antigravity desktop OAuth client in `Secrets.example.swift` and writes new access tokens only to UsageMeter's own `0600` cache (never writes back to `aisw` files, `jetski`, or shared Keychain).
+- **Codex** — discovers unique ChatGPT accounts in `~/.codex` and sibling `~/.codex-*` homes (grouped by workspace and user seat, with nested copies inside `~/.codex/` ignored), calls the ChatGPT backend usage API per account, refreshes via `auth.openai.com`, and writes rotated tokens only to that account's canonical `auth.json`.
+- **Gemini** — By default reads only file-backed `aisw` Antigravity profiles (`$AISW_HOME` / `~/.aisw`, reading `config.json` labels, skipping `api_key` profiles) and `~/.gemini/jetski-standalone-oauth-token`, without reading the macOS Keychain. Opting in via Preferences also unions/rescues the live `gemini/antigravity` Keychain session (enabling live-mismatch detection) and `aisw` `system_keyring` profiles (deduped by email; active `aisw` profile wins ties). Watches `aisw` / `~/.gemini` directories for instant incremental sync and supports one-click `aisw use antigravity <profile>` switching with weekly reset, name, usage and model-specific remaining quota sorting. Calls Cloud Code `retrieveUserQuotaSummary` (official **Gemini Models** / **Claude and GPT models** × weekly + 5h); falls back to `fetchAvailableModels` if needed. Refresh uses the configured Antigravity OAuth client and caches renewed credentials separately by account, profile, source and login mode in private `0600` files (never writes back to `aisw` files, `jetski`, or shared Keychain).
 - **Grok** — `~/.grok/auth.json` → `cli-chat-proxy.grok.com/v1/billing?format=credits` (weekly total + product split).
 - **Grok Bot** — reads the plaintext `weekly-usage.cache` blob Grok Bot stores under `sand-client-persistence` (base32 filename). One weekly percent, plan label, and reset time. Picks the cache for the active account slot when that file exists. Does not call the sand API and does not decrypt "Grok Bot Safe Storage". A stale cache is still shown; it updates only after Grok Bot itself refreshes.
 

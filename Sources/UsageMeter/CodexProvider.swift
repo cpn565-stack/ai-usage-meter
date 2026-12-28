@@ -116,6 +116,12 @@ enum CodexProvider {
     static func isSameAccount(_ lhs: [String: Any], _ rhs: [String: Any]) -> Bool {
         let l = extractAccountClaims(lhs)
         let r = extractAccountClaims(rhs)
+        for claims in [l, r] {
+            let ids = [claims.explicitAccountId, claims.idAccountId, claims.accessAccountId].compactMap { $0 }
+            guard Set(ids).count <= 1 else { return false }
+            if let u = claims.idUserId, let other = claims.accessUserId, u != other { return false }
+            if let e = claims.idEmail, let other = claims.accessEmail, e != other { return false }
+        }
 
         // 單份憑證內部之 id_token 與 access_token 若同時帶有 chatgpt_account_id，不得互相衝突
         if let lia = l.idAccountId, let laa = l.accessAccountId, lia != laa { return false }
@@ -158,7 +164,12 @@ enum CodexProvider {
 
         switch (l.effectiveAccountId, r.effectiveAccountId) {
         case let (la?, ra?):
-            return la == ra
+            guard la == ra else { return false }
+            if l.effectiveSeatIdentity == nil && r.effectiveSeatIdentity == nil { return true }
+            // 即使 workspace 一致，兩份憑證也至少要有一項可交叉核對的個人識別。
+            return (l.effectiveUserId != nil && l.effectiveUserId == r.effectiveUserId)
+                || (l.effectiveSub != nil && l.effectiveSub == r.effectiveSub)
+                || (l.effectiveEmail != nil && l.effectiveEmail == r.effectiveEmail)
         case (nil, nil):
             let lFallback = l.effectiveSub ?? l.effectiveUserId ?? l.effectiveEmail
             let rFallback = r.effectiveSub ?? r.effectiveUserId ?? r.effectiveEmail
@@ -248,6 +259,11 @@ enum CodexProvider {
             }
             throw ProviderError.http(code)
         }
+
+        var renewed = working.tokens
+        renewed["access_token"] = at
+        if let id = obj["id_token"] as? String, !id.isEmpty { renewed["id_token"] = id }
+        guard isSameAccount(working.tokens, renewed) else { throw ProviderError.tokenExpired }
 
         // Step 3: 寫回採 CAS 兩輪迴圈（讀取一致性快照 -> 驗證帳號與憑證版本 -> 預寫備份與 0o600 暫存檔 -> RENAME_SWAP 核對舊檔快照）；
         // 若序列化／備份／交換期間外部行程完成輪替、切帳或刪除檔案，立即放棄覆寫並保留外部檔案完整。
@@ -566,23 +582,19 @@ enum CodexProvider {
         }
     }
 
-    private static func matchesAccountSeat(_ account: CodexAccount, loadedClaims: AccountClaims) -> Bool {
-        if !account.accountId.isEmpty {
-            guard loadedClaims.effectiveAccountId == account.accountId else { return false }
-        }
-        if let expectedUser = account.userId, let actualUser = loadedClaims.effectiveUserId,
-           expectedUser != actualUser {
-            return false
-        }
-        if let expectedEmail = account.email?.lowercased(), let actualEmail = loadedClaims.effectiveEmail,
-           expectedEmail != actualEmail {
-            return false
-        }
-        if let expectedSeat = account.seatIdentity, let actualSeat = loadedClaims.effectiveSeatIdentity,
-           account.userId == nil, account.email == nil, expectedSeat != actualSeat {
-            return false
-        }
-        return true
+    static func matchesAccountSeat(_ account: CodexAccount, tokens: [String: Any]) -> Bool {
+        let claims = extractAccountClaims(tokens)
+        guard account.accountId.isEmpty || claims.effectiveAccountId == account.accountId else { return false }
+        if let user = claims.idUserId, let accessUser = claims.accessUserId, user != accessUser { return false }
+        if let email = claims.idEmail, let other = claims.accessEmail,
+           email.lowercased() != other.lowercased() { return false }
+        if let email = account.email, let other = claims.effectiveEmail,
+           email.lowercased() != other.lowercased() { return false }
+        // 共享 workspace ID 無法證明是同一個席位。已知的識別不得降級成僅比對 workspace。
+        if let user = account.userId { return claims.effectiveUserId == user }
+        if let seat = account.seatIdentity { return claims.effectiveSeatIdentity == seat }
+        if let email = account.email { return claims.effectiveEmail?.lowercased() == email.lowercased() }
+        return claims.effectiveSeatIdentity == nil && !account.accountId.isEmpty
     }
 
     static func fetch(
@@ -636,13 +648,12 @@ enum CodexProvider {
         postToken: @escaping TokenRequester
     ) async throws -> ProviderUsage {
         var auth = try await BlockingDiscovery.runThrowing { try loadAuth(path: path) }
-        let loadedClaims = extractAccountClaims(auth.tokens)
-        guard matchesAccountSeat(account, loadedClaims: loadedClaims),
+        guard matchesAccountSeat(account, tokens: auth.tokens),
               isSameAccount(auth.tokens, auth.tokens) else {
             throw ProviderError.tokenExpired
         }
         var token = (auth.tokens["access_token"] as? String) ?? ""
-        let accountId = loadedClaims.explicitAccountId ?? (account.accountId.isEmpty ? (loadedClaims.effectiveAccountId ?? "") : account.accountId)
+        let accountId = account.accountId.isEmpty ? (extractAccountClaims(auth.tokens).effectiveAccountId ?? "") : account.accountId
         let expired = token.isEmpty || (jwtExpiry(token).map { $0 <= Date().addingTimeInterval(300) } ?? true)
         if expired {   // 快過期 → 主動續期(Codex.app 沒幫忙時)
             (token, auth) = try await refreshAndPersist(auth, path: path, postToken: postToken)

@@ -1,11 +1,11 @@
 import Foundation
 
 enum Diagnostics {
-    static func runReadOnly(isolateGeminiCliSlot: Bool = false) -> [String] {
-        ProviderID.allCases.flatMap { diagnose($0, isolateGeminiCliSlot: isolateGeminiCliSlot) }
+    static func runReadOnly(isolateGeminiCliSlot: Bool = false, includeGeminiKeyring: Bool = false) -> [String] {
+        ProviderID.allCases.flatMap { diagnose($0, isolateGeminiCliSlot: isolateGeminiCliSlot, keyring: includeGeminiKeyring) }
     }
 
-    private static func diagnose(_ provider: ProviderID, isolateGeminiCliSlot: Bool) -> [String] {
+    private static func diagnose(_ provider: ProviderID, isolateGeminiCliSlot: Bool, keyring: Bool) -> [String] {
         do {
             switch provider {
             case .claude:
@@ -18,7 +18,7 @@ enum Diagnostics {
                 return diagnoseCodex()
 
             case .gemini:
-                return diagnoseGemini(isolateCliSlot: isolateGeminiCliSlot)
+                return diagnoseGemini(isolateCliSlot: isolateGeminiCliSlot, keyring: keyring)
 
             case .grok:
                 let store = try GrokProvider.loadStore()
@@ -38,33 +38,16 @@ enum Diagnostics {
         }
     }
 
-    private static func diagnoseGemini(isolateCliSlot: Bool) -> [String] {
+    private static func diagnoseGemini(isolateCliSlot: Bool, keyring: Bool) -> [String] {
         let env = GeminiProvider.effectiveEnvironment(isolateCliSlot: isolateCliSlot)
         let discovery = GeminiProvider.discover(
             aiswHomeOverride: ProcessInfo.processInfo.environment["AISW_HOME"],
-            includeLiveKeychain: false,
-            includeSystemKeyring: false,
+            includeLiveKeychain: keyring,
+            includeSystemKeyring: keyring,
             environment: env
         )
         var lines: [String] = []
-        if discovery.accounts.isEmpty {
-            if let cached = GeminiProvider.cachedLiveSummary() {
-                let email = cached.email.map { "\($0), " } ?? ""
-                let refresh = cached.hasRefresh ? "refresh token present" : "no refresh token"
-                lines.append(ok("Gemini", "\(email)\(refresh), access token \(expiryText(cached.expiry)), cached live session"))
-            } else if discovery.skipped.isEmpty {
-                do {
-                    let creds = try GeminiProvider.loadCredsFromKeychain(
-                        account: GeminiProvider.activeLiveKeychainAccount(environment: env)
-                    )
-                    let email = creds.email.map { "\($0), " } ?? ""
-                    let hasRefresh = creds.refreshToken?.isEmpty == false ? "refresh token present" : "no refresh token"
-                    lines.append(ok("Gemini", "\(email)\(hasRefresh), access token \(expiryText(creds.expiry))"))
-                } catch {
-                    lines.append(fail("Gemini", error.localizedDescription))
-                }
-            }
-        } else {
+        if !discovery.accounts.isEmpty {
             for account in discovery.accounts {
                 let label = "Gemini · \(account.displayLabel)"
                 if let summary = GeminiProvider.credentialSummary(account) {
@@ -88,13 +71,9 @@ enum Diagnostics {
                     lines.append(fail(label, "unreadable Antigravity profile"))
                 }
             }
-            if let active = discovery.aiswActiveProfile,
-               let cached = GeminiProvider.cachedLiveSummary(),
-               let cachedEmail = cached.email?.lowercased(),
-               let activeEmail = discovery.accounts.first(where: \.isActive)?.email?.lowercased(),
-               cachedEmail != activeEmail {
-                lines.append("· Gemini: cached live session (\(cached.email ?? cachedEmail)) differs from aisw active profile (\(active))")
-            }
+        }
+        if discovery.liveMismatch {
+            lines.append("· Gemini: live login differs from the selected aisw profile")
         }
         for skipped in discovery.skipped {
             switch skipped.reason {

@@ -827,12 +827,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
     @objc private func geminiIsolateCliToggled(_ sender: NSButton) {
         Prefs.shared.isolateGeminiCliSwitch = (sender.state == .on)
-        GeminiProvider.resetLiveKeychainDenialGuard()
-        store.providerSettingsChanged(.gemini)
+        store.geminiLoginPolicyChanged()
     }
     @objc private func geminiKeyringToggled(_ sender: NSButton) {
         Prefs.shared.readAiswKeyringProfiles = (sender.state == .on)
-        store.providerSettingsChanged(.gemini)
+        store.geminiLoginPolicyChanged()
     }
     @objc private func codexResetShowToggled(_ sender: NSButton) {
         let wasShown = Prefs.shared.showCodexResetCredits

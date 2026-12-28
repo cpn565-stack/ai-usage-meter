@@ -21,6 +21,17 @@ fi
 SPARKLE_PUBLIC_ED_KEY="${SPARKLE_PUBLIC_ED_KEY:-+M0RGQsB7Ivk8ZCt96TeHj1PMqcFa39r8ShE+l4FXts=}"
 SU_FEED_URL="${SU_FEED_URL:-https://raw.githubusercontent.com/cpn565-stack/ai-usage-meter/main/appcast/appcast.xml}"
 
+# 確保重新建立的本機發版資料也只有本人可讀。
+if [[ -d secrets && ! -L secrets ]]; then
+  chmod 700 secrets
+  if [[ -f secrets/sparkle_ed_private.key && ! -L secrets/sparkle_ed_private.key ]]; then
+    chmod 600 secrets/sparkle_ed_private.key
+  fi
+fi
+if [[ -f Sources/UsageMeter/Secrets.swift && ! -L Sources/UsageMeter/Secrets.swift ]]; then
+  chmod 600 Sources/UsageMeter/Secrets.swift
+fi
+
 echo "▶ 建置 (release, version $VERSION build $BUILD_NUMBER)…"
 swift build -c release --scratch-path "$SCRATCH"
 BIN="$SCRATCH/release/UsageMeter"

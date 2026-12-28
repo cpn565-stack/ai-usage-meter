@@ -1101,6 +1101,12 @@ enum ParserSelfTests {
         try fm.createDirectory(at: geminiHome, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: root) }
 
+        let cli = geminiHome.appendingPathComponent("antigravity-cli", isDirectory: true)
+        try fm.createDirectory(at: cli, withIntermediateDirectories: true)
+        let cliToken = cli.appendingPathComponent("antigravity-oauth-token")
+        try Data("v0".utf8).write(to: cliToken)
+        try Data("v0".utf8).write(to: acct1.appendingPathComponent("keyring-secret.json"))
+        try Data("{}".utf8).write(to: aiswHome.appendingPathComponent("config.json"))
         let baselineFDs = openFDCount()
         let hits = LockedCounter()
         let eventSem = DispatchSemaphore(value: 0)
@@ -1132,6 +1138,14 @@ enum ParserSelfTests {
         // Brief settle window to confirm burst was coalesced into 1 callback
         Thread.sleep(forTimeInterval: 0.25)
         try expect(hits.value == 1, "burst should debounce into 1 callback, got \(hits.value)")
+
+        // Only the file changes. Its parent directory remains untouched.
+        for file in [cliToken, cfg, acct1.appendingPathComponent("keyring-secret.json")] {
+            let stream = try FileHandle(forWritingTo: file)
+            try stream.write(contentsOf: Data("v3".utf8))
+            try stream.close()
+            try expect(eventSem.wait(timeout: .now() + 2) == .success, "missed in-place edit of \(file.lastPathComponent)")
+        }
 
         // Add new profile subdir -> watcher must re-arm and fire
         let acct2 = agyRoot.appendingPathComponent("acct2", isDirectory: true)

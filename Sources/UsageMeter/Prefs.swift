@@ -21,12 +21,33 @@ enum PollInterval: String, CaseIterable, Identifiable {
 }
 
 enum GeminiSortOrder: String, CaseIterable, Identifiable {
-    case activeThenName, activeThenLowestUsage
+    case weeklyReset, activeThenName, activeThenLowestUsage
+    case geminiRemaining, argonRemaining, partnerRemaining
+
     var id: String { rawValue }
     var locKey: String {
         switch self {
+        case .weeklyReset:           return "gemini.sort.weeklyReset"
         case .activeThenName:        return "gemini.sort.name"
         case .activeThenLowestUsage: return "gemini.sort.lowestUsage"
+        case .geminiRemaining:       return "gemini.sort.gemini"
+        case .argonRemaining:        return "gemini.sort.argon"
+        case .partnerRemaining:      return "gemini.sort.partner"
+        }
+    }
+
+    static func initial(saved: String?, selectedSinceUpdate: Bool) -> Self {
+        guard let saved, let order = Self(rawValue: saved) else { return .weeklyReset }
+        // 原本的綜合用量排序改為週重置。此後手動選回的偏好仍然保留。
+        return order == .activeThenLowestUsage && !selectedSinceUpdate ? .weeklyReset : order
+    }
+
+    var model: String? {
+        switch self {
+        case .weeklyReset, .geminiRemaining: return "gemini"
+        case .argonRemaining: return "argon"
+        case .partnerRemaining: return "partner"
+        default: return nil
         }
     }
 }
@@ -134,7 +155,10 @@ final class Prefs: ObservableObject {
     }
     /// 多帳號 Gemini（Antigravity）排序方式。
     @Published var geminiSortOrder: GeminiSortOrder {
-        didSet { d.set(geminiSortOrder.rawValue, forKey: "geminiSortOrder") }
+        didSet {
+            d.set(geminiSortOrder.rawValue, forKey: "geminiSortOrder")
+            d.set(true, forKey: "didChooseGeminiOrderV2")
+        }
     }
     /// 是否允許讀取 aisw 存在 macOS Keychain (`system_keyring`) 的 Antigravity profile。預設關閉，避免無故彈授權視窗。
     @Published var readAiswKeyringProfiles: Bool {
@@ -188,7 +212,8 @@ final class Prefs: ObservableObject {
         }
         disabledCodexAccounts = d.stringArray(forKey: "disabledCodexAccounts") ?? []
         disabledGeminiAccounts = d.stringArray(forKey: "disabledGeminiAccounts") ?? []
-        geminiSortOrder = GeminiSortOrder(rawValue: d.string(forKey: "geminiSortOrder") ?? "") ?? .activeThenName
+        geminiSortOrder = .initial(saved: d.string(forKey: "geminiSortOrder"),
+                                   selectedSinceUpdate: d.bool(forKey: "didChooseGeminiOrderV2"))
         readAiswKeyringProfiles = d.bool(forKey: "readAiswKeyringProfiles")
         isolateGeminiCliSwitch = d.bool(forKey: "isolateGeminiCliSwitch")
         appearanceMode = AppearanceMode(rawValue: d.string(forKey: "appearanceMode") ?? "") ?? .system

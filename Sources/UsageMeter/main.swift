@@ -8,11 +8,13 @@ if CommandLine.arguments.contains("--refresh-claude") {
         AtomicSecureFile.convergeUserCredentialPermissions()
         do {
             let store = try ClaudeProvider.loadStore()
-            let (tok, _) = try await ClaudeProvider.refreshAndPersist(store)
-            print("✓ Swift 續期+寫回成功,新 token 前綴:", String(tok.prefix(14)))
-            let s2 = try ClaudeProvider.loadStore()      // 用 app 自己的解密重讀
-            let exp = (s2.entry["expiresAt"] as? Double ?? 0) / 1000
-            print("✓ 重讀確認:剩 \(Int((exp - Date().timeIntervalSince1970) / 60)) 分,refreshToken 長度 \((s2.entry["refreshToken"] as? String)?.count ?? 0)")
+            let (token, _) = try await ClaudeProvider.refreshAndPersist(store)
+            let reloaded = try ClaudeProvider.loadStore()
+            guard reloaded.entry["token"] as? String == token, !token.isEmpty else {
+                throw ProviderError.tokenExpired
+            }
+            let exp = (reloaded.entry["expiresAt"] as? Double ?? 0) / 1000
+            print("✓ 續期與重讀確認成功，剩餘 \(Int((exp - Date().timeIntervalSince1970) / 60)) 分鐘")
         } catch { print("✗ 失敗:", error) }
         sem.signal()
     }
@@ -22,8 +24,12 @@ if CommandLine.arguments.contains("--refresh-claude") {
 
 // `--diagnose`:只讀檢查本機憑證狀態,不打 API、不刷新、不寫回。
 if CommandLine.arguments.contains("--diagnose") || CommandLine.arguments.contains("--check") {
-    let isolateCliSlot = MainActor.assumeIsolated { Prefs.shared.isolateGeminiCliSwitch }
-    for line in Diagnostics.runReadOnly(isolateGeminiCliSlot: isolateCliSlot) { print(line) }
+    let (isolateCliSlot, keyring) = MainActor.assumeIsolated {
+        (Prefs.shared.isolateGeminiCliSwitch, Prefs.shared.readAiswKeyringProfiles)
+    }
+    for line in Diagnostics.runReadOnly(isolateGeminiCliSlot: isolateCliSlot, includeGeminiKeyring: keyring) {
+        print(line)
+    }
     exit(0)
 }
 
@@ -33,6 +39,7 @@ if CommandLine.arguments.contains("--diagnose") || CommandLine.arguments.contain
 if CommandLine.arguments.contains("--self-test")
     || CommandLine.arguments.contains("--self-test-parsers")
     || CommandLine.arguments.contains("--self-test-layout")
+    || CommandLine.arguments.contains("--self-test-accounts")
     || CommandLine.arguments.contains("--self-test-performance") {
     let runParsers = CommandLine.arguments.contains("--self-test")
         || CommandLine.arguments.contains("--self-test-parsers")
@@ -73,12 +80,17 @@ if CommandLine.arguments.contains("--self-test")
             for line in layoutLines { print(line) }
         }
     }
-    if runPerformance {
+    let runAccounts = CommandLine.arguments.contains("--self-test") ||
+        CommandLine.arguments.contains("--self-test-accounts")
+    if runAccounts || runPerformance {
         let sem = DispatchSemaphore(value: 0)
         var testError: Error?
         var testLines: [String] = []
         Task { @MainActor in
-            do { testLines = try await PerformanceSelfTests.run() }
+            do {
+                if runAccounts { testLines += try await AccountSelfTests.run() }
+                if runPerformance { testLines += try await PerformanceSelfTests.run() }
+            }
             catch { testError = error }
             sem.signal()
         }
@@ -86,7 +98,7 @@ if CommandLine.arguments.contains("--self-test")
             RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
         }
         if let testError {
-            print("✗ Performance self-test failed:", testError.localizedDescription)
+            print("✗ Asynchronous self-test failed:", testError.localizedDescription)
             failed = true
         } else {
             for line in testLines { print(line) }
@@ -201,8 +213,22 @@ if CommandLine.arguments.contains("--once") {
         RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
     }
 } else {
+    let instance: UsageInstanceLock
+    do {
+        guard let lock = try UsageInstanceLock(directory: AppSupportCache.directory) else { exit(0) }
+        instance = lock
+    } catch {
+        fputs("UsageMeter could not acquire the instance lock.\n", stderr)
+        exit(1)
+    }
+    // 首次升級時，舊版還沒有 instance.lock。保留正在執行的選單列程序。
+    if let identifier = Bundle.main.bundleIdentifier,
+       NSRunningApplication.runningApplications(withBundleIdentifier: identifier).contains(where: {
+           !$0.isTerminated && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
+               && $0.launchDate.map { $0 < (NSRunningApplication.current.launchDate ?? .distantPast) } == true
+       }) { exit(0) }
     let app = NSApplication.shared
     let delegate = AppDelegate()
     app.delegate = delegate          // NSApplication.delegate 是 weak,delegate 由本檔頂層 let 持有
-    app.run()
+    withExtendedLifetime(instance) { app.run() }
 }
