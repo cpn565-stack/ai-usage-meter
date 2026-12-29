@@ -489,7 +489,7 @@ final class PanelViewController: NSViewController {
             metadata.buckets = []
             metadata.updatedAt = nil
             metadata.lastAttemptAt = nil
-            let suggestion = suggested == usage.slotID ? policy.order.model : nil
+            let suggestion = suggested == usage.slotID ? (policy.order == .weeklyReset ? "weekly" : policy.order.model) : nil
             let statusNote = quotaStatusNote(usage, shown: entry.shown, now: now)
             let isGemini = usage.provider == .gemini
             if isGemini && (usage.isActiveAccount || usage.isLiveAccount) {
@@ -979,8 +979,12 @@ final class PanelViewController: NSViewController {
             )
         }
         if let suggestion {
-            let model = suggestion == "partner" ? "Claude/GPT" : suggestion.capitalized
-            btn.toolTip = String(format: Loc.tr("gemini.suggestTip", lang), model)
+            if suggestion == "weekly" {
+                btn.toolTip = Loc.tr("gemini.suggestTip.weekly", lang)
+            } else {
+                let model = suggestion == "partner" ? "Claude/GPT" : suggestion.capitalized
+                btn.toolTip = String(format: Loc.tr("gemini.suggestTip", lang), model)
+            }
         } else if showSwitch {
             btn.toolTip = Loc.tr("gemini.backup", lang)
         }

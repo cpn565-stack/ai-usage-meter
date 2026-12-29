@@ -110,6 +110,65 @@ enum AccountSelfTests {
         let invalid = [capped, failed, stale, partial, staleReset, current, unselectable, quota("full", 600, 100)]
         try check(policy(.weeklyReset).suggestedSlot(in: invalid) == nil, "recommended ineligible profile")
         try check(policy(.weeklyReset).suggestedSlot(in: invalid + [b, a]) == a.slotID, "wrong Gemini recommendation")
+        try weeklyRecommendation(policy(.weeklyReset))
+    }
+
+    private static func weeklyRecommendation(_ policy: GeminiQuotaPolicy) throws {
+        func account(_ name: String, weekHours: Double, weekUsed: Double, shortUsed: Double = 0,
+                     partnerWeekUsed: Double? = nil) -> ProviderUsage {
+            var value = GeminiProvider.placeholder(profile(name))
+            value.updatedAt = now
+            value.buckets = [
+                bucket("gemini.5h", shortUsed, 5 * 3_600),
+                bucket("gemini.week", weekUsed, weekHours * 3_600),
+            ]
+            if let partnerWeekUsed {
+                value.buckets.append(bucket("partner.week", partnerWeekUsed, 4 * 86_400))
+            }
+            return value
+        }
+
+        // 1) Multiple 0%-used backups: card order remains latest->soonest, ★ picks soonest (ignoring Claude 100% & missing-5h).
+        var missing5h = account("missing5h", weekHours: 6 * 24 + 23, weekUsed: 0)
+        missing5h.buckets.removeFirst()
+        let fresh6d = account("fresh6d", weekHours: 6 * 24 + 6, weekUsed: 0, partnerWeekUsed: 20)
+        let fresh5d = account("fresh5d", weekHours: 5 * 24 + 23, weekUsed: 0, partnerWeekUsed: 50)
+        let fresh1d9h = account("fresh1d9h", weekHours: 33, weekUsed: 0, partnerWeekUsed: 36)
+        let fresh1d5h = account("fresh1d5h", weekHours: 29, weekUsed: 0)
+        let soon14h = account("soon14h", weekHours: 14.0 + 26.0 / 60.0, weekUsed: 0, partnerWeekUsed: 100)
+        let ranked = policy.ordered([soon14h, fresh1d9h, fresh6d, missing5h, fresh1d5h, fresh5d]) { $0.buckets }
+        try check(ranked.map(\.accountKey) == ["missing5h", "fresh6d", "fresh5d", "fresh1d9h", "fresh1d5h", "soon14h"],
+                  "weekly reset order regressed: \(ranked.map(\.accountKey))")
+        try check(policy.suggestedSlot(in: ranked) == soon14h.slotID,
+                  "expected soonest unused backup to win ★")
+
+        // 2) Critical (≥90%) rejection & counterexample: 94% tonight vs 0% in 48h -> 48h wins; only ≥90% -> nil.
+        let nearEmptyTonight = account("tonight94", weekHours: 12, weekUsed: 94)
+        let fresh48h = account("fresh48h", weekHours: 48, weekUsed: 0)
+        let criticalWeek90 = account("week90", weekHours: 12, weekUsed: 90)
+        let critical5h = account("short98", weekHours: 6 * 24 + 4, weekUsed: 25, shortUsed: 98)
+        try check(policy.suggestedSlot(in: [nearEmptyTonight, fresh48h]) == fresh48h.slotID,
+                  "94% tonight must lose to 0% in 48h")
+        try check(policy.suggestedSlot(in: [nearEmptyTonight, criticalWeek90, critical5h]) == nil,
+                  "critical ≥90% accounts must not be recommended")
+
+        // 3) Urgency vs remaining crossover with 24h buffer.
+        let tonight65Left = account("tonight35", weekHours: 12, weekUsed: 35)
+        let tonight25Left = account("tonight75", weekHours: 12, weekUsed: 75)
+        try check(policy.suggestedSlot(in: [fresh48h, tonight65Left]) == tonight65Left.slotID,
+                  "65% left tonight should beat 100% left in 48h")
+        try check(policy.suggestedSlot(in: [fresh48h, tonight25Left]) == fresh48h.slotID,
+                  "25% left tonight should lose to 100% left in 48h")
+        try check(policy.suggestedSlot(in: [fresh6d, tonight25Left]) == tonight25Left.slotID,
+                  "25% left tonight should beat 100% left in 6d6h")
+
+        // 4) Weekly-first 5h handling: ≤70% unpenalized, 70%..<90% throttled.
+        let shortNormal = account("short40", weekHours: 18, weekUsed: 10, shortUsed: 40)
+        let shortWarning = account("short85", weekHours: 18, weekUsed: 10, shortUsed: 85)
+        try check(policy.suggestedSlot(in: [fresh1d9h, shortNormal]) == shortNormal.slotID,
+                  "normal 5h (40%) must not penalize weekly recommendation")
+        try check(policy.suggestedSlot(in: [fresh1d9h, shortWarning]) == fresh1d9h.slotID,
+                  "warning 5h (85%) should throttle below fresh 1d9h backup")
     }
 
     private static func sourceIsolation() throws {

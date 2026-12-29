@@ -36,7 +36,7 @@ Built with native AppKit (`NSStatusItem` + `NSPopover`). No Dock icon, no backgr
 
 The selected profile stays at the top. The default order puts backups with an unknown weekly reset next, followed by the latest Gemini weekly reset down to the soonest at the bottom. Only the Gemini weekly reset moves these cards. The five-hour window, other models and usage percentages have no effect on this order. You can change the order in Preferences.
 
-A **★** on a Switch button marks the eligible backup with the most quota left for Gemini, or for the model chosen in Preferences. UsageMeter uses the tighter of the five-hour and weekly limits, including hidden rows. Argon can report a weekly limit alone. Failed, expired, incomplete and exhausted readings are skipped. Switching is always manual.
+A **★** on a Switch button marks the recommended eligible backup. In the default Gemini weekly-reset mode, UsageMeter considers Gemini quota only and prioritizes weekly remaining quota weighted by reset urgency (`effectiveRemaining / (hoursUntilReset + 24)`), throttling five-hour windows above 70% used and skipping critical (≥90%), failed, expired, incomplete or exhausted readings. In model-remaining sort modes, it marks the backup with the most quota left for the chosen model (Argon can report a weekly limit alone). Switching is always manual.
 
 **CLI selected** means that `aisw` selected the profile. **CLI verified** means the observed login also matches. UsageMeter checks the selection again and requests fresh quota after switching. A mismatch hides the active percentage and suggestions. Failed requests keep the time of the last successful reading.
 

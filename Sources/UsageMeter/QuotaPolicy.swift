@@ -66,9 +66,42 @@ struct GeminiQuotaPolicy {
         }.map(\.usage)
     }
 
-    /// 相同餘額時保留既有顯示順序。
+    /// 週重置模式的 Gemini 推薦分數：只看 Gemini（忽略其他模型），以週剩餘額度為主，
+    /// 搭配 24h 緩衝之到期緊迫度（effectiveRemaining / (hoursUntilReset + 24)）。
+    /// 5h 僅在進入黃燈區（已用 > 70%）時降權；週或 5h 進入紅燈區（≥ 90%）則排除。
+    func weeklyRecommendationScore(_ usage: ProviderUsage) -> (score: Double, reset: Date)? {
+        guard usage.isFresh(at: now, interval: interval),
+              let week = usage.buckets.first(where: { $0.key == "gemini.week" }),
+              let short = usage.buckets.first(where: { $0.key == "gemini.5h" }),
+              let weekReset = week.resetsAt, weekReset > now,
+              let shortReset = short.resetsAt, shortReset > now,
+              (0..<90).contains(week.usedPercent),
+              (0..<90).contains(short.usedPercent) else { return nil }
+        let weekRemaining = 100.0 - week.usedPercent
+        let shortRemaining = 100.0 - short.usedPercent
+        let throttle = min(1.0, shortRemaining / 30.0)
+        let effectiveRemaining = weekRemaining * throttle
+        let hoursUntilReset = max(0.0, weekReset.timeIntervalSince(now) / 3_600.0)
+        return (effectiveRemaining / (hoursUntilReset + 24.0), weekReset)
+    }
+
+    /// 週重置模式依 Gemini 週額度與到期緊迫度評分（同分取較早重置）；
+    /// 其他模型剩餘模式則取該模型剩餘最高者（同分保留顯示順序）。
     func suggestedSlot(in visible: [ProviderUsage]) -> String? {
         guard !mismatch else { return nil }
+        if order == .weeklyReset {
+            var best: (slotID: String, score: Double, reset: Date)?
+            for item in visible where item.provider == .gemini && !isSelected(item) && !item.isLiveAccount {
+                guard item.aiswProfileName?.isEmpty == false,
+                      let candidate = weeklyRecommendationScore(item) else { continue }
+                if let current = best {
+                    let tied = abs(candidate.score - current.score) <= 1e-9
+                    guard tied ? (candidate.reset < current.reset) : (candidate.score > current.score) else { continue }
+                }
+                best = (item.slotID, candidate.score, candidate.reset)
+            }
+            return best?.slotID
+        }
         var best: (String, Double)?
         for item in visible where item.provider == .gemini && !isSelected(item) && !item.isLiveAccount {
             guard item.aiswProfileName?.isEmpty == false,

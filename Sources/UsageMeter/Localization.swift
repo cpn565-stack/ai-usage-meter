@@ -82,6 +82,7 @@ enum Loc {
         "gemini.sort.partner": [.zhHant: "Claude/GPT 剩餘額度最多", .ja: "Claude/GPT 残量順", .en: "Most Claude/GPT remaining"],
         "gemini.recommend": [.zhHant: "★ 切換", .ja: "★ 切替", .en: "★ Switch"],
         "gemini.suggestTip": [.zhHant: "%@ 可用餘額最高，按一下切換", .ja: "%@ の残量が最も多いアカウントに切替", .en: "Switch to the account with the most %@ remaining"],
+        "gemini.suggestTip.weekly": [.zhHant: "優先消耗快重置且 Gemini 週額度充足的帳號，按一下切換", .ja: "週リセットが近く Gemini 残量に余裕があるアカウントに切替", .en: "Switch to a backup with sufficient Gemini weekly quota resetting soon"],
         "gemini.cli.selected": [.zhHant: "CLI 已選", .ja: "CLI 選択中", .en: "CLI selected"],
         "gemini.cli.verified": [.zhHant: "CLI 已核對", .ja: "CLI 確認済", .en: "CLI verified"],
         "gemini.cli.unknown": [.zhHant: "已選擇設定檔，尚無法確認 CLI 登入身分。", .ja: "プロファイルを選択しました。CLI のログインは未確認です。", .en: "Profile selected. CLI login is unverified."],
